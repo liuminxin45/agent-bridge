@@ -229,6 +229,19 @@
       min-width: 0;
     }
 
+    /* 搜索框已移除（不需要） */
+    .side-search { display: none !important; }
+
+    .node-sel {
+      max-width: 140px;
+      border-radius: 8px;
+      padding: 4px;
+      background: transparent;
+      color: inherit;
+      border: 1px solid var(--line, #e2e8f0);
+      font-size: 13px;
+    }
+
     .agent-tab {
       display: flex;
       align-items: center;
@@ -1106,6 +1119,21 @@
       .side-top {
         padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 8px;
         gap: 8px;
+        flex-wrap: wrap; /* 节点下拉单独占一行，避免与标签、按钮挤在一起 */
+      }
+      .node-sel {
+        order: -1;
+        flex: 1 1 100%;
+        max-width: none;
+        height: 38px;
+        font-size: 16px; /* 避免 iOS 聚焦缩放 */
+        padding: 0 10px;
+        border-radius: 10px;
+      }
+      .agent-tab {
+        min-width: 0;
+        overflow: hidden;
+        padding: 0 6px;
       }
       .agent-tab {
         height: 36px;
@@ -1217,7 +1245,7 @@
     <!-- Left Sidebar: Agent Switcher + Search + Session Groups -->
     <aside class="sidebar">
       <div class="side-top">
-        <select id="nodeSel" onchange="switchNode(this.value)" style="display:none;max-width:120px;margin-right:6px;border-radius:8px;padding:4px;background:transparent;color:inherit;border:1px solid var(--line,#e2e8f0)"></select>
+        <select id="nodeSel" class="node-sel" onchange="switchNode(this.value)" style="display:none"></select>
         <div class="agent-tabs" role="tablist">
           <div class="agent-tab active" id="tab-agy" role="tab" onclick="switchTab('agy')">
             <span class="health-dot" id="dot-agy"></span>
