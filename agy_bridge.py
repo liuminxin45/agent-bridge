@@ -1135,7 +1135,7 @@ def nodes_status():
             import time as _t
             t0 = _t.time()
             try:
-                st, _, _ = _http(n["url"] + "/api/health", timeout=2.5)
+                st, _, _ = _http(n["url"] + "/api/health", timeout=10)
                 ok = st == 200
             except Exception:
                 ok = False
@@ -1147,7 +1147,7 @@ def nodes_status():
 
     ths = [threading.Thread(target=probe, args=(i, n)) for i, n in enumerate(nodes)]
     [th.start() for th in ths]
-    [th.join(4) for th in ths]
+    [th.join(11) for th in ths]
     return [o or {"id": n["id"], "name": n["name"], "online": False, "remote": True,
                   "latency_ms": None, "quality": "down"} for o, n in zip(out, nodes)]
 
