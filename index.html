@@ -1436,8 +1436,9 @@
         nodeList = j.nodes || [];
       } catch (e) { nodeList = []; }
       const sel = document.getElementById('nodeSel');
-      if (nodeList.length < 2) { sel.style.display = 'none'; curNode = 'local'; return; }
-      if (!nodeList.some(n => n.id === curNode)) curNode = 'local';
+      const prevNode = curNode;
+      if (nodeList.length < 2) { sel.style.display = 'none'; curNode = 'local'; if (prevNode !== 'local') { tabCache.agy = tabCache.codex = null; loadList(); } return; }
+      if (!nodeList.some(n => n.id === curNode)) { curNode = 'local'; tabCache.agy = tabCache.codex = null; loadList(); }
       sel.innerHTML = nodeList.map(n => `<option value="${esc(n.id)}"${n.id === curNode ? ' selected' : ''}>${{good:'🟢 ',poor:'🟡 ',down:'🔴 '}[n.quality] || (n.online ? '🟢 ' : '🔴 ')}${esc(n.name)}${n.quality === 'down' || !n.online ? '（断开）' : (n.latency_ms != null ? '（' + (n.quality === 'poor' ? '差 ' : '优 ') + n.latency_ms + 'ms）' : '')}</option>`).join('');
       sel.style.display = '';
     }
@@ -1748,6 +1749,7 @@
           return;
         }
         const list = j.sessions || [];
+        try { localStorage.setItem('lc_' + curNode + '_' + targetTab, JSON.stringify({ sessions: list, projects: j.projects || [] })); } catch (e) {}
         const byProject = {};
         list.filter(s => s.live !== 'running' && !s.pinned && s.project_id).forEach(s => {
           (byProject[s.project_id] = byProject[s.project_id] || []).push(s);
@@ -2302,8 +2304,27 @@
       history.replaceState(null, '', buildHash(curTab, cur));
       syncLayoutState();
 
-      await loadNodes();
-      setInterval(loadNodes, 30000);
+      // 弱网优化：先用本地缓存的会话列表渲染，再用网络数据刷新；不再等节点探测
+      try {
+        const c = JSON.parse(localStorage.getItem('lc_' + curNode + '_' + curTab) || 'null');
+        if (c && c.sessions) {
+          const list = c.sessions;
+          const byProject = {};
+          list.filter(s => s.live !== 'running' && !s.pinned && s.project_id).forEach(s => {
+            (byProject[s.project_id] = byProject[s.project_id] || []).push(s);
+          });
+          tabCache[curTab] = {
+            all: list,
+            run: list.filter(s => s.live === 'running'),
+            projects: c.projects || [],
+            byProject,
+            noProj: list.filter(s => s.live !== 'running' && !s.pinned && !s.project_id),
+            pinned: list.filter(s => s.live !== 'running' && s.pinned)
+          };
+          renderGroups();
+        }
+      } catch (e) {}
+      loadNodes().then(() => { setInterval(loadNodes, 30000); });
       checkAllHealth();
       await loadList({ expandActive: !!cur });
       if (cur) loadConv(cur);

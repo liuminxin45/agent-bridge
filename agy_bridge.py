@@ -1165,11 +1165,21 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _accepts_gzip(self):
+        return "gzip" in (self.headers.get("Accept-Encoding") or "")
+
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        gz = len(body) > 600 and self._accepts_gzip()
+        if gz:
+            import gzip
+            body = gzip.compress(body, 5)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        if gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1200,6 +1210,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(st)
         self.send_header("Content-Type", ct)
         self.send_header("Cache-Control", "no-store")
+        if len(data) > 600 and self._accepts_gzip():
+            import gzip
+            data = gzip.compress(data, 5)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -1211,10 +1226,26 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         path = u.path
         if path in ("/", "/index.html"):
-            body = load_ui_page()
+            import hashlib, gzip
+            raw = load_ui_page()
+            etag = '"' + hashlib.md5(raw).hexdigest() + '"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
+            body = raw
+            gz = self._accepts_gzip()
+            if gz:
+                body = gzip.compress(raw, 6)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("ETag", etag)
             self.send_header("Cache-Control", "no-cache")
+            if gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
