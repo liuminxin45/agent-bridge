@@ -1331,7 +1331,7 @@
         name: 'Antigravity',
         sessions: '/api/sessions',
         health: '/api/health',
-        transcript: id => '/api/transcript/' + encodeURIComponent(id) + '?limit=100',
+        transcript: id => '/api/transcript/' + encodeURIComponent(id) + '?limit=' + fetchLimit,
         send: '/api/send',
         goal: '/api/goal'
       },
@@ -1339,7 +1339,7 @@
         name: 'Codex',
         sessions: '/api/codex/sessions',
         health: '/api/codex/health',
-        transcript: id => '/api/codex/transcript/' + encodeURIComponent(id) + '?limit=100',
+        transcript: id => '/api/codex/transcript/' + encodeURIComponent(id) + '?limit=' + fetchLimit,
         send: '/api/codex/send',
         stop: '/api/codex/stop',
         goal: '/api/codex/goal'
@@ -1352,6 +1352,7 @@
     let curSubagents = [];
     let msgData = [];
     let msgCount = 10;
+    let fetchLimit = 10; // 弱网：默认只拉最近 10 条，点"加载更早消息"再拉到 100
     let msgSignature = '';
     let hasNewBelow = false;
     let sending = false;
@@ -1812,8 +1813,8 @@
       codeBlockSeq = 0;
       const start = Math.max(0, msgData.length - msgCount);
       const slice = msgData.slice(start);
-      const older = start > 0
-        ? `<div class="load-older"><button type="button" onclick="loadMoreMsgs()">↑ 加载更早消息（还有 ${start} 条）</button></div>`
+      const older = (start > 0 || (fetchLimit < 100 && msgData.length >= fetchLimit))
+        ? `<div class="load-older"><button type="button" onclick="loadMoreMsgs()">↑ 加载更早消息${start > 0 ? `（还有 ${start} 条）` : ''}</button></div>`
         : '';
       const html = slice.map(m => {
         const isUser = m.role === 'user';
@@ -1828,7 +1829,15 @@
       document.getElementById('msgList').innerHTML = older + (html || '<div class="side-empty">暂无对话记录</div>');
     }
 
-    function loadMoreMsgs() {
+    async function loadMoreMsgs() {
+      if (fetchLimit < 100 && cur) {
+        const id = cur;
+        fetchLimit = 100;
+        try {
+          const j = await api(apiBase().transcript(id));
+          if (id === cur && j.ok) { msgData = j.messages || []; msgSignature = computeMsgSig(msgData); }
+        } catch (e) {}
+      }
       const scroller = document.getElementById('msgScroll');
       const oldH = scroller.scrollHeight;
       const oldT = scroller.scrollTop;
@@ -2017,6 +2026,7 @@
       if (cur === id && !isMobile()) return;
       cur = id;
       msgCount = 10;
+      fetchLimit = 10;
       msgSignature = '';
       syncLayoutState();
       renderGroups();
