@@ -1342,8 +1342,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not tid or not text:
                     self._json({"ok": False, "error": "缺少 id 或 content"})
                     return
-                r = codex_send(tid, text)
-                self._json({"ok": True, "result": r})
+                r = idempotent(data.get("mid", ""), lambda: {"ok": True, "result": codex_send(tid, text)})
+                self._json(r)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
@@ -1369,18 +1369,52 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": "not found"}, 404)
             return
         try:
-            addr, token = resolve_conn(force=True)
+            def _do_send():
+                addr, token = resolve_conn(force=True)
+                j = agentapi(["send-message", cid, content], addr, token)
+                if "error" in j:
+                    return {"ok": False, "error": j["error"]}
+                return {"ok": True, "result": j.get("response", j)}
+
             cid, content = data.get("id", ""), data.get("content", "")
             if not cid or not content:
                 self._json({"ok": False, "error": "缺少 id 或 content"})
                 return
-            j = agentapi(["send-message", cid, content], addr, token)
-            if "error" in j:
-                self._json({"ok": False, "error": j["error"]})
-            else:
-                self._json({"ok": True, "result": j.get("response", j)})
+            self._json(idempotent(data.get("mid", ""), _do_send))
         except Exception as e:
             self._json({"ok": False, "error": str(e)})
+
+
+_idem_lock = threading.Lock()
+_idem = {}  # mid -> {"ev": Event, "res": dict|None, "ts": float}
+
+
+def idempotent(mid, fn):
+    """弱网重试去重：同一个 mid 只真正执行一次；重复/并发请求等待并复用第一次的结果。"""
+    if not mid:
+        return fn()
+    import time as _t
+    now = _t.time()
+    with _idem_lock:
+        for k in [k for k, v in _idem.items() if now - v["ts"] > 600]:
+            _idem.pop(k, None)
+        ent = _idem.get(mid)
+        owner = ent is None
+        if owner:
+            ent = _idem[mid] = {"ev": threading.Event(), "res": None, "ts": now}
+    if not owner:
+        ent["ev"].wait(60)
+        return ent["res"] or {"ok": False, "error": "重复请求处理中，请稍后查看对话"}
+    try:
+        res = fn()
+    except Exception as e:
+        res = {"ok": False, "error": str(e)}
+    ent["res"] = res
+    ent["ev"].set()
+    if not res.get("ok"):
+        with _idem_lock:  # 失败的允许用同一 mid 重新尝试
+            _idem.pop(mid, None)
+    return res
 
 
 def cmd_serve(args):

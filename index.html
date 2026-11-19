@@ -2142,12 +2142,31 @@
       autoGrow(ta);
       toast('发送中…');
 
+      // 弱网：同一条消息带固定 mid，网络异常/超时自动重试（服务端按 mid 去重，不会重复发送）
+      const mid = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      const sendCur = cur;
       try {
-        const j = await api(apiBase().send, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: cur, content: text })
-        });
+        let j = null, lastErr = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          const ctl = new AbortController();
+          const to = setTimeout(() => ctl.abort(), 25000);
+          try {
+            j = await api(apiBase().send, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: sendCur, content: text, mid }),
+              signal: ctl.signal
+            });
+            lastErr = null;
+            clearTimeout(to);
+            break;
+          } catch (e) {
+            clearTimeout(to);
+            lastErr = e;
+            if (attempt < 3) toast(`网络不稳，重试发送（${attempt}/2）…`);
+          }
+        }
+        if (lastErr) throw lastErr;
         if (j.ok) {
           toast('已发送');
           const targetId = cur;
@@ -2162,7 +2181,7 @@
           autoGrow(ta);
         }
       } catch (e) {
-        toast('发送失败：网络异常');
+        toast('发送失败：网络异常（已自动重试，内容已保留在输入框）');
         ta.value = text;
         autoGrow(ta);
       } finally {
