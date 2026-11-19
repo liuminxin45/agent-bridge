@@ -1082,19 +1082,26 @@ def nodes_status():
     out = [None] * len(nodes)
 
     def probe(i, n):
-        ok = True
+        ok, ms = True, 0
         if n["url"]:
+            import time as _t
+            t0 = _t.time()
             try:
                 st, _, _ = _http(n["url"] + "/api/health", timeout=2.5)
                 ok = st == 200
             except Exception:
                 ok = False
-        out[i] = {"id": n["id"], "name": n["name"], "online": ok, "remote": bool(n["url"])}
+            ms = int((_t.time() - t0) * 1000)
+        # 网络质量：优 <200ms；差 >=200ms（含接近超时）；断开 = 不可达
+        quality = "down" if not ok else ("good" if ms < 200 else "poor")
+        out[i] = {"id": n["id"], "name": n["name"], "online": ok, "remote": bool(n["url"]),
+                  "latency_ms": ms if n["url"] and ok else None, "quality": quality}
 
     ths = [threading.Thread(target=probe, args=(i, n)) for i, n in enumerate(nodes)]
     [th.start() for th in ths]
     [th.join(4) for th in ths]
-    return [o or {"id": n["id"], "name": n["name"], "online": False, "remote": True} for o, n in zip(out, nodes)]
+    return [o or {"id": n["id"], "name": n["name"], "online": False, "remote": True,
+                  "latency_ms": None, "quality": "down"} for o, n in zip(out, nodes)]
 
 
 # ---------- 前端 ----------
