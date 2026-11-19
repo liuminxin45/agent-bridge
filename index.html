@@ -1843,7 +1843,25 @@
           <div class="bubble">${md(m.text)}</div>
         </div>`;
       }).join('');
-      document.getElementById('msgList').innerHTML = older + (html || '<div class="side-empty">暂无对话记录</div>');
+      const pend = pendingMsgs.filter(p => p.cid === cur).map(p => `<div class="msg user pending">
+          <div class="m-meta"><span class="m-role">你</span><span>· ${p.done ? '已提交，等待同步…' : '发送中…'}</span></div>
+          <div class="bubble" style="opacity:.6">${md(p.text)}</div>
+        </div>`).join('');
+      document.getElementById('msgList').innerHTML = older + ((html + pend) || '<div class="side-empty">暂无对话记录</div>');
+    }
+
+    // 发送中的乐观消息：不进 msgData，等服务端对话里出现同样内容（或超时）后移除
+    let pendingMsgs = [];
+    function prunePending(incoming) {
+      if (!pendingMsgs.length) return;
+      const tail = (incoming || []).slice(-8).filter(m => m.role === 'user').map(m => m.text || '');
+      const now = Date.now();
+      pendingMsgs = pendingMsgs.filter(p => {
+        if (!p.done) return true;
+        if (now - p.ts > 60000) return false;
+        const key = p.text.slice(0, 200);
+        return !tail.some(t => t.includes(key));
+      });
     }
 
     async function loadMoreMsgs() {
@@ -1928,6 +1946,7 @@
         }
 
         const incoming = j.messages || [];
+        prunePending(incoming);
         const newSig = computeMsgSig(incoming);
         const wasNearBottom = silent ? isNearBottom() : true;
 
@@ -2145,6 +2164,11 @@
       // 弱网：同一条消息带固定 mid，网络异常/超时自动重试（服务端按 mid 去重，不会重复发送）
       const mid = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
       const sendCur = cur;
+      const pend = { mid, cid: sendCur, text, ts: Date.now(), done: false };
+      pendingMsgs.push(pend);
+      renderMsgs();
+      scrollToBottom(true);
+      const dropPend = () => { pendingMsgs = pendingMsgs.filter(p => p !== pend); if (cur === sendCur) renderMsgs(); };
       try {
         let j = null, lastErr = null;
         for (let attempt = 1; attempt <= 3; attempt++) {
@@ -2168,6 +2192,8 @@
         }
         if (lastErr) throw lastErr;
         if (j.ok) {
+          pend.done = true; pend.ts = Date.now();
+          if (cur === sendCur) renderMsgs();
           toast('已发送');
           const targetId = cur;
           setTimeout(() => { if (cur === targetId) loadConv(targetId, { silent: true }); }, 750);
@@ -2176,11 +2202,13 @@
             loadList({ silent: true });
           }, 2400);
         } else {
+          dropPend();
           toast('发送失败：' + (j.error || '未知错误'));
           ta.value = text;
           autoGrow(ta);
         }
       } catch (e) {
+        dropPend();
         toast('发送失败：网络异常（已自动重试，内容已保留在输入框）');
         ta.value = text;
         autoGrow(ta);
