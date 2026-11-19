@@ -388,7 +388,42 @@ def _title_of(row):
     return t[:80] if t else f"(会话 {row['id'][:8]})"
 
 
+_LASTMSG = {}  # tid -> (updated_at_ms, ts)
+
+
+class _CodexLastMsg:
+    """按线程取最后一条模型回复时间：走 (thread_id, rollout_ordinal) 索引，并按 updated_at 缓存，
+    避免对 3.9GB 的 thread_items 全表 group by（原先 6-10 秒）。"""
+    def __init__(self, h):
+        self.h = h
+
+    def get(self, tid, upd):
+        c = _LASTMSG.get(tid)
+        if c and c[0] == upd:
+            return c[1]
+        r = self.h.execute(
+            "select created_at_ms from thread_items where thread_id=? and item_type='agentMessage' "
+            "order by rollout_ordinal desc limit 1", (tid,)).fetchone()
+        ts = (r[0] or 0) if r else 0
+        _LASTMSG[tid] = (upd, ts)
+        return ts
+
+
+_COLLECT_CACHE = {"ts": 0, "key": None, "val": None}
+
+
 def codex_collect(visible_only=True):
+    """带 3 秒缓存的包装（列表、详情、轮询会频繁调用）。"""
+    now = time.time()
+    c = _COLLECT_CACHE
+    if c["val"] is not None and c["key"] == visible_only and now - c["ts"] < 3:
+        return c["val"]
+    v = _codex_collect(visible_only)
+    c.update(ts=time.time(), key=visible_only, val=v)
+    return v
+
+
+def _codex_collect(visible_only=True):
     """Codex 会话列表：归档/子agent 过滤；inProgress + 近期更新 = running。"""
     s, h = codex_conn()
     try:
@@ -403,12 +438,7 @@ def codex_collect(visible_only=True):
             if r["thread_id"] not in latest:
                 latest[r["thread_id"]] = r["status"]
         # 每个线程最后一条模型回复时间（未读判定用）
-        last_msg = {}
-        for r in h.execute(
-            "select thread_id,max(created_at_ms) ms from thread_items "
-            "where item_type='agentMessage' group by thread_id"
-        ):
-            last_msg[r["thread_id"]] = r["ms"] or 0
+        last_msg = _CodexLastMsg(h)
         # Codex 的 threads.project_id 全为空，项目归属靠 cwd 反查 project_roots（最长路径优先）
         roots = [
             (_norm_path(r["path"]).lower().rstrip("\\/"), r["project_id"], r["name"])
@@ -455,7 +485,7 @@ def codex_collect(visible_only=True):
                 "id": tid,
                 "title": _title_of(t),
                 "lm": dt.datetime.fromtimestamp(upd / 1000, TZH8).strftime("%m-%d %H:%M") if upd else "",
-                "lastMsgTs": last_msg.get(tid, 0),
+                "lastMsgTs": last_msg.get(tid, upd),
                 "ws": _norm_path(t["cwd"]),
                 "live": live,
                 "project_id": pid,
@@ -984,6 +1014,65 @@ def codex_quota():
     return out
 
 
+# ---------- 多节点聚合 ----------
+NODES_PATH = os.path.join(HERE, "nodes.json")
+
+
+def load_nodes():
+    """读取 nodes.json：{"name":"本机显示名","nodes":[{"id","name","url"}]}；缺失则只有本机。"""
+    cfg = {}
+    try:
+        with open(NODES_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        pass
+    import socket
+    nodes = [{"id": "local", "name": cfg.get("name") or socket.gethostname(), "url": ""}]
+    for n in cfg.get("nodes", []):
+        if n.get("id") and n.get("url") and n["id"] != "local":
+            nodes.append({"id": n["id"], "name": n.get("name") or n["id"], "url": n["url"].rstrip("/")})
+    return nodes
+
+
+_NO_PROXY = None
+
+
+def _http(url, method="GET", body=None, timeout=15):
+    """直连其他节点（忽略环境 HTTP_PROXY）。返回 (status, bytes, content_type)。"""
+    import urllib.request as ur
+    import urllib.error as ue
+    global _NO_PROXY
+    if _NO_PROXY is None:
+        _NO_PROXY = ur.build_opener(ur.ProxyHandler({}))
+    req = ur.Request(url, data=body, method=method, headers={"Content-Type": "application/json"})
+    try:
+        with _NO_PROXY.open(req, timeout=timeout) as r:
+            return r.status, r.read(), r.headers.get("Content-Type", "application/json; charset=utf-8")
+    except ue.HTTPError as e:
+        return e.code, e.read(), "application/json; charset=utf-8"
+
+
+def nodes_status():
+    """并发探测各节点在线状态（本机恒在线）。"""
+    nodes = load_nodes()
+    out = [None] * len(nodes)
+
+    def probe(i, n):
+        ok = True
+        if n["url"]:
+            try:
+                st, _, _ = _http(n["url"] + "/api/health", timeout=2.5)
+                ok = st == 200
+            except Exception:
+                ok = False
+        out[i] = {"id": n["id"], "name": n["name"], "online": ok, "remote": bool(n["url"])}
+
+    ths = [threading.Thread(target=probe, args=(i, n)) for i, n in enumerate(nodes)]
+    [th.start() for th in ths]
+    [th.join(4) for th in ths]
+    return [o or {"id": n["id"], "name": n["name"], "online": False, "remote": True} for o, n in zip(out, nodes)]
+
+
 # ---------- 前端 ----------
 UI_HTML_PATH = os.path.join(HERE, "index.html")
 
@@ -1006,7 +1095,40 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _node_route(self, method, body=None):
+        """/api/n/<节点>/<rest> → 本机则改写路径继续处理；远端则转发。返回 True 表示已处理。"""
+        u = urlparse(self.path)
+        if u.path == "/api/nodes":
+            self._json({"ok": True, "nodes": nodes_status()})
+            return True
+        if not u.path.startswith("/api/n/"):
+            return False
+        parts = u.path[len("/api/n/"):].split("/", 1)
+        nid, rest = parts[0], "/api/" + (parts[1] if len(parts) > 1 else "")
+        if nid == "local":
+            self.path = rest + ("?" + u.query if u.query else "")
+            return False
+        node = next((n for n in load_nodes() if n["id"] == nid), None)
+        if not node:
+            self._json({"ok": False, "error": "未知节点"}, 404)
+            return True
+        try:
+            st, data, ct = _http(node["url"] + rest + ("?" + u.query if u.query else ""), method, body,
+                                 timeout=45 if method == "POST" else 20)
+        except Exception as e:
+            self._json({"ok": False, "error": f"节点 {node['name']} 不可达: {e}"})
+            return True
+        self.send_response(st)
+        self.send_header("Content-Type", ct)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+        return True
+
     def do_GET(self):
+        if self._node_route("GET"):
+            return
         u = urlparse(self.path)
         path = u.path
         if path in ("/", "/index.html"):
@@ -1085,10 +1207,13 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"ok": False, "error": "not found"}, 404)
 
     def do_POST(self):
-        u = urlparse(self.path)
         n = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(n) if n else b""
+        if self._node_route("POST", raw):
+            return
+        u = urlparse(self.path)
         try:
-            data = json.loads(self.rfile.read(n) or b"{}")
+            data = json.loads(raw or b"{}")
         except Exception:
             data = {}
         # ---- Codex POST ----
