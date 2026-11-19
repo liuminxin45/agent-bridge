@@ -1,0 +1,1261 @@
+#!/usr/bin/env python3
+"""
+Antigravity 中间代理 (agy_bridge)  v2
+
+子命令：
+  serve [--port 8765]   启动本地 Web 服务（前端页面 + API 代理），主入口
+  status [--out] [--json]  一次性生成静态报表（兼容旧用法）
+  meta <id>             查看会话元数据
+  send <id> <内容>       发指令（默认直发；--dry-run 预览）
+
+连接参数（CSRF token + LS 地址）自动从 language_server.exe 发现，重启无需改配置。
+
+数据源：
+  - 会话清单/状态：~/.gemini/antigravity/conversation_summaries.db
+  - 归档标记：~/.gemini/antigravity/annotations/<id>.pbtxt (archived:true)
+  - 对话内容：~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl
+  - 发指令：language_server.exe agentapi send-message
+
+边界：Antigravity 无实时运行状态接口，页面状态来自本地快照；网络断开无直接信号，
+仅由 LS 可达性间接反映。
+"""
+
+import argparse
+import ctypes
+import ctypes.wintypes as wt
+import datetime as dt
+import glob
+import html
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, unquote
+
+TZH8 = dt.timezone(dt.timedelta(hours=8))
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOME = os.path.expanduser("~")
+AGY = os.path.join(HOME, ".gemini", "antigravity")
+LS_EXE = os.path.join(
+    os.environ.get("LOCALAPPDATA", ""),
+    "Programs", "antigravity", "resources", "bin", "language_server.exe",
+)
+CODEX_HOME = os.path.join(HOME, ".codex")
+CODEX_EXE = os.path.join(
+    os.environ.get("LOCALAPPDATA", ""),
+    "Programs", "OpenAI", "Codex", "bin", "codex.exe",
+)
+CODEX_STATE = os.path.join(CODEX_HOME, "state_5.sqlite")
+CODEX_HISTORY = os.path.join(CODEX_HOME, "thread_history_1.sqlite")
+
+
+def codex_conn():
+    if not (os.path.exists(CODEX_STATE) and os.path.exists(CODEX_HISTORY)):
+        raise RuntimeError("未发现 Codex 数据文件，Codex 是否安装/运行过？")
+    s = sqlite3.connect("file:" + CODEX_STATE + "?mode=ro", uri=True)
+    h = sqlite3.connect("file:" + CODEX_HISTORY + "?mode=ro", uri=True)
+    s.row_factory = h.row_factory = sqlite3.Row
+    return s, h
+
+# ---------- Windows 进程命令行读取 ----------
+class UNICODE_STRING(ctypes.Structure):
+    _fields_ = [("Length", wt.USHORT), ("MaximumLength", wt.USHORT), ("Buffer", ctypes.c_void_p)]
+
+
+class PROCESS_BASIC_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("Reserved1", ctypes.c_void_p), ("PebBaseAddress", ctypes.c_void_p),
+        ("Reserved2", ctypes.c_void_p * 2), ("UniqueProcessId", ctypes.c_void_p),
+        ("InheritedFromUniqueProcessId", ctypes.c_void_p),
+    ]
+
+
+def _cmdline(pid):
+    ntdll, k32 = ctypes.WinDLL("ntdll"), ctypes.WinDLL("kernel32")
+    h = k32.OpenProcess(0x0400 | 0x0010, False, pid)
+    if not h:
+        return None
+    try:
+        pbi = PROCESS_BASIC_INFORMATION()
+        if ntdll.NtQueryInformationProcess(h, 0, ctypes.byref(pbi), ctypes.sizeof(pbi), None) != 0:
+            return None
+        if not pbi.PebBaseAddress:
+            return None
+        pp = ctypes.c_void_p()
+        k32.ReadProcessMemory(h, ctypes.c_void_p(pbi.PebBaseAddress + 0x20), ctypes.byref(pp), 8, None)
+        if not pp.value:
+            return None
+        us = UNICODE_STRING()
+        k32.ReadProcessMemory(h, ctypes.c_void_p(pp.value + 0x70), ctypes.byref(us), ctypes.sizeof(us), None)
+        if not us.Buffer:
+            return None
+        buf = ctypes.create_unicode_buffer(us.Length // 2 + 1)
+        k32.ReadProcessMemory(h, ctypes.c_void_p(us.Buffer), buf, us.Length, None)
+        return buf.value
+    finally:
+        k32.CloseHandle(h)
+
+
+def find_ls():
+    out = subprocess.run(
+        ["tasklist", "/FI", "IMAGENAME eq language_server.exe", "/FO", "CSV", "/NH"],
+        capture_output=True, text=True,
+    ).stdout
+    tokens, ports = [], []
+    for m in re.finditer(r'"language_server\.exe","(\d+)"', out):
+        cmd = _cmdline(int(m.group(1))) or ""
+        t = re.search(r"--csrf_token[=\s]+([\w-]+)", cmd)
+        if t and t.group(1) not in tokens:
+            tokens.append(t.group(1))
+        hb = re.search(r"--host_bridge_url=http://127\.0\.0\.1:(\d+)", cmd)
+        if hb and hb.group(1) not in ports:
+            ports.append(hb.group(1))
+    return (tokens[0] if tokens else None), (["5000"] + [p for p in ports if p != "5000"])
+
+
+_conn_cache = {"addr": None, "token": None, "ts": 0}
+
+
+def resolve_conn(force=False):
+    import time
+    now = time.time()
+    if not force and _conn_cache["addr"] and now - _conn_cache["ts"] < 20:
+        return _conn_cache["addr"], _conn_cache["token"]
+    token, ports = find_ls()
+    if not token:
+        raise RuntimeError("未发现 language_server.exe，Antigravity 是否在运行？")
+    addr = None
+    for port in ports:
+        env = os.environ.copy()
+        env["ANTIGRAVITY_LS_ADDRESS"] = f"http://127.0.0.1:{port}"
+        env["ANTIGRAVITY_CSRF_TOKEN"] = token
+        try:
+            r = subprocess.run(
+                [LS_EXE, "agentapi", "get-conversation-metadata", "probe"],
+                capture_output=True, text=True, env=env, timeout=4,
+            )
+            j = json.loads(r.stdout)
+            err = j.get("error", "")
+            if not err or not any(k in err for k in ("Unavailable", "dial", "refused")):
+                addr = f"http://127.0.0.1:{port}"
+                break
+        except Exception:
+            continue
+    if not addr:
+        raise RuntimeError(f"agentapi 探测失败，候选：{ports}")
+    _conn_cache.update(addr=addr, token=token, ts=now)
+    return addr, token
+
+
+def agentapi(args, addr, token, timeout=20, extra_env=None):
+    env = os.environ.copy()
+    env["ANTIGRAVITY_LS_ADDRESS"] = addr
+    env["ANTIGRAVITY_CSRF_TOKEN"] = token
+    if extra_env:
+        env.update(extra_env)
+    r = subprocess.run([LS_EXE, "agentapi"] + args, capture_output=True, text=True, env=env, timeout=timeout)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {"raw": r.stdout or r.stderr}
+
+
+# ---------- 采集 ----------
+def collect_projects():
+    """从会话元数据聚合项目列表：project_id -> 名称(取自工作区路径末段) + 工作区路径。"""
+    db_path = os.path.join(AGY, "conversation_summaries.db")
+    c = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
+    projects = {}
+    for pid, ws, title in c.execute("select project_id,workspace_uris,title from conversation_summaries"):
+        if not pid or pid == "outside-of-project":
+            continue
+        if pid in projects:
+            continue
+        # 从 workspace_uris 取第一个路径末段作为项目名
+        name = pid[:8]
+        m = re.search(r"file:///?([^\[\]/]+(?:/[^\[\]\"]+)*)", ws or "")
+        if m:
+            raw = m.group(1).replace("%3A", ":").rstrip("/")
+            seg = [s for s in raw.split("/") if s]
+            if seg:
+                name = seg[-1]
+        projects[pid] = {"id": pid, "name": name, "workspace": ws or ""}
+    c.close()
+    return list(projects.values())
+
+
+def fmt_lm(s):
+    if not s:
+        return ""
+    try:
+        return dt.datetime.fromisoformat(s).astimezone(TZH8).strftime("%m-%d %H:%M")
+    except Exception:
+        return s
+
+
+def _iso_ms(s):
+    """ISO8601 字符串 -> 毫秒时间戳，失败返回 0。"""
+    if not s:
+        return 0
+    try:
+        d = dt.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=TZH8)
+        return int(d.timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+def _agy_last_msg_ts(cid):
+    """读会话 transcript 尾部，取最后一条有效模型回复的时间戳（毫秒）。"""
+    p = os.path.join(AGY, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    if not os.path.exists(p):
+        return 0
+    last = 0
+    try:
+        with open(p, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 200000))
+            for line in f:
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                if o.get("type") == "PLANNER_RESPONSE" and (o.get("content") or "").strip():
+                    ts = _iso_ms(o.get("created_at"))
+                    if ts > last:
+                        last = ts
+    except Exception:
+        pass
+    return last
+
+
+def collect(visible_only=True):
+    db_path = os.path.join(AGY, "conversation_summaries.db")
+    conv = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
+    cols = [r[1] for r in conv.execute("PRAGMA table_info(conversation_summaries)")]
+    summaries = {}
+    for row in conv.execute("select * from conversation_summaries"):
+        d = dict(zip(cols, row))
+        summaries[d["conversation_id"]] = d
+    conv.close()
+
+    archived = {}
+    for f in glob.glob(os.path.join(AGY, "annotations", "*.pbtxt")):
+        cid = os.path.basename(f)[:-6]
+        text = open(f, "r", encoding="utf-8", errors="replace").read().replace(" ", "")
+        archived[cid] = "archived:true" in text
+
+    # 统计每个父会话下正在运行的子 agent（status RUNNING 或 not_fully_idle）
+    active_children = {}
+    for d in summaries.values():
+        st = d.get("status", "")
+        nfi = d.get("not_fully_idle", 0)
+        parent = d.get("parent_conversation_id", "")
+        if parent and (nfi or "RUNNING" in st):
+            active_children.setdefault(parent, []).append(
+                (d.get("agent_name") or "子agent", d.get("step_count", 0))
+            )
+
+    rows = []
+    for cid, d in summaries.items():
+        a = archived.get(cid, False)
+        depth = d.get("nesting_depth", 0)
+        killed = d.get("killed", 0)
+        if visible_only and (a or depth or killed):
+            continue
+        ws = (d.get("workspace_uris", "") or "").replace('["file://', "").replace('"]', "").replace('"', "").replace("\\", "/")
+        st = d.get("status", "")
+        nfi = d.get("not_fully_idle", 0)
+        if "RUNNING" in st or nfi:
+            live = "running"
+        elif killed:
+            live = "killed"
+        else:
+            live = "idle"
+        kids = active_children.get(cid, [])
+        pid = d.get("project_id", "") or ""
+        # 项目名：从 workspace 路径末段取（与 collect_projects 一致）
+        pname = ""
+        if pid and pid != "outside-of-project":
+            seg = [s for s in ws.split("/") if s and not s.startswith("file:")]
+            pname = seg[-1] if seg else pid[:8]
+        rows.append({
+            "id": cid,
+            "title": d.get("title", "") or f"(会话 {cid[:8]})",
+            "lm": fmt_lm(d.get("last_modified_time", "")),
+            "lastMsgTs": _agy_last_msg_ts(cid),
+            "steps": d.get("step_count", 0),
+            "agent": d.get("agent_name", "") or "-",
+            "ws": ws,
+            "live": live,
+            "project_id": pid if pid != "outside-of-project" else "",
+            "project": pname,
+            "subagents": [{"name": n, "steps": s} for n, s in kids],
+        })
+    rows.sort(key=lambda r: (r["live"] != "running", r["lm"]), reverse=False)
+    # running 置顶，其余按时间倒序
+    running = [r for r in rows if r["live"] == "running"]
+    others = sorted((r for r in rows if r["live"] != "running"), key=lambda r: r["lm"], reverse=True)
+    return running + others
+
+
+def _is_bridge_msg(content):
+    """agentapi send-message 的消息：sender=system 或 sender=<会话id>（无 /task-N，排除子 agent 通知）。"""
+    m = re.search(r"sender=(\S+)", content)
+    return bool(m) and "/task-" not in m.group(1) and "[Message]" in content
+
+
+def read_transcript(cid, limit=100):
+    """
+    返回最近的"对话"消息（你的输入 + 模型最终回复），从 transcript.jsonl 读取。
+    只显示最终回复，过滤掉：
+      - 思考（thinking）、工具调用（tool_calls）、工具结果（GENERIC）
+      - 系统消息 / 错误消息 / 检查点
+    判断依据：只保留 USER_INPUT 和有 content 的 PLANNER_RESPONSE。
+    """
+    p = os.path.join(AGY, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    if not os.path.exists(p):
+        return []
+    out = []
+    with open(p, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            src = o.get("source", "")
+            typ = o.get("type", "")
+            content = (o.get("content") or "").strip()
+
+            # 桥接发出的消息：agentapi send-message 在 AGY 里记为 SYSTEM_MESSAGE + sender=system
+            is_bridge = (typ == "SYSTEM_MESSAGE" and _is_bridge_msg(content))
+            is_user = typ == "USER_INPUT" and src == "USER_EXPLICIT"
+            is_final = typ == "PLANNER_RESPONSE" and bool(content)
+            if not (is_user or is_final or is_bridge):
+                continue
+
+            if is_bridge:
+                # 提取 [Message] ... content=真实内容，直到 </SYSTEM_MESSAGE>
+                m = re.search(r"content=([\s\S]*?)\s*</SYSTEM_MESSAGE>", content)
+                if not m:
+                    continue
+                content = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", m.group(1), flags=re.S).strip()
+            elif is_user:
+                # 去掉 <USER_REQUEST> 包装与元数据噪音
+                m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
+                if m:
+                    content = m.group(1)
+                content = re.sub(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT)>.*?</\1>", "", content, flags=re.S)
+                content = content.strip()
+
+            if not content:
+                continue
+            # 单条回复上限，防止超长消息拖垮页面
+            if len(content) > 4000:
+                content = content[:4000] + "\n\n…（内容过长已截断，完整见本地 transcript）"
+            out.append({
+                "role": "user" if (is_user or is_bridge) else "model",
+                "type": "bridge" if is_bridge else typ,
+                "time": (o.get("created_at") or "")[11:16],
+                "ts": _iso_ms(o.get("created_at")),
+                "model": o.get("model", ""),
+                "text": content,
+            })
+    return out[-limit:]
+
+
+# ---------- Codex 采集与操作 ----------
+def _norm_path(p):
+    return (p or "").replace("\\\\?\\", "").rstrip("\\/")
+
+
+def _title_of(row):
+    name = (row["name"] or "").strip()
+    if name:
+        # 个别 name 含乱码，长度异常时回退 title
+        if len(name) < 120:
+            return name
+    t = (row["title"] or "").strip()
+    return t[:80] if t else f"(会话 {row['id'][:8]})"
+
+
+def codex_collect(visible_only=True):
+    """Codex 会话列表：归档/子agent 过滤；inProgress + 近期更新 = running。"""
+    s, h = codex_conn()
+    try:
+        # 子 agent 线程（spawn edge 的 child）不显示
+        child_ids = {r[0] for r in s.execute("select child_thread_id from thread_spawn_edges")}
+        # 每个线程最新 turn 状态
+        latest = {}
+        for r in h.execute(
+            "select thread_id,status,rollout_ordinal from thread_turns "
+            "order by thread_id,rollout_ordinal desc"
+        ):
+            if r["thread_id"] not in latest:
+                latest[r["thread_id"]] = r["status"]
+        # 每个线程最后一条模型回复时间（未读判定用）
+        last_msg = {}
+        for r in h.execute(
+            "select thread_id,max(created_at_ms) ms from thread_items "
+            "where item_type='agentMessage' group by thread_id"
+        ):
+            last_msg[r["thread_id"]] = r["ms"] or 0
+        # Codex 的 threads.project_id 全为空，项目归属靠 cwd 反查 project_roots（最长路径优先）
+        roots = [
+            (_norm_path(r["path"]).lower().rstrip("\\/"), r["project_id"], r["name"])
+            for r in s.execute(
+                "select pr.project_id, pr.path, p.name from project_roots pr "
+                "join projects p on p.id=pr.project_id order by length(pr.path) desc"
+            )
+        ]
+
+        def project_of(cwd):
+            c = _norm_path(cwd).lower().rstrip("\\/")
+            if not c:
+                return "", ""
+            for path, pid, name in roots:
+                if c == path or c.startswith(path + "\\"):
+                    return pid, name
+            return "", ""
+
+        goals = codex_goals()
+        now_ms = int(time.time() * 1000)
+        now_s = time.time()
+        rows = []
+        for t in s.execute("select * from threads"):
+            tid = t["id"]
+            if visible_only and (
+                t["archived"] or t["thread_source"] == "subagent" or tid in child_ids
+            ):
+                continue
+            st = latest.get(tid, "")
+            upd = t["updated_at_ms"] or (t["updated_at"] or 0) * 1000
+            # running 判定用 rollout 文件实际修改时间：真在跑的会话 rollout 持续写入，
+            # 卡死的 turn 只在 SQLite 投影里残留 inProgress（updated_at 是 abort/握手时间），
+            # rollout 早已停止更新 —— 用它能过滤掉僵尸会话。
+            rp = _norm_path(t["rollout_path"])
+            roll_age = (now_s - os.path.getmtime(rp)) if (rp and os.path.exists(rp)) else 1e9
+            fresh = roll_age <= 120  # 2 分钟内有写入才算活跃
+            live = "running" if st == "inProgress" and fresh else "idle"
+            pid, pname = project_of(t["cwd"])
+            if t["project_id"]:
+                pr = s.execute("select name from projects where id=?", (t["project_id"],)).fetchone()
+                if pr:
+                    pid, pname = t["project_id"], pr["name"]
+            rows.append({
+                "id": tid,
+                "title": _title_of(t),
+                "lm": dt.datetime.fromtimestamp(upd / 1000, TZH8).strftime("%m-%d %H:%M") if upd else "",
+                "lastMsgTs": last_msg.get(tid, 0),
+                "ws": _norm_path(t["cwd"]),
+                "live": live,
+                "project_id": pid,
+                "project": pname,
+                "model": t["model"] or "",
+                "source": t["source"] or "",
+                "originator": t["originator"] or "",
+                "goal": (goals.get(tid) or {}).get("status", ""),
+                "pinned": bool(t["is_pinned"]),
+                "subagents": [],
+            })
+        running = [r for r in rows if r["live"] == "running"]
+        others = sorted((r for r in rows if r["live"] != "running"), key=lambda r: r["lm"], reverse=True)
+        return running + others
+    finally:
+        s.close()
+        h.close()
+
+
+def codex_projects():
+    s, _ = codex_conn()
+    try:
+        out = []
+        for p in s.execute("select id,name from projects order by position"):
+            root = s.execute(
+                "select path from project_roots where project_id=? order by position limit 1",
+                (p["id"],),
+            ).fetchone()
+            out.append({"id": p["id"], "name": p["name"], "workspace": _norm_path(root["path"]) if root else ""})
+        return out
+    finally:
+        s.close()
+
+
+def _items_from_sqlite(h, tid, limit):
+    out = []
+    q = (
+        "select item_type,item_json,created_at_ms,rollout_ordinal from thread_items "
+        "where thread_id=? and item_type in ('userMessage','agentMessage') "
+        "order by rollout_ordinal,created_at_ms"
+    )
+    for r in h.execute(q, (tid,)):
+        try:
+            o = json.loads(r["item_json"])
+        except Exception:
+            continue
+        if r["item_type"] == "userMessage":
+            parts = []
+            for c in o.get("content", []):
+                if c.get("type") in ("text", "input_text"):
+                    parts.append(c.get("text", ""))
+            text = "\n".join(parts).strip()
+            # 过滤系统注入的上下文消息
+            if not text or (text.startswith("<") and ">" in text[:200] and text.endswith(">")):
+                continue
+            role = "user"
+        else:
+            text = (o.get("text") or "").strip()
+            if not text:
+                continue
+            role = "model"
+        if len(text) > 4000:
+            text = text[:4000] + "\n\n…（内容过长已截断）"
+        ms = r["created_at_ms"] or 0
+        out.append({
+            "role": role,
+            "type": r["item_type"],
+            "time": dt.datetime.fromtimestamp(ms / 1000, TZH8).strftime("%H:%M") if ms else "",
+            "ts": ms,
+            "model": "",
+            "text": text,
+        })
+    return out[-limit:]
+
+
+def _items_from_rollout(path, limit):
+    """旧会话兜底：从 rollout jsonl 解析 user/assistant 消息。"""
+    out = []
+    path = _norm_path(path)
+    if not path or not os.path.exists(path):
+        return out
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if o.get("type") != "response_item":
+                continue
+            p = o.get("payload", {})
+            if p.get("type") != "message" or p.get("role") not in ("user", "assistant"):
+                continue
+            parts = []
+            for c in p.get("content", []):
+                if c.get("type") in ("input_text", "output_text", "text"):
+                    parts.append(c.get("text", ""))
+            text = "\n".join(parts).strip()
+            if not text or (text.startswith("<") and ">" in text[:200] and text.endswith(">")):
+                continue
+            if len(text) > 4000:
+                text = text[:4000] + "\n\n…（内容过长已截断）"
+            ts = o.get("timestamp", "")
+            out.append({
+                "role": "user" if p["role"] == "user" else "model",
+                "type": "message",
+                "time": ts[11:16] if ts else "",
+                "ts": _iso_ms(ts),
+                "model": "",
+                "text": text,
+            })
+    return out[-limit:]
+
+
+def codex_transcript(tid, limit=100):
+    s, h = codex_conn()
+    try:
+        t = s.execute("select * from threads where id=?", (tid,)).fetchone()
+        if not t:
+            raise RuntimeError("会话不存在")
+        items = _items_from_sqlite(h, tid, limit)
+        if not items:
+            items = _items_from_rollout(t["rollout_path"], limit)
+        info = {r["id"]: r for r in codex_collect(True)}.get(tid, {})
+        return {
+            "title": _title_of(t),
+            "ws": _norm_path(t["cwd"]),
+            "project": info.get("project", ""),
+            "model": t["model"] or "",
+            "live": info.get("live", ""),
+            "goal": codex_goals(tid),
+            "messages": items,
+        }
+    finally:
+        s.close()
+        h.close()
+
+
+def codex_send(tid, content):
+    if not os.path.exists(CODEX_EXE):
+        raise RuntimeError(f"未找到 codex.exe: {CODEX_EXE}")
+    r = subprocess.run(
+        [CODEX_EXE, "queue", "--thread", tid, "--message", content],
+        capture_output=True, text=True, timeout=40,
+    )
+    out = (r.stdout or "").strip()
+    err = (r.stderr or "").strip()
+    if r.returncode != 0:
+        # 去掉 CLI 启动时的无害 warning
+        tail = "\n".join(x for x in err.splitlines() if "stale arg0" not in x)
+        raise RuntimeError((tail or out or "queue 失败")[:400])
+    return {"stdout": out[-400:], "stderr": err[-200:]}
+
+
+def codex_stop(tid):
+    """停止会话：通过 app-server RPC 中断；桌面会话被锁时给出明确提示。"""
+    try:
+        r = codex_interrupt(tid)
+        return {"ok": True, "method": "rpc", **r}
+    except Exception as e:
+        msg = str(e)
+        if "thread-writer-locks" in msg or "Access is denied" in msg or "thread not found" in msg:
+            return {
+                "ok": False,
+                "error": "该会话由 Codex 桌面端持有，桥接无法从外部中断，请在 Codex 客户端里停止。",
+                "detail": msg[:200],
+            }
+        return {"ok": False, "error": msg[:300]}
+
+
+def _codex_active_turn(tid):
+    """从 rollout 文件尾部寻找最近未结束的 task_started turn_id。"""
+    try:
+        s, _ = codex_conn()
+        try:
+            row = s.execute("select rollout_path from threads where id=?", (tid,)).fetchone()
+        finally:
+            s.close()
+        rp = _norm_path(row["rollout_path"]) if row else ""
+        if not rp or not os.path.exists(rp):
+            return ""
+        active = ""
+        with open(rp, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 524288))
+            for raw in f:
+                try:
+                    o = json.loads(raw)
+                except Exception:
+                    continue
+                if o.get("type") != "event_msg":
+                    continue
+                p = o.get("payload") or {}
+                pt = p.get("type", "")
+                if pt == "task_started":
+                    active = p.get("turn_id") or ""
+                elif pt in ("task_complete", "task_interrupted", "turn_aborted"):
+                    active = ""
+        return active
+    except Exception:
+        return ""
+
+
+def codex_interrupt(tid):
+    """通过 app-server JSON-RPC 中断会话当前 turn。turnId 优先从 rollout 解析（权威），回退 thread/read。"""
+    if not os.path.exists(CODEX_EXE):
+        raise RuntimeError(f"未找到 codex.exe: {CODEX_EXE}")
+    active_turn = _codex_active_turn(tid)
+    p = subprocess.Popen(
+        [CODEX_EXE, "app-server", "--stdio"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    q = __import__("queue").Queue()
+
+    def reader():
+        for line in p.stdout:
+            q.put(line.strip())
+    threading.Thread(target=reader, daemon=True).start()
+
+    def send(o):
+        p.stdin.write(json.dumps(o) + "\n")
+        p.stdin.flush()
+
+    def wait_resp(rid, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                o = json.loads(q.get(timeout=0.5))
+                if o.get("id") == rid:
+                    return o
+            except Exception:
+                continue
+        return None
+
+    try:
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+              "params": {"clientInfo": {"name": "agy-bridge", "version": "1.0"},
+                         "protocolVersion": "0.2.0"}})
+        r = wait_resp(1, 12)
+        if not r or "error" in r:
+            raise RuntimeError(f"app-server 握手失败: {str(r)[:200]}")
+        send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+        # 先 resume 加入运行中的线程（thread_id 命中 running thread 时 app-server 会 rejoin），
+        # 否则 turn/interrupt 会报 thread not found（桌面会话由另一个 app-server 持有）
+        send({"jsonrpc": "2.0", "id": 2, "method": "thread/resume",
+              "params": {"threadId": tid, "excludeTurns": True}})
+        rr = wait_resp(2, 12)
+        if rr and "error" in rr:
+            # resume 失败不致命，继续尝试 interrupt
+            pass
+
+        turn_id = active_turn
+        if not turn_id:
+            # rollout 没解析到，回退 app-server thread/read
+            send({"jsonrpc": "2.0", "id": 20, "method": "thread/read",
+                  "params": {"threadId": tid, "includeTurns": True}})
+            r = wait_resp(20, 12)
+            turns = (r or {}).get("result", {}).get("thread", {}).get("turns", [])
+            inprog = [t for t in turns if t.get("status") == "inProgress"]
+            if inprog:
+                turn_id = inprog[-1]["id"]
+        if not turn_id:
+            return {"ok": True, "note": "会话没有进行中的 turn，无需中断", "turn": ""}
+        send({"jsonrpc": "2.0", "id": 3, "method": "turn/interrupt",
+              "params": {"threadId": tid, "turnId": turn_id}})
+        r = wait_resp(3, 12)
+        if r and "error" in r:
+            raise RuntimeError(f"turn/interrupt 失败: {json.dumps(r['error'], ensure_ascii=False)[:300]}")
+        return {"ok": True, "turn": turn_id, "note": "已发送中断"}
+    finally:
+        try:
+            p.stdin.close()
+        except Exception:
+            pass
+        try:
+            p.terminate()
+            p.wait(timeout=3)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+
+# ---------- Goal（目标）适配 ----------
+CODEX_GOALS = os.path.join(CODEX_HOME, "goals_1.sqlite")
+_GOAL_STATUS_MAP = {"usage_limited": "usageLimited", "budget_limited": "budgetLimited"}
+
+
+def _goal_row(r):
+    return {
+        "objective": r["objective"],
+        "status": _GOAL_STATUS_MAP.get(r["status"], r["status"]),
+        "tokenBudget": r["token_budget"],
+        "tokensUsed": r["tokens_used"],
+        "timeUsedSeconds": r["time_used_seconds"],
+        "updatedAt": r["updated_at_ms"],
+    }
+
+
+def codex_goals(tid=None):
+    """读 Codex goals_1.sqlite：tid 给定返回单个 goal(或 None)，否则返回 {thread_id: goal}。"""
+    if not os.path.exists(CODEX_GOALS):
+        return None if tid else {}
+    c = sqlite3.connect("file:" + CODEX_GOALS + "?mode=ro", uri=True)
+    c.row_factory = sqlite3.Row
+    try:
+        if tid:
+            r = c.execute("select * from thread_goals where thread_id=?", (tid,)).fetchone()
+            return _goal_row(r) if r else None
+        return {r["thread_id"]: _goal_row(r) for r in c.execute("select * from thread_goals")}
+    except Exception:
+        return None if tid else {}
+    finally:
+        c.close()
+
+
+def _codex_rpc(tid, method, params):
+    """起临时 app-server，resume 线程后调用一个 RPC；桌面端持锁时给出明确错误。"""
+    if not os.path.exists(CODEX_EXE):
+        raise RuntimeError(f"未找到 codex.exe: {CODEX_EXE}")
+    p = subprocess.Popen(
+        [CODEX_EXE, "app-server", "--stdio"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    q = __import__("queue").Queue()
+    threading.Thread(target=lambda: [q.put(l.strip()) for l in p.stdout], daemon=True).start()
+
+    def send(o):
+        p.stdin.write(json.dumps(o) + "\n")
+        p.stdin.flush()
+
+    def wait(rid, timeout=12):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                o = json.loads(q.get(timeout=0.5))
+                if o.get("id") == rid:
+                    return o
+            except Exception:
+                continue
+        return None
+
+    try:
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+              "params": {"clientInfo": {"name": "agy-bridge", "version": "1.0"}, "protocolVersion": "0.2.0"}})
+        r = wait(1)
+        if not r or "error" in r:
+            raise RuntimeError(f"app-server 握手失败: {str(r)[:200]}")
+        send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        send({"jsonrpc": "2.0", "id": 2, "method": "thread/resume",
+              "params": {"threadId": tid, "excludeTurns": True}})
+        wait(2)
+        send({"jsonrpc": "2.0", "id": 3, "method": method, "params": dict(params, threadId=tid)})
+        r = wait(3)
+        if r is None:
+            raise RuntimeError("app-server 无响应")
+        if "error" in r:
+            raise RuntimeError(json.dumps(r["error"], ensure_ascii=False)[:300])
+        return r.get("result") or {}
+    finally:
+        try:
+            p.stdin.close()
+            p.terminate()
+            p.wait(timeout=3)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+
+def codex_goal_action(tid, action, objective=""):
+    """action: set(设置/替换目标) / pause / resume / clear。"""
+    try:
+        if action == "set":
+            if not objective.strip():
+                return {"ok": False, "error": "目标内容为空"}
+            _codex_rpc(tid, "thread/goal/set",
+                       {"objective": objective.strip(), "status": "active", "origin": "user"})
+        elif action == "pause":
+            _codex_rpc(tid, "thread/goal/set", {"status": "paused", "origin": "user"})
+        elif action == "resume":
+            _codex_rpc(tid, "thread/goal/set", {"status": "active", "origin": "user"})
+        elif action == "clear":
+            _codex_rpc(tid, "thread/goal/clear", {})
+        else:
+            return {"ok": False, "error": "未知操作"}
+        return {"ok": True, "goal": codex_goals(tid)}
+    except Exception as e:
+        msg = str(e)
+        if "thread-writer-locks" in msg or "Access is denied" in msg or "thread not found" in msg:
+            return {"ok": False, "error": "该会话由 Codex 桌面端持有，桥接无法从外部修改目标，请在 Codex 客户端用 /goal 操作。"}
+        return {"ok": False, "error": msg[:300]}
+
+
+AGY_GOAL_NOTE = (
+    "The user has marked this task with /goal, indicating that this task is intended to run for a long time "
+    "without user input, e.g. overnight. You should be extra thorough and only stop when you are confident the "
+    "goal has been completely fulfilled. The system will force you to continue execution, prompting you to audit "
+    "your work until completion. Once complete, include <!-- GOAL_COMPLETE --> in your response. If the user "
+    "explicitly asked to stop or cancel this goal, include <!-- GOAL_CANCELLED --> in your response to cancel the goal."
+)
+
+
+def agy_goal(cid):
+    """AGY 的 /goal 没有独立存储：从 transcript 找最后一条以 /goal 开头的用户输入，
+    再看其后模型回复里的 GOAL_COMPLETE / GOAL_CANCELLED 标记判定状态。"""
+    p = os.path.join(AGY, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    if not os.path.exists(p):
+        return None
+    goal = None
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                typ, content = o.get("type", ""), o.get("content") or ""
+                if typ == "USER_INPUT" and o.get("source") == "USER_EXPLICIT":
+                    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
+                    txt = (m.group(1) if m else content).strip()
+                    if txt.startswith("/goal"):
+                        goal = {"objective": txt[5:].strip(), "status": "active", "updatedAt": _iso_ms(o.get("created_at"))}
+                elif typ == "SYSTEM_MESSAGE" and _is_bridge_msg(content) and "/goal" in content \
+                        :
+                    m = re.search(r"content=([\s\S]*?)\s*</SYSTEM_MESSAGE>", content)
+                    t = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", m.group(1) if m else "", flags=re.S).strip()
+                    if t.startswith("/goal"):
+                        goal = {"objective": t[5:].strip(), "status": "active", "updatedAt": _iso_ms(o.get("created_at"))}
+                elif goal and typ == "PLANNER_RESPONSE":
+                    if "<!-- GOAL_COMPLETE -->" in content:
+                        goal["status"] = "complete"
+                    elif "<!-- GOAL_CANCELLED -->" in content:
+                        goal["status"] = "cancelled"
+    except Exception:
+        return None
+    return goal
+
+
+def agy_goal_set(cid, objective):
+    """向 AGY 会话发送 /goal 指令（桥接消息不会触发斜杠命令，手工附带 goal 说明）。"""
+    objective = objective.strip()
+    if not objective:
+        return {"ok": False, "error": "目标内容为空"}
+    addr, token = resolve_conn(force=True)
+    content = f"/goal {objective}\n\n<ADDITIONAL_METADATA>\n/goal is a [Slash Command]:\n{AGY_GOAL_NOTE}\n</ADDITIONAL_METADATA>"
+    j = agentapi(["send-message", cid, content], addr, token)
+    if "error" in j:
+        return {"ok": False, "error": j["error"]}
+    return {"ok": True}
+
+
+def agy_goal_cancel(cid):
+    addr, token = resolve_conn(force=True)
+    j = agentapi(["send-message", cid,
+                  "取消当前 /goal 目标，停止继续执行。请在回复中包含 <!-- GOAL_CANCELLED -->。"], addr, token)
+    return {"ok": False, "error": j["error"]} if "error" in j else {"ok": True}
+
+
+def codex_quota():
+    """额度余量：app-server account/rateLimits/read（官方协议）。返回各 bucket 的 5h/周窗口已用百分比与重置时间。"""
+    if not os.path.exists(CODEX_EXE):
+        raise RuntimeError("未找到 codex.exe")
+    p = subprocess.Popen(
+        [CODEX_EXE, "app-server", "--stdio"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    q = __import__("queue").Queue()
+    threading.Thread(target=lambda: [q.put(l.strip()) for l in p.stdout], daemon=True).start()
+
+    def send(o):
+        p.stdin.write(json.dumps(o) + "\n")
+        p.stdin.flush()
+
+    def wait(rid, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                o = json.loads(q.get(timeout=0.5))
+                if o.get("id") == rid:
+                    return o
+            except Exception:
+                continue
+        return None
+
+    try:
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+              "params": {"clientInfo": {"name": "agy-bridge", "version": "1.0"}, "protocolVersion": "0.2.0"}})
+        if not wait(1):
+            raise RuntimeError("app-server 握手失败")
+        send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"})
+        r = wait(2)
+        if not r or "error" in r:
+            raise RuntimeError(json.dumps((r or {}).get("error", "无响应"), ensure_ascii=False)[:200])
+        res = r["result"]
+    finally:
+        try:
+            p.stdin.close()
+            p.terminate()
+            p.wait(timeout=3)
+        except Exception:
+            pass
+
+    def win(w):
+        if not w:
+            return None
+        return {"usedPercent": w.get("usedPercent", 0), "remainingPercent": 100 - w.get("usedPercent", 0),
+                "windowMins": w.get("windowDurationMins"), "resetsAt": (w.get("resetsAt") or 0) * 1000}
+
+    buckets = res.get("rateLimitsByLimitId") or {"codex": res.get("rateLimits") or {}}
+    out = []
+    for k, v in buckets.items():
+        cr = v.get("credits") or {}
+        out.append({"id": k, "name": v.get("limitName") or v.get("normalModelSlug") or k,
+                    "plan": v.get("planType"), "primary": win(v.get("primary")),
+                    "secondary": win(v.get("secondary")),
+                    "credits": cr.get("balance") if cr.get("hasCredits") else None,
+                    "unlimited": bool(cr.get("unlimited"))})
+    return out
+
+
+# ---------- 前端 ----------
+UI_HTML_PATH = os.path.join(HERE, "index.html")
+
+
+def load_ui_page():
+    with open(UI_HTML_PATH, "rb") as f:
+        return f.read()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        path = u.path
+        if path in ("/", "/index.html"):
+            body = load_ui_page()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/health":
+            try:
+                addr, token = resolve_conn()
+                self._json({"ok": bool(addr and token), "addr": addr or ""})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/sessions":
+            try:
+                self._json({"ok": True, "sessions": collect(True), "projects": collect_projects()})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path.startswith("/api/transcript/"):
+            cid = unquote(path[len("/api/transcript/"):])
+            try:
+                q = parse_qs(u.query)
+                limit = min(int(q.get("limit", ["100"])[0]), 100)
+                meta = {r["id"]: r for r in collect(True)}
+                info = meta.get(cid, {})
+                self._json({
+                    "ok": True,
+                    "title": info.get("title", ""),
+                    "ws": info.get("ws", ""),
+                    "project": info.get("project", ""),
+                    "live": info.get("live", ""),
+                    "subagents": info.get("subagents", []),
+                    "goal": agy_goal(cid),
+                    "messages": read_transcript(cid, limit),
+                })
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        # ---- Codex API ----
+        if path == "/api/codex/health":
+            try:
+                ok = os.path.exists(CODEX_EXE) and os.path.exists(CODEX_STATE)
+                self._json({"ok": ok, "error": "" if ok else "未发现 Codex CLI 或数据文件"})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/codex/sessions":
+            try:
+                self._json({"ok": True, "sessions": codex_collect(True), "projects": codex_projects()})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/codex/quota":
+            try:
+                self._json({"ok": True, "quota": codex_quota()})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path.startswith("/api/codex/transcript/"):
+            cid = unquote(path[len("/api/codex/transcript/"):])
+            try:
+                q = parse_qs(u.query)
+                limit = min(int(q.get("limit", ["100"])[0]), 100)
+                d = codex_transcript(cid, limit)
+                d["ok"] = True
+                self._json(d)
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        self._json({"ok": False, "error": "not found"}, 404)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        n = int(self.headers.get("Content-Length", 0))
+        try:
+            data = json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            data = {}
+        # ---- Codex POST ----
+        if u.path in ("/api/codex/send", "/api/codex/stop"):
+            try:
+                if u.path == "/api/codex/stop":
+                    tid = data.get("id", "")
+                    if not tid:
+                        self._json({"ok": False, "error": "缺少 id"})
+                        return
+                    r = codex_stop(tid)
+                    self._json({"ok": bool(r.get("ok")), "result": r})
+                    return
+                # /api/codex/send
+                tid, text = data.get("id", ""), data.get("content", "")
+                if not tid or not text:
+                    self._json({"ok": False, "error": "缺少 id 或 content"})
+                    return
+                r = codex_send(tid, text)
+                self._json({"ok": True, "result": r})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if u.path in ("/api/goal", "/api/codex/goal"):
+            try:
+                cid, action = data.get("id", ""), data.get("action", "set")
+                obj = data.get("objective", "")
+                if not cid:
+                    self._json({"ok": False, "error": "缺少 id"})
+                    return
+                if u.path == "/api/codex/goal":
+                    self._json(codex_goal_action(cid, action, obj))
+                elif action == "set":
+                    self._json(agy_goal_set(cid, obj))
+                elif action == "clear":
+                    self._json(agy_goal_cancel(cid))
+                else:
+                    self._json({"ok": False, "error": "AGY 仅支持设置/取消目标"})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if u.path != "/api/send":
+            self._json({"ok": False, "error": "not found"}, 404)
+            return
+        try:
+            addr, token = resolve_conn(force=True)
+            cid, content = data.get("id", ""), data.get("content", "")
+            if not cid or not content:
+                self._json({"ok": False, "error": "缺少 id 或 content"})
+                return
+            j = agentapi(["send-message", cid, content], addr, token)
+            if "error" in j:
+                self._json({"ok": False, "error": j["error"]})
+            else:
+                self._json({"ok": True, "result": j.get("response", j)})
+        except Exception as e:
+            self._json({"ok": False, "error": str(e)})
+
+
+def cmd_serve(args):
+    # 默认绑 localhost（本机用）；--host 可绑 Tailscale IP 等，供远程访问
+    host = args.host or "localhost"
+    srv = ThreadingHTTPServer((host, args.port), Handler)
+    print(f"Antigravity 桥接已启动: http://{host}:{args.port}")
+    print("Ctrl+C 停止")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止")
+        srv.shutdown()
+
+
+# ---------- 兼容旧子命令 ----------
+CSS_OLD = """
+:root{--bg:#f8f9fc;--card:#fff;--ink:#0f172a;--mut:#64748b;--line:#e2e8f0}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1017;--card:#181d2a;--ink:#f1f5f9;--mut:#8b9bb4;--line:#232a3b}}
+*{box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC',sans-serif;background:var(--bg);color:var(--ink);margin:0;font-size:13.5px;line-height:1.5}
+.banner{background:linear-gradient(120deg,#4f46e5,#6366f1 50%,#0ea5e9);color:#fff;padding:22px 28px}
+.banner h1{margin:0;font-size:19px;font-weight:600}.banner p{margin:6px 0 0;opacity:.9;font-size:12px}
+.wrap{max-width:1100px;margin:0 auto;padding:20px 24px 48px}
+.tbl-box{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th,td{padding:10px 14px;text-align:left;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:none}
+th{background:rgba(148,163,184,.08);color:var(--mut);font-size:12px;font-weight:600;white-space:nowrap}
+@media(max-width:680px){
+  .banner{padding:18px 16px}.wrap{padding:14px 12px 36px}
+  table,thead,tbody,tr,td{display:block;width:100%}
+  thead{display:none}
+  tr{padding:12px 14px;border-bottom:1px solid var(--line)}
+  tr:last-child{border-bottom:none}
+  td{padding:2px 0;border:none;font-size:13px}
+  td:nth-child(1){font-size:11.5px;color:var(--mut)}
+  td:nth-child(2){font-weight:600;font-size:14px;margin:2px 0}
+  td:nth-child(3),td:nth-child(4){font-size:12px;color:var(--mut)}
+}
+"""
+
+
+def cmd_status(args):
+    rows = collect(False)
+    ts = dt.datetime.now(TZH8).strftime("%Y-%m-%d %H:%M:%S")
+    trs = "".join(
+        f"<tr><td>{r['lm']}</td><td>{html.escape(r['title'][:60])}</td><td>步数 {r['steps']}</td><td>{html.escape(unquote(r['ws'])[:70])}</td></tr>"
+        for r in rows
+    )
+    doc = (
+        f"<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>Antigravity 会话状态</title><style>{CSS_OLD}</style></head>"
+        f"<body><div class='banner'><h1>Antigravity 会话状态</h1><p>{ts} · {len(rows)} 会话</p></div>"
+        f"<div class='wrap'><div class='tbl-box'><table><thead><tr><th>时间</th><th>会话</th><th>步数</th><th>工作区</th></tr></thead>"
+        f"<tbody>{trs}</tbody></table></div></div></body></html>"
+    )
+    out = args.out or os.path.join(HERE, "agy_report.html")
+    open(out, "w", encoding="utf-8").write(doc)
+    if args.json:
+        json.dump(rows, open(args.json, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    print(f"OK sessions={len(rows)} report={out}")
+
+
+def cmd_meta(args):
+    addr, token = resolve_conn()
+    print(json.dumps(agentapi(["get-conversation-metadata", args.id], addr, token), ensure_ascii=False, indent=2))
+
+
+def cmd_send(args):
+    if args.dry_run:
+        print(f"[DRY-RUN] send {args.id[:8]}: {args.content}")
+        return
+    addr, token = resolve_conn(force=True)
+    print(json.dumps(agentapi(["send-message", args.id, args.content], addr, token), ensure_ascii=False, indent=2))
+
+
+def main():
+    p = argparse.ArgumentParser(description="Antigravity 中间代理")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    ps = sub.add_parser("serve", help="启动本地 Web 服务")
+    ps.add_argument("--port", type=int, default=8765)
+    ps.add_argument("--host", default="localhost", help="绑定地址，默认 localhost；远程访问传 Tailscale IP")
+    ps.set_defaults(fn=cmd_serve)
+
+    pst = sub.add_parser("status", help="生成静态报表")
+    pst.add_argument("--out")
+    pst.add_argument("--json")
+    pst.set_defaults(fn=cmd_status)
+
+    pm = sub.add_parser("meta")
+    pm.add_argument("id")
+    pm.set_defaults(fn=cmd_meta)
+
+    psd = sub.add_parser("send")
+    psd.add_argument("id")
+    psd.add_argument("content")
+    psd.add_argument("--dry-run", action="store_true")
+    psd.set_defaults(fn=cmd_send)
+
+
+    args = p.parse_args()
+    try:
+        args.fn(args)
+    except Exception as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
