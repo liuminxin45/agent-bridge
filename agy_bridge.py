@@ -1152,6 +1152,33 @@ def nodes_status():
                   "latency_ms": None, "quality": "down"} for o, n in zip(out, nodes)]
 
 
+_nodes_cache = {"data": None, "ts": 0.0, "busy": False}
+
+
+def nodes_status_cached():
+    """立即返回上次探测结果（不阻塞）；过期则后台刷新。首次没有缓存时返回 unknown，避免慢节点拖住页面。"""
+    import time as _t
+    now = _t.time()
+    if (now - _nodes_cache["ts"] > 8 or _nodes_cache["data"] is None) and not _nodes_cache["busy"]:
+        _nodes_cache["busy"] = True
+
+        def _refresh():
+            try:
+                _nodes_cache["data"] = nodes_status()
+                _nodes_cache["ts"] = _t.time()
+            finally:
+                _nodes_cache["busy"] = False
+        threading.Thread(target=_refresh, daemon=True).start()
+    cur = load_nodes()
+    data = _nodes_cache["data"]
+    if data is None:
+        return [{"id": n["id"], "name": n["name"], "online": True, "remote": bool(n["url"]),
+                 "latency_ms": None, "quality": "good" if not n["url"] else "unknown"} for n in cur]
+    by = {d["id"]: d for d in data}
+    return [by.get(n["id"]) or {"id": n["id"], "name": n["name"], "online": True, "remote": bool(n["url"]),
+                                "latency_ms": None, "quality": "unknown"} for n in cur]
+
+
 # ---------- 前端 ----------
 UI_HTML_PATH = os.path.join(HERE, "index.html")
 
@@ -1188,7 +1215,7 @@ class Handler(BaseHTTPRequestHandler):
         """/api/n/<节点>/<rest> → 本机则改写路径继续处理；远端则转发。返回 True 表示已处理。"""
         u = urlparse(self.path)
         if u.path == "/api/nodes":
-            self._json({"ok": True, "nodes": nodes_status()})
+            self._json({"ok": True, "nodes": nodes_status_cached()})
             return True
         if not u.path.startswith("/api/n/"):
             return False

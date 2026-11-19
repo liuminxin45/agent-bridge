@@ -1468,7 +1468,7 @@
       const prevNode = curNode;
       if (nodeList.length < 2) { sel.style.display = 'none'; curNode = 'local'; if (prevNode !== 'local') { tabCache.agy = tabCache.codex = null; loadList(); } return; }
       if (!nodeList.some(n => n.id === curNode)) { curNode = 'local'; tabCache.agy = tabCache.codex = null; loadList(); }
-      sel.innerHTML = nodeList.map(n => `<option value="${esc(n.id)}"${n.id === curNode ? ' selected' : ''}>${{good:'🟢 ',poor:'🟡 ',down:'🔴 '}[n.quality] || (n.online ? '🟢 ' : '🔴 ')}${esc(n.name)}${n.quality === 'down' || !n.online ? '（断开）' : (n.latency_ms != null ? '（' + (n.quality === 'poor' ? '差 ' : '优 ') + n.latency_ms + 'ms）' : '')}</option>`).join('');
+      sel.innerHTML = nodeList.map(n => `<option value="${esc(n.id)}"${n.id === curNode ? ' selected' : ''}>${{good:'🟢 ',poor:'🟡 ',down:'🔴 ',unknown:'⚪ '}[n.quality] || (n.online ? '🟢 ' : '🔴 ')}${esc(n.name)}${n.quality === 'down' || !n.online ? '（断开）' : (n.quality === 'unknown' ? '（检测中）' : (n.latency_ms != null ? '（' + (n.quality === 'poor' ? '差 ' : '优 ') + n.latency_ms + 'ms）' : ''))}</option>`).join('');
       sel.style.display = '';
     }
     function switchNode(id) {
