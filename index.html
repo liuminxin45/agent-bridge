@@ -1458,9 +1458,26 @@
       loadQuota();
     }
 
+    // 自适应轮询：按近期往返时间(RTT)与失败次数拉长间隔，弱网少占带宽
+    let rttEma = 0, netFails = 0;
     async function api(path, opt) {
-      const r = await fetch(nodePath(path), opt);
-      return r.json();
+      const t0 = performance.now();
+      try {
+        const r = await fetch(nodePath(path), opt);
+        const j = await r.json();
+        const dt = performance.now() - t0;
+        rttEma = rttEma ? rttEma * 0.7 + dt * 0.3 : dt;
+        netFails = 0;
+        return j;
+      } catch (e) {
+        netFails++;
+        throw e;
+      }
+    }
+    function pollDelay() {
+      let mult = rttEma < 400 ? 1 : (rttEma < 1200 ? 2 : 3);
+      if (netFails > 0) mult = Math.max(mult, Math.min(4, 1 + netFails));
+      return 4000 * mult;
     }
 
     // ---------- Markdown 渲染与代码块复制 ----------
@@ -2343,7 +2360,12 @@
       const other = curTab === 'agy' ? 'codex' : 'agy';
       setTimeout(() => loadList({ tab: other, silent: true }), 1200);
 
-      setInterval(silentPollTick, 4000);
+      (function pollLoop() {
+        setTimeout(async () => {
+          try { await silentPollTick(); } catch (e) {}
+          pollLoop();
+        }, pollDelay());
+      })();
     });
   </script>
 </body>
