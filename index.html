@@ -1872,13 +1872,25 @@
         </div>`;
       }).join('');
       const pend = pendingMsgs.filter(p => p.cid === cur).map(p => `<div class="msg user pending">
-          <div class="m-meta"><span class="m-role">你</span><span>· ${p.done ? '已提交，等待同步…' : '发送中…'}</span></div>
+          <div class="m-meta"><span class="m-role">你</span><span>· ${p.done ? '已提交，等待同步…' : (p.queued ? '排队中，网络恢复后自动发送…' : '发送中…')}</span></div>
           <div class="bubble" style="opacity:.6">${md(p.text)}</div>
         </div>`).join('');
       document.getElementById('msgList').innerHTML = older + ((html + pend) || '<div class="side-empty">暂无对话记录</div>');
     }
 
     // 发送中的乐观消息：不进 msgData，等服务端对话里出现同样内容（或超时）后移除
+    // 会话消息本地缓存：只存最近 10 条，最多缓存 20 个会话（LRU），超限/写失败静默忽略
+    function tcKey(id) { return 'tc_' + curNode + '_' + curTab + '_' + id; }
+    function saveTranscriptCache(id, msgs) {
+      try {
+        const key = tcKey(id);
+        localStorage.setItem(key, JSON.stringify((msgs || []).slice(-10)));
+        let idx = JSON.parse(localStorage.getItem('tc_idx') || '[]').filter(k => k !== key);
+        idx.push(key);
+        while (idx.length > 20) localStorage.removeItem(idx.shift());
+        localStorage.setItem('tc_idx', JSON.stringify(idx));
+      } catch (e) {}
+    }
     let pendingMsgs = [];
     function prunePending(incoming) {
       if (!pendingMsgs.length) return;
@@ -1960,7 +1972,17 @@
     async function loadConv(id, opt = {}) {
       const silent = !!opt.silent;
       if (!silent) {
-        document.getElementById('msgList').innerHTML = '<div class="side-empty">载入对话中…</div>';
+        // 极端弱网：先用本地缓存的最近消息即时显示，再用网络数据刷新
+        let cachedMsgs = null;
+        try { cachedMsgs = JSON.parse(localStorage.getItem(tcKey(id)) || 'null'); } catch (e) {}
+        if (cachedMsgs && cachedMsgs.length) {
+          msgData = cachedMsgs;
+          msgSignature = '';
+          renderMsgs();
+          scrollToBottom(false);
+        } else {
+          document.getElementById('msgList').innerHTML = '<div class="side-empty">载入对话中…</div>';
+        }
         hasNewBelow = false;
       }
       try {
@@ -1974,6 +1996,7 @@
         }
 
         const incoming = j.messages || [];
+        saveTranscriptCache(id, incoming);
         prunePending(incoming);
         const newSig = computeMsgSig(incoming);
         const wasNearBottom = silent ? isNearBottom() : true;
@@ -2236,15 +2259,68 @@
           autoGrow(ta);
         }
       } catch (e) {
-        dropPend();
-        toast('发送失败：网络异常（已自动重试，内容已保留在输入框）');
-        ta.value = text;
-        autoGrow(ta);
+        // 极端弱网：不丢消息，存入本地发送队列，网络恢复后自动按序重发（服务端按 mid 去重）
+        const q = loadSendQ();
+        q.push({ mid, cid: sendCur, text, url: nodePath(apiBase().send), ts: Date.now() });
+        saveSendQ(q);
+        pend.queued = true;
+        if (cur === sendCur) renderMsgs();
+        toast('网络不佳，已加入发送队列，恢复后自动发送');
       } finally {
         sending = false;
         btn.disabled = false;
       }
     }
+
+    // ---------- 本地发送队列（断网/极弱网） ----------
+    const SENDQ_KEY = 'sendq_v1';
+    function loadSendQ() { try { return JSON.parse(localStorage.getItem(SENDQ_KEY) || '[]'); } catch (e) { return []; } }
+    function saveSendQ(q) { try { localStorage.setItem(SENDQ_KEY, JSON.stringify(q)); } catch (e) {} }
+    let flushingQ = false;
+    async function flushSendQueue() {
+      if (flushingQ) return;
+      flushingQ = true;
+      try {
+        let q = loadSendQ();
+        while (q.length) {
+          const it = q[0];
+          let j;
+          const ctl = new AbortController();
+          const to = setTimeout(() => ctl.abort(), 25000);
+          try {
+            const r = await fetch(it.url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: it.cid, content: it.text, mid: it.mid }),
+              signal: ctl.signal
+            });
+            j = await r.json();
+          } catch (e) {
+            break; // 仍然不通，留在队列里，下次再试
+          } finally {
+            clearTimeout(to);
+          }
+          q.shift();
+          saveSendQ(q);
+          const p = pendingMsgs.find(x => x.mid === it.mid);
+          if (j && j.ok) {
+            if (p) { p.done = true; p.queued = false; p.ts = Date.now(); }
+            if (cur === it.cid) { renderMsgs(); setTimeout(() => loadConv(it.cid, { silent: true }), 750); }
+            loadList({ silent: true });
+          } else {
+            pendingMsgs = pendingMsgs.filter(x => x.mid !== it.mid);
+            if (cur === it.cid) renderMsgs();
+            toast('排队消息发送失败：' + ((j && j.error) || '未知错误') + '（内容：' + it.text.slice(0, 20) + '…）');
+          }
+        }
+      } finally {
+        flushingQ = false;
+      }
+    }
+    window.addEventListener('online', flushSendQueue);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) flushSendQueue(); });
+    // 页面重新打开时，恢复队列里的"排队中"气泡
+    loadSendQ().forEach(it => pendingMsgs.push({ mid: it.mid, cid: it.cid, text: it.text, ts: it.ts, done: false, queued: true }));
 
     const GOAL_LABEL = { active: '进行中', paused: '已暂停', blocked: '受阻', usageLimited: '额度受限', budgetLimited: '预算受限', complete: '已完成', cancelled: '已取消' };
     let curGoal = null;
@@ -2438,6 +2514,7 @@
       (function pollLoop() {
         setTimeout(async () => {
           try { await silentPollTick(); } catch (e) {}
+          flushSendQueue();
           pollLoop();
         }, pollDelay());
       })();

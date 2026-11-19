@@ -1189,6 +1189,10 @@ def load_ui_page():
 
 
 class Handler(BaseHTTPRequestHandler):
+    # 弱网：HTTP/1.1 keep-alive，复用连接省去重复握手（所有响应都带 Content-Length）
+    protocol_version = "HTTP/1.1"
+    timeout = 60  # 空闲连接 60 秒后释放线程
+
     def log_message(self, *a):
         pass
 
@@ -1260,6 +1264,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(304)
                 self.send_header("ETag", etag)
                 self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             body = raw
