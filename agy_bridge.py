@@ -384,6 +384,33 @@ def _is_bridge_msg(content):
     return bool(m) and "/task-" not in m.group(1) and "[Message]" in content
 
 
+def apply_brief(msgs, q):
+    """弱网分级加载：brief=N 时把超过 N+300 字的消息截成前 N 字并标记 truncated；
+    msg=<ts> 时只返回该条完整消息（用于点击"展开全文"）。"""
+    if "msg" in q:
+        try:
+            ts = int(q["msg"][0])
+        except Exception:
+            ts = None
+        return [m for m in msgs if m.get("ts") == ts][:1]
+    try:
+        n = int(q.get("brief", ["0"])[0])
+    except Exception:
+        n = 0
+    if n <= 0:
+        return msgs
+    out = []
+    for m in msgs:
+        t = m.get("text") or ""
+        if len(t) > n + 300:
+            cut = t[:n]
+            if cut.count("```") % 2 == 1:
+                cut += "\n```"  # 避免截断在代码块中间导致渲染错乱
+            m = dict(m, text=cut, truncated=True, full_len=len(t))
+        out.append(m)
+    return out
+
+
 def read_transcript(cid, limit=100):
     """
     返回最近的"对话"消息（你的输入 + 模型最终回复），从 transcript.jsonl 读取。
@@ -1300,6 +1327,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 q = parse_qs(u.query)
                 limit = min(int(q.get("limit", ["100"])[0]), 100)
+                if "msg" in q:
+                    self._json({"ok": True, "messages": apply_brief(read_transcript(cid, 100), q)})
+                    return
                 meta = {r["id"]: r for r in collect(True)}
                 info = meta.get(cid, {})
                 self._json({
@@ -1310,7 +1340,7 @@ class Handler(BaseHTTPRequestHandler):
                     "live": info.get("live", ""),
                     "subagents": info.get("subagents", []),
                     "goal": agy_goal(cid),
-                    "messages": read_transcript(cid, limit),
+                    "messages": apply_brief(read_transcript(cid, limit), q),
                 })
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
@@ -1340,7 +1370,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 q = parse_qs(u.query)
                 limit = min(int(q.get("limit", ["100"])[0]), 100)
-                d = codex_transcript(cid, limit)
+                d = codex_transcript(cid, limit if "msg" not in q else 100)
+                if "msg" in q:
+                    self._json({"ok": True, "messages": apply_brief(d["messages"], q)})
+                    return
+                d["messages"] = apply_brief(d["messages"], q)
                 d["ok"] = True
                 self._json(d)
             except Exception as e:

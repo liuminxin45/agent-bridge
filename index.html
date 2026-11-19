@@ -1359,7 +1359,7 @@
         name: 'Antigravity',
         sessions: '/api/sessions',
         health: '/api/health',
-        transcript: id => '/api/transcript/' + encodeURIComponent(id) + '?limit=' + fetchLimit,
+        transcript: id => '/api/transcript/' + encodeURIComponent(id) + '?brief=500&limit=' + fetchLimit,
         send: '/api/send',
         goal: '/api/goal'
       },
@@ -1367,7 +1367,7 @@
         name: 'Codex',
         sessions: '/api/codex/sessions',
         health: '/api/codex/health',
-        transcript: id => '/api/codex/transcript/' + encodeURIComponent(id) + '?limit=' + fetchLimit,
+        transcript: id => '/api/codex/transcript/' + encodeURIComponent(id) + '?brief=500&limit=' + fetchLimit,
         send: '/api/codex/send',
         stop: '/api/codex/stop',
         goal: '/api/codex/goal'
@@ -1853,6 +1853,34 @@
       return `${list.length}:${last.ts || 0}:${(last.text || '').length}`;
     }
 
+    // 弱网分级加载：长消息先只给前 500 字，点"展开全文"再按需拉取
+    const fullTextByTs = new Map();
+    function bubbleHtml(m) {
+      const full = m.truncated ? fullTextByTs.get(m.ts) : null;
+      if (m.truncated && full == null) {
+        return md(m.text) + `<div class="load-older"><button type="button" onclick="expandMsg(${Number(m.ts) || 0}, this)">… 展开全文（共 ${m.full_len || '?'} 字）</button></div>`;
+      }
+      return md(full != null ? full : m.text);
+    }
+    async function expandMsg(ts, btn) {
+      if (!cur) return;
+      const id = cur;
+      if (btn) { btn.disabled = true; btn.textContent = '加载中…'; }
+      try {
+        const j = await api(apiBase().transcript(id) + '&msg=' + ts);
+        const m = j && j.ok && j.messages && j.messages[0];
+        if (id === cur && m) {
+          fullTextByTs.set(ts, m.text);
+          const scroller = document.getElementById('msgScroll');
+          const oldT = scroller.scrollTop;
+          renderMsgs();
+          scroller.scrollTop = oldT;
+        } else if (btn) { btn.disabled = false; btn.textContent = '加载失败，点击重试'; }
+      } catch (e) {
+        if (btn) { btn.disabled = false; btn.textContent = '网络不佳，点击重试'; }
+      }
+    }
+
     function renderMsgs() {
       codeStore.clear();
       codeBlockSeq = 0;
@@ -1868,7 +1896,7 @@
         const timeStr = m.time ? `<span>· ${esc(m.time)}</span>` : '';
         return `<div class="msg ${isUser ? 'user' : 'model'}">
           <div class="m-meta"><span class="m-role">${roleLabel}</span>${bridgeBadge}${timeStr}</div>
-          <div class="bubble">${md(m.text)}</div>
+          <div class="bubble">${bubbleHtml(m)}</div>
         </div>`;
       }).join('');
       const pend = pendingMsgs.filter(p => p.cid === cur).map(p => `<div class="msg user pending">
