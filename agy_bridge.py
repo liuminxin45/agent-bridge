@@ -117,6 +117,20 @@ def find_ls():
         hb = re.search(r"--host_bridge_url=http://127\.0\.0\.1:(\d+)", cmd)
         if hb and hb.group(1) not in ports:
             ports.append(hb.group(1))
+    # language_server 自身监听的本地端口（agentapi gRPC 端口随机，每次重启都会变）
+    try:
+        ps = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-Process language_server -ErrorAction SilentlyContinue | ForEach-Object { "
+             "Get-NetTCPConnection -State Listen -OwningProcess $_.Id -ErrorAction SilentlyContinue "
+             "| ForEach-Object { $_.LocalPort } }"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+        for p in ps.split():
+            if p.isdigit() and p not in ports:
+                ports.append(p)
+    except Exception:
+        pass
     return (tokens[0] if tokens else None), (["5000"] + [p for p in ports if p != "5000"])
 
 
