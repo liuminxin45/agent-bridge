@@ -31,6 +31,16 @@ import os
 import re
 import sqlite3
 import subprocess
+
+# pythonw 无控制台：子进程默认会各弹一个控制台窗口，统一加 CREATE_NO_WINDOW
+if os.name == "nt":
+    _orig_popen_init = subprocess.Popen.__init__
+
+    def _popen_no_window(self, *a, **kw):
+        kw["creationflags"] = kw.get("creationflags", 0) | 0x08000000
+        _orig_popen_init(self, *a, **kw)
+
+    subprocess.Popen.__init__ = _popen_no_window
 import sys
 import tempfile
 import threading
