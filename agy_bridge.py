@@ -262,7 +262,51 @@ def _agy_last_msg_ts(cid):
     return last
 
 
+def agy_pins():
+    """只读：AGY 置顶会话 id 列表（有序）。来源：Antigravity app_storage.json 的
+    pinned_conversations_order，再并上 annotations/*.pbtxt 里 pinned:true 的会话。"""
+    order = []
+    try:
+        p = os.path.join(os.environ.get("APPDATA", ""), "Antigravity", "app_storage.json")
+        with open(p, "r", encoding="utf-8") as f:
+            v = json.load(f).get("pinned_conversations_order")
+        order = json.loads(v) if isinstance(v, str) else (v or [])
+    except Exception:
+        pass
+    try:
+        for f in glob.glob(os.path.join(AGY, "annotations", "*.pbtxt")):
+            cid = os.path.basename(f)[:-6]
+            if cid not in order and "pinned:true" in open(f, "r", encoding="utf-8", errors="replace").read().replace(" ", ""):
+                order.append(cid)
+    except Exception:
+        pass
+    return order
+
+
+def codex_pins():
+    """只读：Codex 置顶会话 id 列表（有序）。来源 ~/.codex/.codex-global-state.json：
+    优先 app-server-pinned-thread-order-v1，其次 pinned-thread-ids，再并上 threads.is_pinned。"""
+    ids = []
+    try:
+        with open(os.path.join(CODEX_HOME, ".codex-global-state.json"), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        found = []
+
+        def walk(o):
+            if isinstance(o, dict):
+                for k, v in o.items():
+                    if k.endswith("app-server-pinned-thread-order-v1") and isinstance(v, list):
+                        found.append(v)
+                    walk(v)
+        walk(d)
+        ids = list(found[0]) if found else list(d.get("pinned-thread-ids") or [])
+    except Exception:
+        pass
+    return [i for i in ids if isinstance(i, str)]
+
+
 def collect(visible_only=True):
+    pins = agy_pins()
     db_path = os.path.join(AGY, "conversation_summaries.db")
     conv = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
     cols = [r[1] for r in conv.execute("PRAGMA table_info(conversation_summaries)")]
@@ -323,12 +367,14 @@ def collect(visible_only=True):
             "live": live,
             "project_id": pid if pid != "outside-of-project" else "",
             "project": pname,
+            "pinned": cid in pins,
             "subagents": [{"name": n, "steps": s} for n, s in kids],
         })
     rows.sort(key=lambda r: (r["live"] != "running", r["lm"]), reverse=False)
-    # running 置顶，其余按时间倒序
+    # running 置顶，其次置顶会话（按置顶顺序），其余按时间倒序
     running = [r for r in rows if r["live"] == "running"]
     others = sorted((r for r in rows if r["live"] != "running"), key=lambda r: r["lm"], reverse=True)
+    others.sort(key=lambda r: pins.index(r["id"]) if r["pinned"] else len(pins))
     return running + others
 
 
@@ -448,6 +494,7 @@ def codex_collect(visible_only=True):
 
 
 def _codex_collect(visible_only=True):
+    cpins = codex_pins()
     """Codex 会话列表：归档/子agent 过滤；inProgress + 近期更新 = running。"""
     s, h = codex_conn()
     try:
@@ -518,11 +565,12 @@ def _codex_collect(visible_only=True):
                 "source": t["source"] or "",
                 "originator": t["originator"] or "",
                 "goal": (goals.get(tid) or {}).get("status", ""),
-                "pinned": bool(t["is_pinned"]),
+                "pinned": bool(t["is_pinned"]) or tid in cpins,
                 "subagents": [],
             })
         running = [r for r in rows if r["live"] == "running"]
         others = sorted((r for r in rows if r["live"] != "running"), key=lambda r: r["lm"], reverse=True)
+        others.sort(key=lambda r: cpins.index(r["id"]) if r["id"] in cpins else len(cpins))
         return running + others
     finally:
         s.close()
