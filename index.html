@@ -1854,23 +1854,29 @@
     }
 
     // 弱网分级加载：长消息先只给前 500 字，点"展开全文"再按需拉取
-    const fullTextByTs = new Map();
+    // 用"节点+标签+会话+消息序号"做 key，避免不同消息/会话串内容（时间戳可能重复，不能当 key）
+    const fullTextByKey = new Map();
+    function fullKey(cid, idx) { return curNode + '|' + curTab + '|' + cid + '|' + idx; }
     function bubbleHtml(m) {
-      const full = m.truncated ? fullTextByTs.get(m.ts) : null;
+      const hasIdx = m.idx !== undefined && m.idx !== null;
+      const full = (m.truncated && hasIdx) ? fullTextByKey.get(fullKey(cur, m.idx)) : null;
       if (m.truncated && full == null) {
-        return md(m.text) + `<div class="load-older"><button type="button" onclick="expandMsg(${Number(m.ts) || 0}, this)">… 展开全文（共 ${m.full_len || '?'} 字）</button></div>`;
+        const btn = hasIdx
+          ? `<button type="button" onclick="expandMsg(${Number(m.idx)}, this)">… 展开全文（共 ${m.full_len || '?'} 字）</button>`
+          : `<span style="opacity:.6">（内容较长，刷新后可展开全文）</span>`;
+        return md(m.text) + `<div class="load-older">${btn}</div>`;
       }
       return md(full != null ? full : m.text);
     }
-    async function expandMsg(ts, btn) {
+    async function expandMsg(idx, btn) {
       if (!cur) return;
       const id = cur;
       if (btn) { btn.disabled = true; btn.textContent = '加载中…'; }
       try {
-        const j = await api(apiBase().transcript(id) + '&msg=' + ts);
+        const j = await api(apiBase().transcript(id) + '&idx=' + idx);
         const m = j && j.ok && j.messages && j.messages[0];
-        if (id === cur && m) {
-          fullTextByTs.set(ts, m.text);
+        if (id === cur && m && m.idx === idx) {
+          fullTextByKey.set(fullKey(id, idx), m.text);
           const scroller = document.getElementById('msgScroll');
           const oldT = scroller.scrollTop;
           renderMsgs();

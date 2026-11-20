@@ -384,15 +384,22 @@ def _is_bridge_msg(content):
     return bool(m) and "/task-" not in m.group(1) and "[Message]" in content
 
 
+def _with_idx(out):
+    """给每条消息一个在完整会话中的序号 idx（会话只追加，序号稳定），用于精确定位"展开全文"的那一条。"""
+    for i, m in enumerate(out):
+        m["idx"] = i
+    return out
+
+
 def apply_brief(msgs, q):
     """弱网分级加载：brief=N 时把超过 N+300 字的消息截成前 N 字并标记 truncated；
-    msg=<ts> 时只返回该条完整消息（用于点击"展开全文"）。"""
-    if "msg" in q:
+    idx=<序号> 时只返回该条完整消息（用于点击"展开全文"）。"""
+    if "idx" in q:
         try:
-            ts = int(q["msg"][0])
+            want = int(q["idx"][0])
         except Exception:
-            ts = None
-        return [m for m in msgs if m.get("ts") == ts][:1]
+            want = None
+        return [m for m in msgs if m.get("idx") == want][:1]
     try:
         n = int(q.get("brief", ["0"])[0])
     except Exception:
@@ -467,7 +474,7 @@ def read_transcript(cid, limit=100):
                 "model": o.get("model", ""),
                 "text": content,
             })
-    return out[-limit:]
+    return _with_idx(out)[-limit:]
 
 
 # ---------- Codex 采集与操作 ----------
@@ -657,7 +664,7 @@ def _items_from_sqlite(h, tid, limit):
             "model": "",
             "text": text,
         })
-    return out[-limit:]
+    return _with_idx(out)[-limit:]
 
 
 def _items_from_rollout(path, limit):
@@ -695,7 +702,7 @@ def _items_from_rollout(path, limit):
                 "model": "",
                 "text": text,
             })
-    return out[-limit:]
+    return _with_idx(out)[-limit:]
 
 
 def codex_transcript(tid, limit=100):
@@ -1327,8 +1334,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 q = parse_qs(u.query)
                 limit = min(int(q.get("limit", ["100"])[0]), 100)
-                if "msg" in q:
-                    self._json({"ok": True, "messages": apply_brief(read_transcript(cid, 100), q)})
+                if "idx" in q:
+                    self._json({"ok": True, "messages": apply_brief(read_transcript(cid, 10 ** 6), q)})
                     return
                 meta = {r["id"]: r for r in collect(True)}
                 info = meta.get(cid, {})
@@ -1370,8 +1377,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 q = parse_qs(u.query)
                 limit = min(int(q.get("limit", ["100"])[0]), 100)
-                d = codex_transcript(cid, limit if "msg" not in q else 100)
-                if "msg" in q:
+                d = codex_transcript(cid, limit if "idx" not in q else 10 ** 6)
+                if "idx" in q:
                     self._json({"ok": True, "messages": apply_brief(d["messages"], q)})
                     return
                 d["messages"] = apply_brief(d["messages"], q)
