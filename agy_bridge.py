@@ -911,7 +911,155 @@ def codex_goals(tid=None):
         c.close()
 
 
-def _codex_rpc(tid, method, params):
+def _codex_rpc_raw(method, params=None, capabilities=None):
+    """起临时 app-server 调用一个不依赖线程的 RPC（如 model/list / config/read）。
+
+    与 _codex_rpc 的区别：不 resume thread，可声明 capabilities（thread/settings/update
+    需要 experimentalApi）。用于全局模型目录与配置的读取。
+    """
+    if not os.path.exists(CODEX_EXE):
+        raise RuntimeError(f"未找到 codex.exe: {CODEX_EXE}")
+    p = subprocess.Popen(
+        [CODEX_EXE, "app-server", "--stdio"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    q = __import__("queue").Queue()
+    threading.Thread(target=lambda: [q.put(l.strip()) for l in p.stdout], daemon=True).start()
+
+    def send(o):
+        p.stdin.write(json.dumps(o) + "\n")
+        p.stdin.flush()
+
+    def wait(rid, timeout=12):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                o = json.loads(q.get(timeout=0.5))
+                if o.get("id") == rid:
+                    return o
+            except Exception:
+                continue
+        return None
+
+    try:
+        init_params = {"clientInfo": {"name": "agy-bridge", "version": "1.0"}, "protocolVersion": "0.2.0"}
+        if capabilities:
+            init_params["capabilities"] = capabilities
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": init_params})
+        r = wait(1)
+        if not r or "error" in r:
+            raise RuntimeError(f"app-server 握手失败: {str(r)[:200]}")
+        send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        send({"jsonrpc": "2.0", "id": 2, "method": method, "params": params or {}})
+        r = wait(2)
+        if r is None:
+            raise RuntimeError("app-server 无响应")
+        if "error" in r:
+            raise RuntimeError(json.dumps(r["error"], ensure_ascii=False)[:300])
+        return r.get("result") or {}
+    finally:
+        try:
+            p.stdin.close()
+            p.terminate()
+            p.wait(timeout=3)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+
+def codex_models():
+    """返回 Codex 可用模型目录 + 每个模型支持的推理强度。"""
+    d = _codex_rpc_raw("model/list", {})
+    models = []
+    for m in (d.get("data") or []):
+        efforts = []
+        for e in (m.get("supportedReasoningEfforts") or []):
+            efforts.append({
+                "value": e.get("reasoningEffort", ""),
+                "description": e.get("description", ""),
+            })
+        models.append({
+            "id": m.get("id") or m.get("model", ""),
+            "name": m.get("displayName") or m.get("id") or "",
+            "description": m.get("description", ""),
+            "efforts": efforts,
+            "hidden": bool(m.get("hidden")),
+        })
+    return {"ok": True, "models": models}
+
+
+def codex_model_current(tid=""):
+    """返回模型与推理强度：给了 threadId 读会话级设置，否则读全局默认。"""
+    if tid:
+        d = _codex_rpc(tid, "thread/read", {"includeTurns": False})
+        th = d.get("thread") or d
+        return {
+            "ok": True, "scope": "thread",
+            "model": th.get("model") or "",
+            "effort": th.get("reasoningEffort") or "",
+        }
+    d = _codex_rpc_raw("config/read", {"key": "model"})
+    cfg = d.get("config") or {}
+    return {
+        "ok": True, "scope": "global",
+        "model": cfg.get("model") or "",
+        "effort": cfg.get("model_reasoning_effort") or "",
+    }
+
+
+def codex_model_update(tid, model="", effort=""):
+    """在已有会话上切换模型/推理强度。需要 experimentalApi capability。"""
+    settings = {}
+    if model:
+        settings["model"] = model
+    if effort:
+        settings["reasoningEffort"] = effort
+    if not settings:
+        return {"ok": False, "error": "缺少 model 或 effort"}
+    # thread/settings/update 需要 experimentalApi
+    result = _codex_rpc(tid, "thread/settings/update", {"settings": settings},
+                        capabilities={"experimentalApi": True})
+    # 主动读回验证：桌面端持锁时 RPC 可能返回 ok 但未真正生效，不能假装成功
+    actual = {}
+    try:
+        check = _codex_rpc(tid, "thread/read", {"includeTurns": False})
+        th = check.get("thread") or check
+        actual = {"model": th.get("model", ""), "effort": th.get("reasoningEffort", "")}
+    except Exception as e:
+        actual = {"error": str(e)[:150]}
+    verified = True
+    if "model" in settings and actual.get("model") and actual["model"] != settings["model"]:
+        verified = False
+    return {"ok": True, "result": result, "actual": actual, "verified": verified,
+            "note": "" if verified else "设置已提交，但会话由 Codex 桌面端持有时可能不立即生效"}
+
+
+def agy_model_current(cid):
+    """从 AGY 本地 transcript 解析会话最近使用的模型（只读）。"""
+    tp = os.path.join(AGY, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    if not os.path.exists(tp):
+        return {"ok": False, "error": "未找到会话 transcript"}
+    last = ""
+    try:
+        with open(tp, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                try:
+                    o = json.loads(raw)
+                except Exception:
+                    continue
+                m = o.get("model") or ""
+                if m:
+                    last = m
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
+    return {"ok": True, "model": last, "switchable": False,
+            "note": "Antigravity 模型在会话创建时确定，agentapi 不支持对已有会话切换"}
+
+
+def _codex_rpc(tid, method, params, capabilities=None):
     """起临时 app-server，resume 线程后调用一个 RPC；桌面端持锁时给出明确错误。"""
     if not os.path.exists(CODEX_EXE):
         raise RuntimeError(f"未找到 codex.exe: {CODEX_EXE}")
@@ -939,8 +1087,10 @@ def _codex_rpc(tid, method, params):
         return None
 
     try:
-        send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-              "params": {"clientInfo": {"name": "agy-bridge", "version": "1.0"}, "protocolVersion": "0.2.0"}})
+        init_params = {"clientInfo": {"name": "agy-bridge", "version": "1.0"}, "protocolVersion": "0.2.0"}
+        if capabilities:
+            init_params["capabilities"] = capabilities
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": init_params})
         r = wait(1)
         if not r or "error" in r:
             raise RuntimeError(f"app-server 握手失败: {str(r)[:200]}")
@@ -1999,6 +2149,30 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
+        if path == "/api/codex/models":
+            try:
+                self._json(codex_models())
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/codex/model/current":
+            try:
+                tid = unquote(parse_qs(u.query).get("id", [""])[0])
+                self._json(codex_model_current(tid))
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/model/current":
+            # AGY：会话模型只读，从 transcript 解析；id 由 query 传入
+            try:
+                cid = unquote(parse_qs(u.query).get("id", [""])[0])
+                if not cid:
+                    self._json({"ok": False, "error": "缺少 id"})
+                else:
+                    self._json(agy_model_current(cid))
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
         if path.startswith("/api/codex/transcript/"):
             cid = unquote(path[len("/api/codex/transcript/"):])
             try:
@@ -2051,6 +2225,16 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 r = idempotent(data.get("mid", ""), lambda: {"ok": True, "result": codex_send(tid, text)})
                 self._json(r)
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if u.path == "/api/codex/model/update":
+            try:
+                tid = data.get("id", "")
+                if not tid:
+                    self._json({"ok": False, "error": "缺少 id"})
+                    return
+                self._json(codex_model_update(tid, data.get("model", ""), data.get("effort", "")))
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return

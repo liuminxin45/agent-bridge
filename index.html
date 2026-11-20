@@ -737,6 +737,16 @@
       gap: 6px;
       flex-shrink: 0;
     }
+    .model-ctl { display: none; align-items: center; gap: 5px; flex-shrink: 0; }
+    .model-ctl.on { display: inline-flex; }
+    .model-ctl select, .model-ctl .model-ro {
+      max-width: 150px; height: 30px; padding: 3px 6px;
+      font-size: 12px; color: var(--ink-secondary);
+      background: var(--bg-sidebar); border: 1px solid var(--line);
+      border-radius: 6px; text-overflow: ellipsis;
+    }
+    .model-ctl select:disabled { opacity: 0.75; cursor: default; }
+    .model-ctl .model-ro { display: inline-flex; align-items: center; white-space: nowrap; overflow: hidden; }
     .stop-btn {
       display: none;
       align-items: center;
@@ -1369,6 +1379,11 @@
             <div class="chat-meta-row" id="chatMetaRow"></div>
           </div>
           <div class="chat-actions">
+            <span class="model-ctl" id="modelCtl" title="当前会话的模型与推理强度">
+              <select id="modelSel" onchange="onModelChange()" title="切换模型"></select>
+              <select id="effortSel" onchange="onEffortChange()" title="切换推理强度"></select>
+              <span class="model-ro" id="modelRo" style="display:none"></span>
+            </span>
             <button class="stop-btn" id="stopBtn" onclick="stopConv()" title="中断当前进行中的会话">■ 停止</button>
             <button class="icon-btn" id="chatRefreshBtn" onclick="manualRefresh()" title="刷新当前对话" aria-label="刷新当前对话">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1912,6 +1927,10 @@
       if (!cur) curGoal = null;
       renderGoal();
       updateStopAndLiveUI();
+      if (!cur) {
+        const ctl = document.getElementById('modelCtl');
+        if (ctl) ctl.classList.remove('on');
+      }
     }
 
     function updateStopAndLiveUI() {
@@ -1927,6 +1946,79 @@
       if (liveBanner) {
         liveBanner.classList.toggle('on', !!(cur && curLive === 'running'));
       }
+    }
+
+    // ---------- 模型 / 推理强度控件 ----------
+    let modelCache = null;         // Codex 模型目录
+    let modelBusy = false;
+    async function loadModelInfo() {
+      const ctl = document.getElementById('modelCtl');
+      const selM = document.getElementById('modelSel');
+      const selE = document.getElementById('effortSel');
+      const ro = document.getElementById('modelRo');
+      if (!ctl || !cur) { if (ctl) ctl.classList.remove('on'); return; }
+      const isCodex = curTab === 'codex';
+      ctl.classList.toggle('on', true);
+      if (!isCodex) {
+        // AGY：只读模型标签
+        selM.style.display = 'none'; selE.style.display = 'none'; ro.style.display = 'inline-flex';
+        ro.textContent = '模型：读取中…';
+        try {
+          const j = await api('/api/model/current?id=' + encodeURIComponent(cur));
+          ro.textContent = '模型：' + (j.ok && j.model ? j.model : '未知') + '（不可切换）';
+          ro.title = j.note || 'Antigravity 模型在会话创建时确定';
+        } catch (e) { ro.textContent = '模型：读取失败'; }
+        return;
+      }
+      // Codex：两个可切换下拉框
+      selM.style.display = ''; selE.style.display = ''; ro.style.display = 'none';
+      try {
+        if (!modelCache) {
+          const d = await api('/api/codex/models');
+          if (d.ok) modelCache = d.models || [];
+        }
+      } catch (e) {}
+      const models = (modelCache || []).filter(m => !m.hidden);
+      const curInfo = await api('/api/codex/model/current?id=' + encodeURIComponent(cur)).catch(() => ({}));
+      const cm = curInfo.model || '', ce = curInfo.effort || '';
+      selM.innerHTML = models.map(m => `<option value="${esc(m.id)}"${m.id === cm ? ' selected' : ''}>${esc(m.name || m.id)}</option>`).join('');
+      if (cm && !models.some(m => m.id === cm)) selM.innerHTML = `<option value="${esc(cm)}" selected>${esc(cm)}</option>` + selM.innerHTML;
+      const chosen = models.find(m => m.id === (selM.value || cm));
+      const efforts = (chosen && chosen.efforts) || [];
+      selE.innerHTML = efforts.map(e => `<option value="${esc(e.value)}"${e.value === ce ? ' selected' : ''}>${esc(e.value)}</option>`).join('');
+      if (ce && !efforts.some(e => e.value === ce)) selE.innerHTML = `<option value="${esc(ce)}" selected>${esc(ce)}</option>` + selE.innerHTML;
+      selM.disabled = !models.length; selE.disabled = !efforts.length;
+      ctl.title = '当前会话：' + (cm || '?') + ' / ' + (ce || '?');
+    }
+
+    function onModelChange() {
+      const selE = document.getElementById('effortSel');
+      const chosen = (modelCache || []).find(m => m.id === document.getElementById('modelSel').value);
+      const ce = selE.value;
+      selE.innerHTML = ((chosen && chosen.efforts) || []).map(e =>
+        `<option value="${esc(e.value)}"${e.value === ce ? ' selected' : ''}>${esc(e.value)}</option>`).join('');
+      applyModelUpdate();
+    }
+    function onEffortChange() { applyModelUpdate(); }
+    async function applyModelUpdate() {
+      if (modelBusy || !cur) return;
+      modelBusy = true;
+      try {
+        const model = document.getElementById('modelSel').value;
+        const effort = document.getElementById('effortSel').value;
+        const j = await api('/api/codex/model/update', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: cur, model: model, effort: effort })
+        });
+        if (j.ok && j.actual) {
+          const okM = !j.actual.model || j.actual.model === model;
+          const okE = !j.actual.effort || j.actual.effort === effort;
+          toast(j.verified !== false && okM && okE ? '模型设置已更新' : ('已提交：' + (j.note || '桌面端会话可能不立即生效')));
+        } else {
+          toast('切换失败：' + (j.error || '未知错误'));
+        }
+      } catch (e) { toast('切换失败：网络异常'); }
+      finally { modelBusy = false; }
     }
 
     function computeMsgSig(list) {
@@ -2123,6 +2215,7 @@
         renderGoal();
         updateHeaderMeta(j);
         updateStopAndLiveUI();
+        loadModelInfo();
 
         let mx = 0;
         incoming.forEach(m => { if (m.ts && m.ts > mx) mx = m.ts; });
