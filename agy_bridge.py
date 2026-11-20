@@ -969,16 +969,25 @@ def _codex_rpc(tid, method, params):
 
 def codex_goal_action(tid, action, objective=""):
     """action: set(设置/替换目标) / pause / resume / clear。"""
+    def rpc_goal_set(params):
+        # 不同 Codex 版本对参数校验不同：若返回 -32602（参数无效，如不认识 origin 字段），
+        # 去掉可选的 origin 再试一次，最后只保留 status/objective 等必要字段
+        try:
+            return _codex_rpc(tid, "thread/goal/set", params)
+        except Exception as e:
+            if "-32602" in str(e) and "origin" in params:
+                return _codex_rpc(tid, "thread/goal/set", {k: v for k, v in params.items() if k != "origin"})
+            raise
+
     try:
         if action == "set":
             if not objective.strip():
                 return {"ok": False, "error": "目标内容为空"}
-            _codex_rpc(tid, "thread/goal/set",
-                       {"objective": objective.strip(), "status": "active", "origin": "user"})
+            rpc_goal_set({"objective": objective.strip(), "status": "active", "origin": "user"})
         elif action == "pause":
-            _codex_rpc(tid, "thread/goal/set", {"status": "paused", "origin": "user"})
+            rpc_goal_set({"status": "paused", "origin": "user"})
         elif action == "resume":
-            _codex_rpc(tid, "thread/goal/set", {"status": "active", "origin": "user"})
+            rpc_goal_set({"status": "active", "origin": "user"})
         elif action == "clear":
             _codex_rpc(tid, "thread/goal/clear", {})
         else:
