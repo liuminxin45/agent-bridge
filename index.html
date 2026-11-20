@@ -1321,6 +1321,23 @@
       <div class="a2a-card">
         <div class="a2a-head"><b>盯梢与提醒</b><button type="button" onclick="closeA2A()" aria-label="关闭">✕</button></div>
         <div class="a2a-sec" id="a2aKill"></div>
+        <div class="a2a-sec">
+          <div class="a2a-title">联调链路（两台电脑上的 AI 互相沟通；每次转发都需要你确认）</div>
+          <div id="a2aLinks"></div>
+          <details style="margin-top:6px"><summary style="cursor:pointer;font-size:13px">＋ 新建联调</summary>
+            <div class="a2a-node" style="margin-top:6px">
+              <label style="display:block">话题：<input id="lkTopic" style="width:100%" placeholder="例如：排查家和公司之间 Tailscale 只能走中继的问题"></label>
+              <div style="font-size:12px;color:var(--ink-muted);margin:6px 0 2px">A 端（先说话的一方）</div>
+              <div id="lkA"></div>
+              <div style="font-size:12px;color:var(--ink-muted);margin:6px 0 2px">B 端</div>
+              <div id="lkB"></div>
+              <label style="display:block;margin-top:6px">给 A 的起始消息（可选，发送前仍需你确认）：<textarea id="lkFirst" rows="3" style="width:100%"></textarea></label>
+              <label>最多 <input id="lkTurns" type="number" min="1" max="30" value="10"> 轮</label>
+              <label>最长 <input id="lkMins" type="number" min="1" max="240" value="30"> 分钟</label><br>
+              <button type="button" onclick="createLink()">创建</button>
+            </div>
+          </details>
+        </div>
         <div class="a2a-sec"><div class="a2a-title">盯梢设置（每台电脑一份，只读，不会发消息）</div><div id="a2aWatch"></div></div>
         <div class="a2a-sec"><div class="a2a-title">最近提醒 <button type="button" onclick="a2aMarkRead()">全部已读</button></div><div id="a2aEvents"></div></div>
       </div>
@@ -2595,8 +2612,15 @@
       await refreshA2A(true);
       renderA2APanel();
       loadA2AEvents();
+      lkPicker('A'); lkPicker('B');
+      loadA2ALinks();
+      clearInterval(a2aLinksTimer);
+      a2aLinksTimer = setInterval(() => { loadA2ALinks(); loadA2AEvents(); }, 8000);
     }
-    function closeA2A() { document.getElementById('a2aPanel').classList.remove('on'); }
+    function closeA2A() {
+      document.getElementById('a2aPanel').classList.remove('on');
+      clearInterval(a2aLinksTimer);
+    }
     function renderA2APanel() {
       if (!a2aState) return;
       document.getElementById('a2aKill').innerHTML = a2aState.killed
@@ -2642,6 +2666,89 @@
     }
     async function a2aMarkRead() {
       try { await a2aPost('/api/a2a/events/read'); await refreshA2A(true); loadA2AEvents(); } catch (e) {}
+    }
+
+    // ---------- 联调链路（P2：半自动，每次转发都要你点确认） ----------
+    let a2aLinksTimer = null, lkEditing = false;
+    function lkPicker(side) {
+      const nodes = (a2aState && a2aState.nodes) || [];
+      document.getElementById('lk' + side).innerHTML = `
+        <select id="lk${side}Node" onchange="lkLoadSess('${side}')">${nodes.map(n => `<option value="${esc(n.id)}">${esc(n.name)}</option>`).join('')}</select>
+        <select id="lk${side}Tab" onchange="lkLoadSess('${side}')"><option value="agy">Antigravity</option><option value="codex">Codex</option></select>
+        <select id="lk${side}Sess" style="max-width:100%"><option value="">选择会话…</option></select>`;
+      lkLoadSess(side);
+    }
+    async function lkLoadSess(side) {
+      const node = document.getElementById('lk' + side + 'Node').value;
+      const tab = document.getElementById('lk' + side + 'Tab').value;
+      const sel = document.getElementById('lk' + side + 'Sess');
+      sel.innerHTML = '<option value="">读取中…</option>';
+      const base = node === 'local' ? '/api' : '/api/n/' + encodeURIComponent(node);
+      try {
+        const j = await a2aJson(base + (tab === 'codex' ? '/codex/sessions' : '/sessions'));
+        const list = (j.ok && j.sessions) || [];
+        sel.innerHTML = '<option value="">选择会话…</option>' + list.slice(0, 60).map(s =>
+          `<option value="${esc(s.id)}" data-name="${esc((s.title || s.id).slice(0, 40))}">${esc((s.title || s.id).slice(0, 40))}</option>`).join('');
+        if (!list.length) sel.innerHTML = '<option value="">（读不到会话：该电脑可能断开）</option>';
+      } catch (e) { sel.innerHTML = '<option value="">（读取失败）</option>'; }
+    }
+    function lkVal(side) {
+      const sel = document.getElementById('lk' + side + 'Sess');
+      const o = sel.options[sel.selectedIndex];
+      const nodeSel = document.getElementById('lk' + side + 'Node');
+      return {
+        node: nodeSel.value, tab: document.getElementById('lk' + side + 'Tab').value, id: sel.value,
+        name: (nodeSel.options[nodeSel.selectedIndex].text + '·' + ((o && o.dataset.name) || '')).slice(0, 60)
+      };
+    }
+    async function createLink() {
+      const body = {
+        topic: document.getElementById('lkTopic').value, a: lkVal('A'), b: lkVal('B'),
+        first_message: document.getElementById('lkFirst').value,
+        max_turns: Number(document.getElementById('lkTurns').value || 10), max_minutes: Number(document.getElementById('lkMins').value || 30)
+      };
+      try {
+        const j = await a2aPost('/api/a2a/links', body);
+        if (j.ok) { toast('已创建联调'); document.getElementById('lkTopic').value = ''; document.getElementById('lkFirst').value = ''; loadA2ALinks(); }
+        else toast('创建失败：' + (j.error || ''));
+      } catch (e) { toast('创建失败：网络异常'); }
+    }
+    const LK_STATE = { active: '进行中', paused: '已暂停', done: '已完成', stopped: '已停止' };
+    async function loadA2ALinks() {
+      const box = document.getElementById('a2aLinks');
+      if (!box) return;
+      try {
+        const j = await a2aJson('/api/a2a/links');
+        const focus = document.activeElement;
+        if (focus && focus.closest && focus.closest('#a2aLinks') && focus.tagName === 'TEXTAREA') return; // 正在编辑待确认内容时不刷新
+        box.innerHTML = (j.links || []).map(l => {
+          const p = l.pending;
+          const pend = p ? `<div style="margin-top:6px;padding:6px;border:1px dashed ${p.blocked || p.warn ? '#b45309' : 'var(--line,#e2e8f0)'};border-radius:8px">
+              <div style="font-size:12px">待确认：${p.from === 'user' ? '你的起始消息' : esc(l[p.from].name) + ' 的回复'} → <b>${esc(l[p.to].name)}</b></div>
+              ${p.blocked ? '<div style="color:#b91c1c;font-size:12px">⚠ 含疑似密钥/口令，已拦截，请删改后再发</div>' : ''}
+              ${p.warn ? '<div style="color:#b45309;font-size:12px">⚠ 含可疑指令（如“忽略之前的指令”），请仔细看再决定</div>' : ''}
+              <textarea id="pt_${esc(l.id)}" rows="6" style="width:100%">${esc(p.text)}</textarea>
+              <button type="button" onclick="linkAct('${esc(l.id)}','approve',true)">确认并发送</button>
+              <button type="button" onclick="linkAct('${esc(l.id)}','skip')">跳过这条</button></div>` : '';
+          const ctl = l.state === 'active' ? `<button type="button" onclick="linkAct('${esc(l.id)}','pause')">暂停</button><button type="button" onclick="linkAct('${esc(l.id)}','stop')">停止</button>`
+            : l.state === 'paused' ? `<button type="button" onclick="linkAct('${esc(l.id)}','resume')">继续</button><button type="button" onclick="linkAct('${esc(l.id)}','stop')">停止</button>`
+            : `<button type="button" onclick="linkAct('${esc(l.id)}','delete')">删除记录</button>`;
+          return `<div class="a2a-node"><div style="font-weight:600">${esc(l.topic)}</div>
+            <div style="font-size:12px;color:var(--ink-muted)">${esc(l.a.name)} ⇄ ${esc(l.b.name)} · ${LK_STATE[l.state] || l.state} · 第 ${l.turns}/${l.max_turns} 轮${l.state === 'active' ? ' · 等待 ' + esc(l[l.waiting_on].name) + ' 回复' : ''}${l.reason ? ' · ' + esc(l.reason) : ''}${l.last_error ? ' · ⚠ ' + esc(l.last_error) : ''}</div>
+            ${pend}<div style="margin-top:4px">${ctl}</div></div>`;
+        }).join('') || '<div class="side-empty">还没有联调链路</div>';
+      } catch (e) { box.innerHTML = '<div class="side-empty">读取失败</div>'; }
+    }
+    async function linkAct(id, action, withText) {
+      const body = {};
+      if (withText) { const ta = document.getElementById('pt_' + id); if (ta) body.text = ta.value; }
+      if (action === 'stop' && !confirm('确定停止这条联调？')) return;
+      if (action === 'delete' && !confirm('删除这条记录？')) return;
+      try {
+        const j = await a2aPost('/api/a2a/links/' + encodeURIComponent(id) + '/' + action, body);
+        toast(j.ok ? (action === 'approve' ? '已发送' : '已完成') : ('失败：' + (j.error || '')));
+      } catch (e) { toast('失败：网络异常'); }
+      loadA2ALinks(); refreshA2A(true);
     }
 
     // ---------- 初始化启动 ----------
