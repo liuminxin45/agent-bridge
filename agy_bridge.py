@@ -1291,37 +1291,29 @@ def _load_cfg():
         return {}
 
 
-def bridge_token():
-    """本机访问口令（可选）：nodes.json 顶层 "token"。为空/缺失 = 不启用鉴权（与之前行为一致）。"""
-    return str(_load_cfg().get("token") or "")
-
-
 def load_nodes():
-    """读取 nodes.json：{"name":"本机显示名","token":"可选口令","nodes":[{"id","name","url","token"}]}；缺失则只有本机。"""
+    """读取 nodes.json：{"name":"本机显示名","nodes":[{"id","name","url"}]}；缺失则只有本机。
+    访问边界由 Tailscale 保证，无应用层口令。"""
     cfg = _load_cfg()
     import socket
-    nodes = [{"id": "local", "name": cfg.get("name") or socket.gethostname(), "url": "", "token": ""}]
+    nodes = [{"id": "local", "name": cfg.get("name") or socket.gethostname(), "url": ""}]
     for n in cfg.get("nodes", []):
         if n.get("id") and n.get("url") and n["id"] != "local":
-            nodes.append({"id": n["id"], "name": n.get("name") or n["id"], "url": n["url"].rstrip("/"),
-                          "token": str(n.get("token") or "")})
+            nodes.append({"id": n["id"], "name": n.get("name") or n["id"], "url": n["url"].rstrip("/")})
     return nodes
 
 
 _NO_PROXY = None
 
 
-def _http(url, method="GET", body=None, timeout=15, token=""):
-    """直连其他节点（忽略环境 HTTP_PROXY）。返回 (status, bytes, content_type)。token 非空时带 X-Bridge-Token。"""
+def _http(url, method="GET", body=None, timeout=15):
+    """直连其他节点（忽略环境 HTTP_PROXY）。返回 (status, bytes, content_type)。"""
     import urllib.request as ur
     import urllib.error as ue
     global _NO_PROXY
     if _NO_PROXY is None:
         _NO_PROXY = ur.build_opener(ur.ProxyHandler({}))
-    hdrs = {"Content-Type": "application/json"}
-    if token:
-        hdrs["X-Bridge-Token"] = token
-    req = ur.Request(url, data=body, method=method, headers=hdrs)
+    req = ur.Request(url, data=body, method=method, headers={"Content-Type": "application/json"})
     try:
         with _NO_PROXY.open(req, timeout=timeout) as r:
             return r.status, r.read(), r.headers.get("Content-Type", "application/json; charset=utf-8")
@@ -1340,7 +1332,7 @@ def nodes_status():
             import time as _t
             t0 = _t.time()
             try:
-                st, _, _ = _http(n["url"] + "/api/health", timeout=10, token=n.get("token", ""))
+                st, _, _ = _http(n["url"] + "/api/health", timeout=10)
                 ok = st == 200
             except Exception:
                 ok = False
@@ -1532,7 +1524,7 @@ def _node_sessions(node):
     ok_any = False
     for tab, path in (("agy", "/api/sessions"), ("codex", "/api/codex/sessions")):
         try:
-            st, data, _ = _http(node["url"] + path, timeout=12, token=node.get("token", ""))
+            st, data, _ = _http(node["url"] + path, timeout=12)
             j = json.loads(data.decode("utf-8", "replace"))
             if st == 200 and j.get("ok"):
                 out[tab] = j.get("sessions") or []
@@ -1644,7 +1636,7 @@ def _tail(node, tab, sid, limit=30):
         return msgs, live
     from urllib.parse import quote as _q
     path = ("/api/transcript/" if tab == "agy" else "/api/codex/transcript/") + _q(sid, safe="") + "?limit=%d" % limit
-    st, data, _ = _http(node["url"] + path, timeout=15, token=node.get("token", ""))
+    st, data, _ = _http(node["url"] + path, timeout=15)
     j = json.loads(data.decode("utf-8", "replace"))
     if st != 200 or not j.get("ok"):
         raise RuntimeError(j.get("error") or "读取会话失败")
@@ -1666,7 +1658,7 @@ def send_session(node, tab, sid, text, mid):
         return idempotent(mid, f)
     path = "/api/send" if tab == "agy" else "/api/codex/send"
     body = json.dumps({"id": sid, "content": text, "mid": mid}).encode("utf-8")
-    st, data, _ = _http(node["url"] + path, "POST", body, timeout=45, token=node.get("token", ""))
+    st, data, _ = _http(node["url"] + path, "POST", body, timeout=45)
     return json.loads(data.decode("utf-8", "replace"))
 
 
@@ -1968,7 +1960,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         try:
             st, data, ct = _http(node["url"] + rest + ("?" + u.query if u.query else ""), method, body,
-                                 timeout=45 if method == "POST" else 20, token=node.get("token", ""))
+                                 timeout=45 if method == "POST" else 20)
         except Exception as e:
             self._json({"ok": False, "error": f"节点 {node['name']} 不可达: {e}"})
             return True
@@ -1984,22 +1976,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
         return True
-
-    def _auth(self):
-        """可选鉴权：nodes.json 配了顶层 token 时，/api/*（除 /api/health）必须带 X-Bridge-Token。"""
-        tok = bridge_token()
-        if not tok:
-            return True
-        path = urlparse(self.path).path
-        if not path.startswith("/api/") or path == "/api/health":
-            return True
-        import hmac
-        got = self.headers.get("X-Bridge-Token") or ""
-        if hmac.compare_digest(got.encode("utf-8"), tok.encode("utf-8")):
-            return True
-        audit("auth_fail", path=path, ip=self.client_address[0])
-        self._json({"ok": False, "error": "unauthorized"}, 401)
-        return False
 
     def _a2a_get(self, path, u):
         """A2A（盯梢/事件/状态）GET。返回 True 表示已处理。"""
@@ -2059,8 +2035,6 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def do_GET(self):
-        if not self._auth():
-            return
         if self._node_route("GET"):
             return
         u = urlparse(self.path)
@@ -2192,9 +2166,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(n) if n else b""  # 先读完请求体，keep-alive 下鉴权失败也不会错位
-        if not self._auth():
-            return
+        raw = self.rfile.read(n) if n else b""
         if self._node_route("POST", raw):
             return
         u = urlparse(self.path)

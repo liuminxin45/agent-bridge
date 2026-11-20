@@ -1525,30 +1525,6 @@
       toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
     }
 
-    // ---------- 可选访问口令：服务端配了 token 时，对 /api/* 自动带 X-Bridge-Token ----------
-    const _origFetch = window.fetch.bind(window);
-    let _askingTok = null;
-    window.fetch = async function (u, o) {
-      const isApi = typeof u === 'string' && u.startsWith('/api/');
-      const withTok = (opt) => {
-        const t = localStorage.getItem('bridge_token') || '';
-        if (!isApi || !t) return opt;
-        return Object.assign({}, opt || {}, { headers: Object.assign({}, (opt && opt.headers) || {}, { 'X-Bridge-Token': t }) });
-      };
-      let r = await _origFetch(u, withTok(o));
-      if (isApi && r.status === 401) {
-        if (!_askingTok) {
-          _askingTok = Promise.resolve().then(() => {
-            const t = prompt('需要访问口令（桥接 token）：');
-            if (t) localStorage.setItem('bridge_token', t.trim());
-            return !!t;
-          }).finally(() => { setTimeout(() => { _askingTok = null; }, 3000); });
-        }
-        if (await _askingTok) r = await _origFetch(u, withTok(o));
-      }
-      return r;
-    };
-
     // ---------- 多节点 ----------
     let curNode = localStorage.getItem('bridge_node') || 'local';
     let nodeList = [];
