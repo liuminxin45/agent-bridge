@@ -1133,33 +1133,45 @@ def codex_quota():
 NODES_PATH = os.path.join(HERE, "nodes.json")
 
 
-def load_nodes():
-    """读取 nodes.json：{"name":"本机显示名","nodes":[{"id","name","url"}]}；缺失则只有本机。"""
-    cfg = {}
+def _load_cfg():
     try:
         with open(NODES_PATH, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
+            return json.load(f)
     except Exception:
-        pass
+        return {}
+
+
+def bridge_token():
+    """本机访问口令（可选）：nodes.json 顶层 "token"。为空/缺失 = 不启用鉴权（与之前行为一致）。"""
+    return str(_load_cfg().get("token") or "")
+
+
+def load_nodes():
+    """读取 nodes.json：{"name":"本机显示名","token":"可选口令","nodes":[{"id","name","url","token"}]}；缺失则只有本机。"""
+    cfg = _load_cfg()
     import socket
-    nodes = [{"id": "local", "name": cfg.get("name") or socket.gethostname(), "url": ""}]
+    nodes = [{"id": "local", "name": cfg.get("name") or socket.gethostname(), "url": "", "token": ""}]
     for n in cfg.get("nodes", []):
         if n.get("id") and n.get("url") and n["id"] != "local":
-            nodes.append({"id": n["id"], "name": n.get("name") or n["id"], "url": n["url"].rstrip("/")})
+            nodes.append({"id": n["id"], "name": n.get("name") or n["id"], "url": n["url"].rstrip("/"),
+                          "token": str(n.get("token") or "")})
     return nodes
 
 
 _NO_PROXY = None
 
 
-def _http(url, method="GET", body=None, timeout=15):
-    """直连其他节点（忽略环境 HTTP_PROXY）。返回 (status, bytes, content_type)。"""
+def _http(url, method="GET", body=None, timeout=15, token=""):
+    """直连其他节点（忽略环境 HTTP_PROXY）。返回 (status, bytes, content_type)。token 非空时带 X-Bridge-Token。"""
     import urllib.request as ur
     import urllib.error as ue
     global _NO_PROXY
     if _NO_PROXY is None:
         _NO_PROXY = ur.build_opener(ur.ProxyHandler({}))
-    req = ur.Request(url, data=body, method=method, headers={"Content-Type": "application/json"})
+    hdrs = {"Content-Type": "application/json"}
+    if token:
+        hdrs["X-Bridge-Token"] = token
+    req = ur.Request(url, data=body, method=method, headers=hdrs)
     try:
         with _NO_PROXY.open(req, timeout=timeout) as r:
             return r.status, r.read(), r.headers.get("Content-Type", "application/json; charset=utf-8")
@@ -1178,7 +1190,7 @@ def nodes_status():
             import time as _t
             t0 = _t.time()
             try:
-                st, _, _ = _http(n["url"] + "/api/health", timeout=10)
+                st, _, _ = _http(n["url"] + "/api/health", timeout=10, token=n.get("token", ""))
                 ok = st == 200
             except Exception:
                 ok = False
@@ -1220,6 +1232,231 @@ def nodes_status_cached():
     by = {d["id"]: d for d in data}
     return [by.get(n["id"]) or {"id": n["id"], "name": n["name"], "online": True, "remote": bool(n["url"]),
                                 "latency_ms": None, "quality": "unknown"} for n in cur]
+
+
+# ---------- A2A：审计 / 熔断 / 盯梢（P0 + P1，全部只读，不发任何消息） ----------
+A2A_STATE_PATH = os.path.join(HERE, "a2a_state.json")
+A2A_WATCH_PATH = os.path.join(HERE, "a2a_watch.json")
+A2A_EVENTS_PATH = os.path.join(HERE, "a2a_events.jsonl")
+A2A_AUDIT_PATH = os.path.join(HERE, "a2a_audit.jsonl")
+_a2a_lock = threading.RLock()
+_SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}"
+                        r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{10,})")
+
+
+def redact(s):
+    """常见密钥形态脱敏（审计日志与事件里不落明文密钥）。"""
+    return _SECRET_RE.sub("[REDACTED]", s) if isinstance(s, str) else s
+
+
+def _jload(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _jsave(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def _append_jsonl(path, rec, max_bytes=2_000_000):
+    with _a2a_lock:
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > max_bytes:
+                os.replace(path, path + ".1")  # 简单滚动，保留一份旧的
+        except OSError:
+            pass
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def audit(event, **kw):
+    rec = {"ts": int(time.time() * 1000), "event": event}
+    for k, v in kw.items():
+        rec[k] = redact(v)[:300] if isinstance(v, str) else v
+    try:
+        _append_jsonl(A2A_AUDIT_PATH, rec)
+    except Exception:
+        pass
+
+
+def a2a_state():
+    st = _jload(A2A_STATE_PATH, {})
+    return {"killed": bool(st.get("killed")), "last_read_ms": int(st.get("last_read_ms") or 0)}
+
+
+def a2a_state_set(**kw):
+    with _a2a_lock:
+        st = a2a_state()
+        st.update(kw)
+        _jsave(A2A_STATE_PATH, st)
+        return st
+
+
+_WATCH_DEFAULT = {"enabled": False, "goal_blocked": True, "finished": True, "node_down": True, "stuck_min": 0}
+
+
+def get_watch():
+    """每个节点一份盯梢配置；缺省全关。返回 {节点id: 配置}（只含 nodes.json 里存在的节点）。"""
+    saved = _jload(A2A_WATCH_PATH, {})
+    out = {}
+    for n in load_nodes():
+        c = dict(_WATCH_DEFAULT)
+        c.update({k: v for k, v in (saved.get(n["id"]) or {}).items() if k in _WATCH_DEFAULT})
+        out[n["id"]] = c
+    return out
+
+
+def set_watch(node_id, patch):
+    if node_id not in {n["id"] for n in load_nodes()}:
+        raise ValueError("未知节点")
+    with _a2a_lock:
+        saved = _jload(A2A_WATCH_PATH, {})
+        c = dict(_WATCH_DEFAULT)
+        c.update(saved.get(node_id) or {})
+        for k in ("enabled", "goal_blocked", "finished", "node_down"):
+            if k in patch:
+                c[k] = bool(patch[k])
+        if "stuck_min" in patch:
+            c["stuck_min"] = max(0, min(int(patch["stuck_min"] or 0), 1440))
+        saved[node_id] = c
+        _jsave(A2A_WATCH_PATH, saved)
+    audit("watch_set", node=node_id, cfg=json.dumps(c, ensure_ascii=False))
+    return c
+
+
+def emit_event(kind, node, text, level="info", session_id="", title=""):
+    rec = {"id": "%d-%04d" % (int(time.time() * 1000), len(text) % 10000), "ts": int(time.time() * 1000),
+           "kind": kind, "node": node, "level": level, "session_id": session_id,
+           "title": redact(title)[:80], "text": redact(text)[:300]}
+    try:
+        _append_jsonl(A2A_EVENTS_PATH, rec)
+    except Exception:
+        pass
+    return rec
+
+
+def read_events(limit=50):
+    rows = []
+    try:
+        with open(A2A_EVENTS_PATH, "r", encoding="utf-8") as f:
+            for line in f.readlines()[-max(1, min(limit, 300)):]:
+                try:
+                    rows.append(json.loads(line))
+                except Exception:
+                    continue
+    except OSError:
+        pass
+    return rows[::-1]  # 新的在前
+
+
+def unread_count():
+    last = a2a_state()["last_read_ms"]
+    return sum(1 for e in read_events(300) if e.get("ts", 0) > last)
+
+
+_watch_snap = {}       # (节点, 标签, 会话id) -> {"live","goal"}
+_watch_nodestate = {}  # 节点 -> 上次网络质量
+_watch_emitted = set()  # 一次性事件（卡住）去重
+_BAD_GOAL = {"blocked": "受阻", "usageLimited": "额度受限", "budgetLimited": "预算受限"}
+
+
+def _node_sessions(node):
+    """读取节点上两类会话列表。远端只用现有 GET 接口，不需要对方升级。"""
+    out = {"agy": [], "codex": []}
+    if not node["url"]:
+        try:
+            out["agy"] = collect(True)
+        except Exception:
+            pass
+        try:
+            out["codex"] = codex_collect(True)
+        except Exception:
+            pass
+        return out
+    ok_any = False
+    for tab, path in (("agy", "/api/sessions"), ("codex", "/api/codex/sessions")):
+        try:
+            st, data, _ = _http(node["url"] + path, timeout=12, token=node.get("token", ""))
+            j = json.loads(data.decode("utf-8", "replace"))
+            if st == 200 and j.get("ok"):
+                out[tab] = j.get("sessions") or []
+                ok_any = True
+        except Exception:
+            continue
+    if not ok_any:
+        raise RuntimeError("节点会话读取失败")
+    return out
+
+
+def watch_tick():
+    if a2a_state()["killed"]:
+        return
+    cfgs = get_watch()
+    nodes = {n["id"]: n for n in load_nodes()}
+    enabled = {nid for nid, c in cfgs.items() if c.get("enabled") and nid in nodes}
+    for k in [k for k in _watch_snap if k[0] not in enabled]:
+        _watch_snap.pop(k, None)  # 关闭后再打开时重新建立基线，避免补发旧事件
+    if not enabled:
+        return
+    qual = {d["id"]: d for d in nodes_status_cached()}
+    now_ms = int(time.time() * 1000)
+    for nid in enabled:
+        cfg, node = cfgs[nid], nodes[nid]
+        name = node["name"]
+        if cfg.get("node_down") and node["url"]:
+            q = (qual.get(nid) or {}).get("quality")
+            if q == "down" and _watch_nodestate.get(nid) != "down":
+                emit_event("node_down", nid, f"{name} 网络断开，无法连接", level="warn")
+            elif q in ("good", "poor") and _watch_nodestate.get(nid) == "down":
+                emit_event("node_up", nid, f"{name} 网络已恢复", level="info")
+            if q in ("good", "poor", "down"):
+                _watch_nodestate[nid] = q
+            if q == "down":
+                continue
+        try:
+            data = _node_sessions(node)
+        except Exception:
+            continue
+        for tab, rows in data.items():
+            for r in rows:
+                sid = r.get("id")
+                if not sid:
+                    continue
+                key = (nid, tab, sid)
+                cur = {"live": r.get("live", ""), "goal": r.get("goal", "") or ""}
+                prev = _watch_snap.get(key)
+                title = r.get("title") or sid[:8]
+                label = "Codex" if tab == "codex" else "AGY"
+                if prev is not None:
+                    if cfg.get("finished") and prev["live"] == "running" and cur["live"] != "running":
+                        emit_event("finished", nid, f"{name}·{label}：会话已运行结束", session_id=sid, title=title)
+                    if cfg.get("goal_blocked") and cur["goal"] in _BAD_GOAL and prev["goal"] != cur["goal"]:
+                        emit_event("goal", nid, f"{name}·{label}：目标{_BAD_GOAL[cur['goal']]}", level="warn",
+                                   session_id=sid, title=title)
+                _watch_snap[key] = cur
+                sm = int(cfg.get("stuck_min") or 0)
+                last = r.get("lastMsgTs") or 0
+                if sm and cur["live"] == "running" and last and now_ms - last > sm * 60000:
+                    sk = key + (last,)
+                    if sk not in _watch_emitted:
+                        _watch_emitted.add(sk)
+                        emit_event("stuck", nid, f"{name}·{label}：运行中但超过 {sm} 分钟没有新消息", level="warn",
+                                   session_id=sid, title=title)
+
+
+def watch_loop():
+    while True:
+        try:
+            watch_tick()
+        except Exception as e:
+            audit("watch_error", error=str(e))
+        time.sleep(30)
 
 
 # ---------- 前端 ----------
@@ -1277,7 +1514,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         try:
             st, data, ct = _http(node["url"] + rest + ("?" + u.query if u.query else ""), method, body,
-                                 timeout=45 if method == "POST" else 20)
+                                 timeout=45 if method == "POST" else 20, token=node.get("token", ""))
         except Exception as e:
             self._json({"ok": False, "error": f"节点 {node['name']} 不可达: {e}"})
             return True
@@ -1294,11 +1531,70 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
         return True
 
+    def _auth(self):
+        """可选鉴权：nodes.json 配了顶层 token 时，/api/*（除 /api/health）必须带 X-Bridge-Token。"""
+        tok = bridge_token()
+        if not tok:
+            return True
+        path = urlparse(self.path).path
+        if not path.startswith("/api/") or path == "/api/health":
+            return True
+        import hmac
+        got = self.headers.get("X-Bridge-Token") or ""
+        if hmac.compare_digest(got.encode("utf-8"), tok.encode("utf-8")):
+            return True
+        audit("auth_fail", path=path, ip=self.client_address[0])
+        self._json({"ok": False, "error": "unauthorized"}, 401)
+        return False
+
+    def _a2a_get(self, path, u):
+        """A2A（盯梢/事件/状态）GET。返回 True 表示已处理。"""
+        if path == "/api/a2a/state":
+            st = a2a_state()
+            self._json({"ok": True, "killed": st["killed"], "unread": unread_count(),
+                        "watch": get_watch(),
+                        "nodes": [{"id": n["id"], "name": n["name"], "remote": bool(n["url"])} for n in load_nodes()]})
+            return True
+        if path == "/api/a2a/events":
+            q = parse_qs(u.query)
+            try:
+                lim = int(q.get("limit", ["50"])[0])
+            except Exception:
+                lim = 50
+            self._json({"ok": True, "events": read_events(lim), "last_read_ms": a2a_state()["last_read_ms"]})
+            return True
+        return False
+
+    def _a2a_post(self, path, data):
+        """A2A POST。返回 True 表示已处理。"""
+        if path == "/api/a2a/watch":
+            try:
+                c = set_watch(str(data.get("node", "")), data)
+                self._json({"ok": True, "watch": c})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return True
+        if path == "/api/a2a/kill":
+            killed = bool(data.get("killed", True))
+            a2a_state_set(killed=killed)
+            audit("kill" if killed else "unkill", ip=self.client_address[0])
+            self._json({"ok": True, "killed": killed})
+            return True
+        if path == "/api/a2a/events/read":
+            a2a_state_set(last_read_ms=int(time.time() * 1000))
+            self._json({"ok": True})
+            return True
+        return False
+
     def do_GET(self):
+        if not self._auth():
+            return
         if self._node_route("GET"):
             return
         u = urlparse(self.path)
         path = u.path
+        if path.startswith("/api/a2a/") and self._a2a_get(path, u):
+            return
         if path in ("/", "/index.html"):
             import hashlib, gzip
             raw = load_ui_page()
@@ -1400,7 +1696,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(n) if n else b""
+        raw = self.rfile.read(n) if n else b""  # 先读完请求体，keep-alive 下鉴权失败也不会错位
+        if not self._auth():
+            return
         if self._node_route("POST", raw):
             return
         u = urlparse(self.path)
@@ -1408,6 +1706,11 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(raw or b"{}")
         except Exception:
             data = {}
+        if u.path != "/api/a2a/events/read":
+            audit("api_post", path=u.path, ip=self.client_address[0], id=str(data.get("id", "")),
+                  mid=str(data.get("mid", "")), preview=str(data.get("content") or data.get("objective") or "")[:80])
+        if u.path.startswith("/api/a2a/") and self._a2a_post(u.path, data):
+            return
         # ---- Codex POST ----
         if u.path in ("/api/codex/send", "/api/codex/stop"):
             try:
@@ -1503,6 +1806,7 @@ def cmd_serve(args):
     # 默认绑 localhost（本机用）；--host 可绑 Tailscale IP 等，供远程访问
     host = args.host or "localhost"
     srv = ThreadingHTTPServer((host, args.port), Handler)
+    threading.Thread(target=watch_loop, daemon=True).start()  # A2A 盯梢（默认没有启用的节点则空转）
     print(f"Antigravity 桥接已启动: http://{host}:{args.port}")
     print("Ctrl+C 停止")
     try:

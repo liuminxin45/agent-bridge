@@ -3,3 +3,11 @@ __pycache__/
 agy_report.html
 agy_status.json
 nodes.json
+
+a2a_state.json
+a2a_watch.json
+a2a_events.jsonl
+a2a_audit.jsonl
+a2a_audit.jsonl.1
+a2a_events.jsonl.1
+a2a_*.tmp
