@@ -14,5 +14,8 @@ a2a_*.tmp
 a2a_links.json
 a2a_links.json.tmp
 
+# 镜像同步缓存（C1，运行时数据不入库）
+mirror_cache.json
+
 # WorkBuddy 本机桥接运行时凭证（pipe token，绝不入库）
 data/

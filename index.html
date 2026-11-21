@@ -1286,6 +1286,7 @@
     <aside class="sidebar">
       <div class="side-top">
         <select id="nodeSel" class="node-sel" onchange="switchNode(this.value)" style="display:none"></select>
+        <span id="mirrorBadge" title="远端会话为本地镜像缓存，后台自动刷新；发消息仍走实时链路" style="display:none;font-size:11px;color:#94a3b8;background:rgba(148,163,184,.18);border-radius:8px;padding:1px 7px;white-space:nowrap;cursor:default"></span>
         <div class="agent-tabs" role="tablist">
           <div class="agent-tab active" id="tab-agy" role="tab" onclick="switchTab('agy')">
             <span class="health-dot" id="dot-agy"></span>
@@ -1891,6 +1892,16 @@
           return;
         }
         const list = j.sessions || [];
+        try {
+          const mb = document.getElementById('mirrorBadge');
+          if (mb) {
+            if (j.mirrored && curNode !== 'local') {
+              const age = j.mirrored.age_s || 0;
+              mb.textContent = '镜像 · ' + (age >= 60 ? Math.floor(age / 60) + ' 分前' : age + ' 秒前') + (j.mirrored.stale ? ' · 旧' : '');
+              mb.style.display = '';
+            } else { mb.style.display = 'none'; }
+          }
+        } catch (e) {}
         try { localStorage.setItem('lc_' + curNode + '_' + targetTab, JSON.stringify({ sessions: list, projects: j.projects || [] })); } catch (e) {}
         const byProject = {};
         const projIds = new Set((j.projects || []).map(p => p.id));

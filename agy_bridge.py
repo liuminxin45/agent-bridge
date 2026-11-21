@@ -1946,6 +1946,101 @@ def link_loop():
         time.sleep(10)
 
 
+# ---------- 镜像同步（C1）：远端节点只读快照缓存，弱链路下面板秒开 ----------
+# 设计：stale-while-revalidate。远端 GET 会话/项目列表时先回缓存（毫秒级），
+# 后台低频刷新真实数据；写操作（send/create/stop）不走缓存，仍直连转发。
+# 回退：git revert 本段并还原 _node_route / cmd_serve 两处挂钩即回到实时转发。
+MIRROR_PATH = os.path.join(HERE, "mirror_cache.json")
+MIRROR_ROUTES = ("/api/workbuddy/sessions", "/api/workbuddy/projects")
+MIRROR_INTERVAL = 30   # 后台刷新间隔（秒）
+MIRROR_STALE = 600     # 缓存超过该秒数标记为 stale（秒）
+_mirror_lock = threading.RLock()
+_mirror_refreshing = set()   # 正在后台刷新的 (nid, key)
+
+
+def _mirror_load():
+    return _jload(MIRROR_PATH, {})
+
+
+def _mirror_entry(nid, key):
+    with _mirror_lock:
+        return (_mirror_load().get(nid) or {}).get(key)
+
+
+def _mirror_save(nid, key, data):
+    with _mirror_lock:
+        cache = _mirror_load()
+        node = cache.setdefault(nid, {})
+        node[key] = {"data": data, "fetched_ms": int(time.time() * 1000)}
+        if len(node) > 12:  # 每节点最多 12 个 key（query 变体），防止膨胀
+            oldest = sorted(node.items(), key=lambda kv: kv[1].get("fetched_ms", 0))
+            for k, _ in oldest[:len(node) - 12]:
+                del node[k]
+        _jsave(MIRROR_PATH, cache)
+
+
+def _mirror_fetch(nid, url, key):
+    """向远端拉一份快照并写缓存。成功返回 data，失败返回 None。"""
+    try:
+        st, raw, _ = _http(url + key, timeout=12)
+        if st != 200:
+            return None
+        data = json.loads(raw.decode("utf-8", "replace"))
+        _mirror_save(nid, key, data)
+        return data
+    except Exception:
+        return None
+
+
+def _mirror_maybe_refresh(nid, url, key):
+    """缓存距上次拉取超过 MIRROR_INTERVAL 则后台刷新（不阻塞响应）。"""
+    ent = _mirror_entry(nid, key)
+    if ent is None or (nid, key) in _mirror_refreshing:
+        return
+    if time.time() - ent.get("fetched_ms", 0) / 1000 < MIRROR_INTERVAL:
+        return
+    _mirror_refreshing.add((nid, key))
+
+    def _bg():
+        try:
+            _mirror_fetch(nid, url, key)
+        finally:
+            _mirror_refreshing.discard((nid, key))
+    threading.Thread(target=_bg, daemon=True).start()
+
+
+def _mirror_serve(nid, url, key):
+    """命中缓存 → 立即返回带 mirrored 标记的响应；未命中 → None（走原转发）。"""
+    ent = _mirror_entry(nid, key)
+    if ent is None:
+        return None
+    _mirror_maybe_refresh(nid, url, key)
+    data = dict(ent.get("data") or {})
+    age = time.time() - ent.get("fetched_ms", 0) / 1000
+    data["mirrored"] = {"age_s": max(0, int(age)), "stale": age > MIRROR_STALE}
+    return data
+
+
+def mirror_loop():
+    """后台低频预热/刷新：无缓存则拉标准路由，有则刷新已缓存 key。"""
+    while True:
+        time.sleep(MIRROR_INTERVAL)
+        try:
+            for n in load_nodes():
+                if not n["url"]:
+                    continue
+                keys = set(MIRROR_ROUTES) | set((_mirror_load().get(n["id"]) or {}).keys())
+                for key in sorted(keys):
+                    ent = _mirror_entry(n["id"], key)
+                    if ent is not None and \
+                            time.time() - ent.get("fetched_ms", 0) / 1000 < MIRROR_INTERVAL:
+                        continue
+                    if _mirror_fetch(n["id"], n["url"], key) is not None:
+                        audit("mirror_sync", node=n["id"], key=key)
+        except Exception as e:
+            audit("mirror_loop_error", error=str(e))
+
+
 # ---------- 前端 ----------
 UI_HTML_PATH = os.path.join(HERE, "index.html")
 
@@ -1999,9 +2094,22 @@ class Handler(BaseHTTPRequestHandler):
         if not node:
             self._json({"ok": False, "error": "未知节点"}, 404)
             return True
+        # ---- 镜像（C1）：远端只读列表命中缓存则秒回，后台低频刷新 ----
+        key = rest + ("?" + u.query if u.query else "")
+        mirror_hit = method == "GET" and rest in MIRROR_ROUTES
+        if mirror_hit:
+            mirrored = _mirror_serve(node["id"], node["url"], key)
+            if mirrored is not None:
+                self._json(mirrored)
+                return True
         try:
-            st, data, ct = _http(node["url"] + rest + ("?" + u.query if u.query else ""), method, body,
+            st, data, ct = _http(node["url"] + key, method, body,
                                  timeout=45 if method == "POST" else 20)
+            if mirror_hit and st == 200:
+                try:  # 首次访问回填缓存，供下次秒回
+                    _mirror_save(node["id"], key, json.loads(data.decode("utf-8", "replace")))
+                except Exception:
+                    pass
         except Exception as e:
             self._json({"ok": False, "error": f"节点 {node['name']} 不可达: {e}"})
             return True
@@ -2396,6 +2504,7 @@ def cmd_serve(args):
     srv = ThreadingHTTPServer((host, args.port), Handler)
     threading.Thread(target=watch_loop, daemon=True).start()  # A2A 盯梢（默认没有启用的节点则空转）
     threading.Thread(target=link_loop, daemon=True).start()   # A2A 联调链路（没有链路则空转）
+    threading.Thread(target=mirror_loop, daemon=True).start() # 镜像同步：远端只读快照低频刷新（C1）
     print(f"Antigravity 桥接已启动: http://{host}:{args.port}")
     print("Ctrl+C 停止")
     try:
