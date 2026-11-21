@@ -1892,15 +1892,19 @@
         const list = j.sessions || [];
         try { localStorage.setItem('lc_' + curNode + '_' + targetTab, JSON.stringify({ sessions: list, projects: j.projects || [] })); } catch (e) {}
         const byProject = {};
+        const projIds = new Set((j.projects || []).map(p => p.id));
         list.filter(s => s.live !== 'running' && !s.pinned && s.project_id).forEach(s => {
-          (byProject[s.project_id] = byProject[s.project_id] || []).push(s);
+          // 项目已从工作台删除但会话仍在：归到无项目，避免分组渲染时永久隐藏
+          const key = projIds.has(s.project_id) ? s.project_id : '';
+          if (key) (byProject[key] = byProject[key] || []).push(s);
         });
+        const noProjExtra = list.filter(s => s.live !== 'running' && !s.pinned && s.project_id && !projIds.has(s.project_id));
         tabCache[targetTab] = {
           all: list,
           run: list.filter(s => s.live === 'running'),
           projects: j.projects || [],
           byProject,
-          noProj: list.filter(s => s.live !== 'running' && !s.pinned && !s.project_id),
+          noProj: list.filter(s => s.live !== 'running' && !s.pinned && !s.project_id).concat(noProjExtra),
           pinned: list.filter(s => s.live !== 'running' && s.pinned)
         };
         if (targetTab === 'codex' && targetTab === curTab && Date.now() - (window._qTs || 0) > 60000) { window._qTs = Date.now(); loadQuota(); }

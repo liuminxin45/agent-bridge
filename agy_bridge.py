@@ -2123,8 +2123,16 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 import wb_api
                 q = parse_qs(u.query)
-                self._json(wb_api.sessions(q.get("project", [""])[0], q.get("search", [""])[0],
-                                           q.get("archived", ["0"])[0] in ("1", "true")))
+                d = wb_api.sessions(q.get("project", [""])[0], q.get("search", [""])[0],
+                                    q.get("archived", ["0"])[0] in ("1", "true"))
+                # 前端 renderGroups 依赖 projects 驱动分组（与 Codex 接口契约一致）；
+                # WorkBuddy 会话全带 project_id，缺此字段会导致一条都不渲染。
+                if d.get("ok"):
+                    try:
+                        d["projects"] = wb_api.projects().get("items", [])
+                    except Exception:
+                        d["projects"] = []
+                self._json(d)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
