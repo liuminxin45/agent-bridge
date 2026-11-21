@@ -99,6 +99,7 @@ def _summary(info):
             'project_id': project_key(cwd) if cwd else None,
             'lm': info.get('updatedAt'), 'live': info.get('state', ''),
             'unread': bool(info.get('unread')), 'kind': 'workbuddy',
+            'pinned': bool(info.get('isPinned')),
             'ws': cwd, 'project': pathlib.PureWindowsPath(cwd).name if cwd else '',
             'steps': 0, 'archived': bool(info.get('archived') or info.get('lifecycle') == 'archived')}
 
