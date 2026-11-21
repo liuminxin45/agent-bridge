@@ -1337,7 +1337,7 @@
         <div class="a2a-head"><b>盯梢与提醒</b><button type="button" onclick="closeA2A()" aria-label="关闭">✕</button></div>
         <div class="a2a-sec" id="a2aKill"></div>
         <div class="a2a-sec">
-          <div class="a2a-title">联调链路（两台电脑上的 AI 互相沟通；每次转发都需要你确认）</div>
+          <div class="a2a-title">联调链路（两台电脑上的 AI 互相沟通；自动转发 · 改文件必须有回退点，否则暂停待你确认）</div>
           <div id="a2aLinks"></div>
           <details style="margin-top:6px"><summary style="cursor:pointer;font-size:13px">＋ 新建联调</summary>
             <div class="a2a-node" style="margin-top:6px">
@@ -1349,6 +1349,7 @@
               <label style="display:block;margin-top:6px">给 A 的起始消息（可选，发送前仍需你确认）：<textarea id="lkFirst" rows="3" style="width:100%"></textarea></label>
               <label>最多 <input id="lkTurns" type="number" min="1" max="30" value="10"> 轮</label>
               <label>最长 <input id="lkMins" type="number" min="1" max="240" value="30"> 分钟</label><br>
+              <label style="margin:6px 0"><input id="lkAuto" type="checkbox" checked> 自动转发（护栏拦截时仍会停下等你确认）</label><br>
               <button type="button" onclick="createLink()">创建</button>
             </div>
           </details>
@@ -2811,7 +2812,8 @@
       const body = {
         topic: document.getElementById('lkTopic').value, a: lkVal('A'), b: lkVal('B'),
         first_message: document.getElementById('lkFirst').value,
-        max_turns: Number(document.getElementById('lkTurns').value || 10), max_minutes: Number(document.getElementById('lkMins').value || 30)
+        max_turns: Number(document.getElementById('lkTurns').value || 10), max_minutes: Number(document.getElementById('lkMins').value || 30),
+        auto: document.getElementById('lkAuto').checked
       };
       try {
         const j = await a2aPost('/api/a2a/links', body);
@@ -2833,15 +2835,17 @@
               <div style="font-size:12px">待确认：${p.from === 'user' ? '你的起始消息' : esc(l[p.from].name) + ' 的回复'} → <b>${esc(l[p.to].name)}</b></div>
               ${p.blocked ? '<div style="color:#b91c1c;font-size:12px">⚠ 含疑似密钥/口令，已拦截，请删改后再发</div>' : ''}
               ${p.warn ? '<div style="color:#b45309;font-size:12px">⚠ 含可疑指令（如“忽略之前的指令”），请仔细看再决定</div>' : ''}
+              ${p.gate ? `<div style="color:#b45309;font-size:12px">⚠ 可回退门禁：${esc(p.gate)}。确认对方已建回退点后再放行。</div>` : ''}
               <textarea id="pt_${esc(l.id)}" rows="6" style="width:100%">${esc(p.text)}</textarea>
               <button type="button" onclick="linkAct('${esc(l.id)}','approve',true)">确认并发送</button>
               <button type="button" onclick="linkAct('${esc(l.id)}','skip')">跳过这条</button></div>` : '';
           const ctl = l.state === 'active' ? `<button type="button" onclick="linkAct('${esc(l.id)}','pause')">暂停</button><button type="button" onclick="linkAct('${esc(l.id)}','stop')">停止</button>`
             : l.state === 'paused' ? `<button type="button" onclick="linkAct('${esc(l.id)}','resume')">继续</button><button type="button" onclick="linkAct('${esc(l.id)}','stop')">停止</button>`
             : `<button type="button" onclick="linkAct('${esc(l.id)}','delete')">删除记录</button>`;
+          const autoBtn = `<button type="button" onclick="linkAct('${esc(l.id)}','${l.auto ? 'auto_off' : 'auto_on'}')">${l.auto ? '自动中·改手动' : '手动中·改自动'}</button>`;
           return `<div class="a2a-node"><div style="font-weight:600">${esc(l.topic)}</div>
-            <div style="font-size:12px;color:var(--ink-muted)">${esc(l.a.name)} ⇄ ${esc(l.b.name)} · ${LK_STATE[l.state] || l.state} · 第 ${l.turns}/${l.max_turns} 轮${l.state === 'active' ? ' · 等待 ' + esc(l[l.waiting_on].name) + ' 回复' : ''}${l.reason ? ' · ' + esc(l.reason) : ''}${l.last_error ? ' · ⚠ ' + esc(l.last_error) : ''}</div>
-            ${pend}<div style="margin-top:4px">${ctl}</div></div>`;
+            <div style="font-size:12px;color:var(--ink-muted)">${esc(l.a.name)} ⇄ ${esc(l.b.name)} · ${LK_STATE[l.state] || l.state} · ${l.auto ? '自动转发' : '手动确认'} · 第 ${l.turns}/${l.max_turns} 轮${l.state === 'active' ? ' · 等待 ' + esc(l[l.waiting_on].name) + ' 回复' : ''}${l.reason ? ' · ' + esc(l.reason) : ''}${l.last_error ? ' · ⚠ ' + esc(l.last_error) : ''}</div>
+            ${pend}<div style="margin-top:4px">${ctl} ${autoBtn}</div></div>`;
         }).join('') || '<div class="side-empty">还没有联调链路</div>';
       } catch (e) { box.innerHTML = '<div class="side-empty">读取失败</div>'; }
     }
