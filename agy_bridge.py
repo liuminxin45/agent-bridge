@@ -2103,6 +2103,42 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
+        # ---- WorkBuddy API ----
+        if path == "/api/workbuddy/health":
+            try:
+                import wb_api
+                self._json(wb_api.status())
+            except Exception as e:
+                self._json({"state": "unavailable", "installed": False, "running": False,
+                            "authenticated": False, "version": "", "capabilities": [], "detail": str(e)})
+            return
+        if path == "/api/workbuddy/projects":
+            try:
+                import wb_api
+                self._json(wb_api.projects())
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/workbuddy/sessions":
+            try:
+                import wb_api
+                q = parse_qs(u.query)
+                self._json(wb_api.sessions(q.get("project", [""])[0], q.get("search", [""])[0],
+                                           q.get("archived", ["0"])[0] in ("1", "true")))
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path.startswith("/api/workbuddy/transcript/"):
+            tid = unquote(path[len("/api/workbuddy/transcript/"):])
+            try:
+                import wb_api
+                q = parse_qs(u.query)
+                limit = min(int(q.get("limit", ["100"])[0]), 100)
+                d = wb_api.transcript(tid, 10 ** 6 if "idx" in q else limit)
+                self._json(d)
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
         # ---- Codex API ----
         if path == "/api/codex/health":
             try:
@@ -2178,6 +2214,31 @@ class Handler(BaseHTTPRequestHandler):
             audit("api_post", path=u.path, ip=self.client_address[0], id=str(data.get("id", "")),
                   mid=str(data.get("mid", "")), preview=str(data.get("content") or data.get("objective") or "")[:80])
         if u.path.startswith("/api/a2a/") and self._a2a_post(u.path, data):
+            return
+        # ---- WorkBuddy POST ----
+        if u.path.startswith("/api/workbuddy/"):
+            try:
+                import wb_api
+                op = u.path[len("/api/workbuddy/"):]
+                if op == "send":
+                    tid, text = data.get("id", ""), data.get("content", "")
+                    if not tid or not text:
+                        self._json({"ok": False, "error": "缺少 id 或 content"})
+                        return
+                    self._json(idempotent(data.get("mid", ""),
+                                          lambda: wb_api.send(tid, text, data.get("mid", ""))))
+                elif op == "create":
+                    self._json(wb_api.create(data.get("project", "")))
+                elif op == "read":
+                    self._json(wb_api.mark_read(data.get("id", "")))
+                elif op == "stop":
+                    self._json(wb_api.stop(data.get("id", "")))
+                elif op == "status/refresh":
+                    self._json(wb_api.status(force=True))
+                else:
+                    self._json({"ok": False, "error": "not found"}, 404)
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
             return
         # ---- Codex POST ----
         if u.path in ("/api/codex/send", "/api/codex/stop"):

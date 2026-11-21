@@ -13,3 +13,6 @@ a2a_events.jsonl.1
 a2a_*.tmp
 a2a_links.json
 a2a_links.json.tmp
+
+# WorkBuddy 本机桥接运行时凭证（pipe token，绝不入库）
+data/

@@ -1297,6 +1297,11 @@
             <span>Codex</span>
             <span class="tab-unread" id="tunread-codex" title="有未读回复"></span>
           </div>
+          <div class="agent-tab" id="tab-workbuddy" role="tab" onclick="switchTab('workbuddy')">
+            <span class="health-dot" id="dot-workbuddy"></span>
+            <span>WorkBuddy</span>
+            <span class="tab-unread" id="tunread-workbuddy" title="有未读回复"></span>
+          </div>
         </div>
         <button class="icon-btn" id="sideRefreshBtn" onclick="manualRefresh()" title="刷新列表" aria-label="刷新列表">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1444,6 +1449,14 @@
         send: '/api/codex/send',
         stop: '/api/codex/stop',
         goal: '/api/codex/goal'
+      },
+      workbuddy: {
+        name: 'WorkBuddy',
+        sessions: '/api/workbuddy/sessions',
+        health: '/api/workbuddy/health',
+        transcript: id => '/api/workbuddy/transcript/' + encodeURIComponent(id) + '?limit=' + fetchLimit,
+        send: '/api/workbuddy/send',
+        stop: '/api/workbuddy/stop'
       }
     };
 
@@ -1461,9 +1474,9 @@
     let pushedMobileChat = false;
 
     // 折叠与分组分页存内存：切 tab / 静默刷新均保留，F5 重载恢复默认收起
-    const groupState = { agy: {}, codex: {} };
-    const groupLimits = { agy: {}, codex: {} };
-    const tabCache = { agy: null, codex: null };
+    const groupState = { agy: {}, codex: {}, workbuddy: {} };
+    const groupLimits = { agy: {}, codex: {}, workbuddy: {} };
+    const tabCache = { agy: null, codex: null, workbuddy: null };
 
     const gs = () => groupState[curTab];
     const gl = () => groupLimits[curTab];
@@ -1539,8 +1552,8 @@
       } catch (e) { nodeList = []; }
       const sel = document.getElementById('nodeSel');
       const prevNode = curNode;
-      if (nodeList.length < 2) { sel.style.display = 'none'; curNode = 'local'; if (prevNode !== 'local') { tabCache.agy = tabCache.codex = null; loadList(); } return; }
-      if (!nodeList.some(n => n.id === curNode)) { curNode = 'local'; tabCache.agy = tabCache.codex = null; loadList(); }
+      if (nodeList.length < 2) { sel.style.display = 'none'; curNode = 'local'; if (prevNode !== 'local') { tabCache.agy = tabCache.codex = tabCache.workbuddy = null; loadList(); } return; }
+      if (!nodeList.some(n => n.id === curNode)) { curNode = 'local'; tabCache.agy = tabCache.codex = tabCache.workbuddy = null; loadList(); }
       sel.innerHTML = nodeList.map(n => `<option value="${esc(n.id)}"${n.id === curNode ? ' selected' : ''}>${{good:'🟢 ',poor:'🟡 ',down:'🔴 ',unknown:'⚪ '}[n.quality] || (n.online ? '🟢 ' : '🔴 ')}${esc(n.name)}${n.quality === 'down' || !n.online ? '（断开）' : (n.quality === 'unknown' ? '（检测中）' : (n.latency_ms != null ? '（' + (n.quality === 'poor' ? '差 ' : '优 ') + n.latency_ms + 'ms）' : ''))}</option>`).join('');
       sel.style.display = '';
     }
@@ -1548,9 +1561,9 @@
       if (id === curNode) return;
       curNode = id;
       localStorage.setItem('bridge_node', id);
-      tabCache.agy = tabCache.codex = null;
-      groupState.agy = {}; groupState.codex = {};
-      groupLimits.agy = {}; groupLimits.codex = {};
+      tabCache.agy = tabCache.codex = tabCache.workbuddy = null;
+      groupState.agy = {}; groupState.codex = {}; groupState.workbuddy = {};
+      groupLimits.agy = {}; groupLimits.codex = {}; groupLimits.workbuddy = {};
       cur = ''; curLive = ''; curSubagents = []; msgSignature = ''; window._qTs = 0;
       syncLayoutState();
       renderGroups();
@@ -1693,7 +1706,7 @@
     }
 
     function updateTabUnreadDots() {
-      ['agy', 'codex'].forEach(t => {
+      Object.keys(AGENTS).forEach(t => {
         const el = document.getElementById('tunread-' + t);
         if (!el) return;
         const data = tabCache[t];
@@ -1704,16 +1717,25 @@
 
     // ---------- 健康状态 ----------
     async function checkAllHealth() {
-      await Promise.all(['agy', 'codex'].map(async t => {
+      await Promise.all(Object.keys(AGENTS).map(async t => {
         const dot = document.getElementById('dot-' + t);
         if (!dot) return;
-        let ok = false;
+        let ok = false, title = '';
         try {
           const j = await api(AGENTS[t].health);
-          ok = !!j.ok;
-        } catch (e) {}
+          if (t === 'workbuddy') {
+            ok = j.state === 'ready';
+            title = ok ? ('WorkBuddy ' + (j.version || '') + ' 已就绪')
+              : ({ not_installed: '未安装 WorkBuddy', not_running: '请打开 WorkBuddy',
+                   needs_login: '请在 WorkBuddy 登录', protocol_incompatible: '接口不兼容',
+                   unavailable: '本机接口暂不可用' }[j.state] || 'WorkBuddy 未就绪');
+          } else {
+            ok = !!j.ok;
+            title = ok ? (AGENTS[t].name + ' 服务可达') : (AGENTS[t].name + ' 服务不可达');
+          }
+        } catch (e) { title = AGENTS[t].name + ' 服务不可达'; }
         dot.className = 'health-dot ' + (ok ? 'ok' : 'bad');
-        dot.title = ok ? (AGENTS[t].name + ' 服务可达') : (AGENTS[t].name + ' 服务不可达');
+        dot.title = title;
       }));
     }
 
@@ -1911,7 +1933,7 @@
 
     function updateStopAndLiveUI() {
       const stopBtn = document.getElementById('stopBtn');
-      const showStop = !!(cur && curTab === 'codex' && curLive === 'running');
+      const showStop = !!(cur && (curTab === 'codex' || curTab === 'workbuddy') && curLive === 'running');
       stopBtn.classList.toggle('on', showStop);
 
       const badgeBox = document.getElementById('chatStatusBadges');
@@ -1936,8 +1958,14 @@
       const isCodex = curTab === 'codex';
       ctl.classList.toggle('on', true);
       if (!isCodex) {
-        // AGY：只读模型标签
+        // AGY / WorkBuddy：只读模型标签
         selM.style.display = 'none'; selE.style.display = 'none'; ro.style.display = 'inline-flex';
+        if (curTab === 'workbuddy') {
+          // WorkBuddy 会话的模型随 transcript 一起返回，缓存在 msgData 所在响应里
+          ro.textContent = (window._wbModel && window._wbModel[cur]) ? ('模型：' + window._wbModel[cur]) : 'WorkBuddy 会话';
+          ro.title = 'WorkBuddy 模型请在桌面客户端调整';
+          return;
+        }
         ro.textContent = '模型：读取中…';
         try {
           const j = await api('/api/model/current?id=' + encodeURIComponent(cur));
@@ -2188,6 +2216,10 @@
         curLive = j.live || '';
         curSubagents = j.subagents || [];
         curGoal = j.goal || null;
+        if (curTab === 'workbuddy' && j.model) {
+          window._wbModel = window._wbModel || {};
+          window._wbModel[id] = j.model;
+        }
         renderGoal();
         updateHeaderMeta(j);
         updateStopAndLiveUI();
@@ -2237,11 +2269,11 @@
     function parseHash() {
       const raw = (location.hash || '').replace(/^#/, '');
       if (!raw) return { tab: 'agy', id: '' };
-      if (raw.startsWith('agy/') || raw.startsWith('codex/')) {
+      if (Object.keys(AGENTS).some(t => raw.startsWith(t + '/'))) {
         const idx = raw.indexOf('/');
         return { tab: raw.slice(0, idx), id: decodeURIComponent(raw.slice(idx + 1)) };
       }
-      if (raw === 'agy' || raw === 'codex') return { tab: raw, id: '' };
+      if (Object.keys(AGENTS).includes(raw)) return { tab: raw, id: '' };
       // 兼容旧版 #<id> 格式
       return { tab: curTab, id: decodeURIComponent(raw) };
     }
@@ -2530,6 +2562,7 @@
       document.getElementById('goalActs').innerHTML = acts;
     }
     async function goalPost(action, objective) {
+      if (!apiBase().goal) { toast('当前客户端不支持目标功能'); return false; }
       const j = await api(apiBase().goal, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: cur, action, objective: objective || '' })
@@ -2554,7 +2587,7 @@
     }
 
     async function stopConv() {
-      if (!cur || curTab !== 'codex') return;
+      if (!cur || (curTab !== 'codex' && curTab !== 'workbuddy')) return;
       if (!confirm('确定停止当前会话？未完成的任务会被中断。')) return;
       const btn = document.getElementById('stopBtn');
       btn.disabled = true;

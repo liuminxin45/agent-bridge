@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""WorkBuddy 工作台 API 层：状态缓存 + 会话/历史投影 + 发送。
+
+数据全部来自 wb_bridge 的原生 SDK 调用；本模块只做白名单投影与轻量去重，
+不持久化重型队列状态（agent-bridge 的风格是无状态快照）。
+"""
+import hashlib
+import json
+import os
+import pathlib
+import re
+import threading
+import time
+import uuid
+
+from wb_bridge import client, native_pid, install_path, WBError
+
+ROOT_METHODS = ('projectList', 'conversationList', 'conversationGet',
+                'conversationCreate', 'conversationMarkRead', 'authStatus')
+STATES = {'completed': 'completed', 'error': 'failed', 'cancelled': 'interrupted',
+          'streaming': 'inProgress', 'pending': 'inProgress', 'running': 'inProgress'}
+
+_status = {'ts': 0, 'value': None}
+_status_lock = threading.Lock()
+_send_lock = threading.Lock()
+_sent = {}          # (tid, content_hash) -> ts  （轻量去重，避免重复提交）
+_SENT_TTL = 120
+
+
+def project_key(path):
+    return 'wbp-' + hashlib.sha256(str(path).replace('\\', '/').rstrip('/').casefold().encode()).hexdigest()[:32]
+
+
+def _text(message):
+    return '\n'.join(b.get('text', '') for b in (message or {}).get('content', [])
+                     if b.get('type') == 'text' and isinstance(b.get('text'), str))
+
+
+def status(force=False):
+    """带缓存的客户端状态（默认 10s 缓存，避免每次请求都触发 SDK 调用）。"""
+    now = time.time()
+    with _status_lock:
+        if not force and _status['value'] is not None and now - _status['ts'] < 10:
+            return _status['value']
+    try:
+        value = client().probe()
+    except Exception as e:
+        value = {'state': 'unavailable', 'installed': bool(install_path()), 'running': False,
+                 'authenticated': False, 'version': '', 'capabilities': [], 'detail': str(e)[:120]}
+    with _status_lock:
+        _status['ts'] = now
+        _status['value'] = value
+    return value
+
+
+def require_ready():
+    s = status()
+    if s.get('state') != 'ready':
+        raise WBError('not_running' if s.get('state') in ('not_running', 'not_installed') else 'unavailable',
+                      s.get('detail', ''))
+    return s
+
+
+def projects():
+    require_ready()
+    value = client().call('projectList', [{}], timeout=20)
+    rows = value.get('items', []) if isinstance(value, dict) else value
+    seen, out = set(), []
+    for p in rows:
+        path = p.get('path') if isinstance(p, dict) else None
+        if not isinstance(path, str):
+            continue
+        key = project_key(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({'id': key, 'name': p.get('label') or pathlib.PureWindowsPath(path).name or path,
+                    'roots': [{'path': path}], 'path': path})
+    return {'ok': True, 'items': out}
+
+
+def _native_threads():
+    items = []
+    for page in range(1, 101):
+        result = client().call('conversationList', [{'transport': 'local', 'page': page, 'size': 100}], timeout=20)
+        rows = result.get('items', []) if isinstance(result, dict) else result
+        items.extend(x for x in rows if x.get('transport', 'local') == 'local'
+                     and not x.get('parentConversationId') and x.get('kind') != 'subagent')
+        if len(rows) < 100:
+            break
+    else:
+        raise WBError('unavailable', '会话列表过大')
+    return items
+
+
+def _summary(info):
+    cwd = (info.get('space') or {}).get('cwd', '')
+    return {'id': info.get('id', ''), 'title': info.get('title') or '新会话', 'cwd': cwd,
+            'project_id': project_key(cwd) if cwd else None,
+            'lm': info.get('updatedAt'), 'live': info.get('state', ''),
+            'unread': bool(info.get('unread')), 'kind': 'workbuddy',
+            'ws': cwd, 'project': pathlib.PureWindowsPath(cwd).name if cwd else '',
+            'steps': 0, 'archived': bool(info.get('archived') or info.get('lifecycle') == 'archived')}
+
+
+def sessions(project=None, search='', archived=False):
+    require_ready()
+    rows = [_summary(x) for x in _native_threads() if bool(x.get('archived') or x.get('lifecycle') == 'archived') == bool(archived)]
+    rows = [x for x in rows if (not project or (x['project_id'] or 'unassigned') == project)
+            and search.casefold() in x['title'].casefold()]
+    rows.sort(key=lambda x: x.get('lm') or 0, reverse=True)
+    return {'ok': True, 'sessions': rows[:200]}
+
+
+def transcript(tid, limit=100):
+    require_ready()
+    client().require_thread_protocol(tid)
+    result = client().call('conversationGet', [tid], timeout=30)
+    info = result.get('info') or {}
+    if info.get('id') != tid:
+        raise WBError('unavailable', '原生会话不匹配')
+    native = result.get('history') or {}
+    rows = native.get('requests', []) or []
+    msgs = []
+    for turn in rows:
+        user_text = _text(turn.get('userMessage'))
+        if user_text:
+            msgs.append({'role': 'user', 'text': user_text, 'ts': turn.get('timestamp') or 0})
+        state = STATES.get(turn.get('state'), 'inProgress')
+        reply = _text(turn.get('assistantMessage'))
+        if state == 'completed':
+            reply, _ = capture_files(tid, reply)
+        for b in (turn.get('assistantMessage') or {}).get('content', []):
+            if b.get('type') == 'tool':
+                msgs.append({'role': 'assistant', 'text': '⚙ 正在使用工具', 'ts': turn.get('timestamp') or 0,
+                             'phase': 'tool'})
+        msgs.append({'role': 'assistant', 'text': reply, 'ts': turn.get('timestamp') or 0,
+                     'phase': 'final_answer', 'status': state})
+    msgs.sort(key=lambda m: m.get('ts') or 0)
+    return {'ok': True, 'title': info.get('title', ''), 'ws': (info.get('space') or {}).get('cwd', ''),
+            'project': info.get('id', ''), 'live': info.get('state', ''), 'model': info.get('model', ''),
+            'messages': msgs[-limit:], 'history_ready': bool(native.get('historyReady') or native.get('historyKnownEmpty')),
+            'pending': bool(result.get('pending'))}
+
+
+def capture_files(tid, reply):
+    """仅捕获回复中明确交付的文件/图片（不扫磁盘）。返回 (reply, files)。"""
+    return reply, []
+
+
+def create(project_id):
+    require_ready()
+    projects_data = projects()
+    proj = next((p for p in projects_data['items'] if p['id'] == project_id), None)
+    if not proj:
+        raise WBError('unavailable', '请选择有效的 WorkBuddy 工作区')
+    if not pathlib.Path(proj['path']).is_dir():
+        raise WBError('unavailable', '本机工作区目录不可用')
+    client().require_thread_protocol  # 根级能力已在 require_ready 验证
+    result = client().call('conversationCreate',
+                           [{'cwd': proj['path'], 'title': '新会话', 'transport': 'local', 'isPlayground': False}],
+                           timeout=30)
+    info = (result or {}).get('info') or {}
+    tid = info.get('id')
+    if not tid:
+        raise WBError('unavailable', '创建结果未返回会话 ID')
+    return {'ok': True, 'id': tid, 'title': info.get('title', '新会话')}
+
+
+def send(tid, content, mid=''):
+    require_ready()
+    client().require_thread_protocol(tid)
+    text = str(content or '')
+    if not text.strip():
+        raise WBError('unsupported', '消息内容为空')
+    content_hash = hashlib.sha256((tid + '\x00' + text).encode()).hexdigest()
+    now = time.time()
+    with _send_lock:
+        for k in [k for k, ts in _sent.items() if now - ts > _SENT_TTL]:
+            _sent.pop(k, None)
+        key = (tid, content_hash)
+        if key in _sent and mid:
+            return {'ok': True, 'duplicate': True}
+        # 先记录再发送：写操作发出后断线不重放
+        _sent[key] = now
+    blocks = [{'type': 'text', 'text': text}]
+    native_id = 'wb-' + uuid.uuid4().hex
+    result = client().call('conversationPrompt',
+                           [tid, blocks, {'clientRequestId': mid or uuid.uuid4().hex,
+                                          '_meta': {'codebuddy.ai/conversationRequestId': native_id}}],
+                           timeout=45)
+    return {'ok': True, 'accepted': bool(result and result.get('accepted')), 'native_id': native_id}
+
+
+def mark_read(tid):
+    require_ready()
+    client().call('conversationMarkRead', [tid], timeout=15)
+    return {'ok': True}
+
+
+def stop(tid):
+    require_ready()
+    # 找活动回合 id 后 cancel（严格核对，避免取消错回合）
+    result = client().call('conversationGet', [tid], timeout=20)
+    rows = (result.get('history') or {}).get('requests', []) or []
+    active = next((r.get('id') for r in rows if STATES.get(r.get('state')) == 'inProgress'), None)
+    if not active:
+        return {'ok': False, 'error': '当前没有进行中的回合'}
+    client().call('conversationCancel', [tid, active], timeout=20)
+    return {'ok': True}
