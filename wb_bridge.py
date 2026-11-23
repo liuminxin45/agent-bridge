@@ -11,6 +11,7 @@
 写操作一旦开始发送，断线不自动重放（返回 uncertain）。
 """
 import ctypes
+import ctypes.wintypes as wt
 import json
 import os
 import pathlib
@@ -84,29 +85,83 @@ def install_path():
 
 
 def native_pid():
-    """返回当前会话中唯一的 WorkBuddy 主进程 PID；0=未运行，多匹配抛错。"""
+    """返回当前会话中唯一的 WorkBuddy 主进程 PID；未运行抛 WBError('not_running')，多匹配抛错。"""
     if os.name != 'nt':
         raise WBError('not_running')
-    script = ("[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new();"
-              "$s=(Get-Process -Id $PID).SessionId;"
-              "$p=@(Get-CimInstance Win32_Process -Filter \"Name='WorkBuddy.exe'\" | Where-Object SessionId -eq $s);"
-              "$ids=@($p.ProcessId);"
-              "@($p | Where-Object {$_.ParentProcessId -notin $ids} | Select-Object ProcessId,ExecutablePath) | ConvertTo-Json -Compress")
-    try:
-        r = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
-                           capture_output=True, text=True, encoding='utf-8', timeout=12,
-                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), check=True)
-    except Exception:
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ('dwSize', wt.DWORD), ('cntUsage', wt.DWORD),
+            ('th32ProcessID', wt.DWORD), ('th32DefaultHeapID', ctypes.c_void_p),
+            ('th32ModuleID', wt.DWORD), ('cntThreads', wt.DWORD),
+            ('th32ParentProcessID', wt.DWORD), ('pcPriClassBase', wt.LONG),
+            ('dwFlags', wt.DWORD), ('szExeFile', wt.WCHAR * 260),
+        ]
+
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32FirstW.restype = wt.BOOL
+    k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32NextW.restype = wt.BOOL
+    k32.ProcessIdToSessionId.argtypes = [wt.DWORD, ctypes.POINTER(wt.DWORD)]
+    k32.ProcessIdToSessionId.restype = wt.BOOL
+    k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    k32.OpenProcess.restype = wt.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    k32.QueryFullProcessImageNameW.restype = wt.BOOL
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    k32.CloseHandle.restype = wt.BOOL
+
+    my_sess = wt.DWORD()
+    if not k32.ProcessIdToSessionId(os.getpid(), ctypes.byref(my_sess)):
         raise WBError('unavailable')
-    rows = json.loads(r.stdout or '[]')
-    rows = [rows] if isinstance(rows, dict) else rows
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        raise WBError('unavailable')
+    procs = []
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(pe)
+        if k32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                if pe.szExeFile.lower() == 'workbuddy.exe':
+                    sess = wt.DWORD()
+                    if k32.ProcessIdToSessionId(pe.th32ProcessID, ctypes.byref(sess)) and sess.value == my_sess.value:
+                        path = ''
+                        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pe.th32ProcessID)
+                        if h:
+                            try:
+                                buf = ctypes.create_unicode_buffer(1024)
+                                sz = wt.DWORD(len(buf))
+                                if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                                    path = buf.value
+                            finally:
+                                k32.CloseHandle(h)
+                        procs.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID), path))
+                if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    finally:
+        k32.CloseHandle(snap)
+
+    ids = {pid for pid, _, _ in procs}
     exe = install_path()
-    rows = [x for x in rows if exe and pathlib.Path(x.get('ExecutablePath') or '').resolve() == exe]
-    if not rows:
+    roots = []
+    for pid, ppid, path in procs:
+        if ppid not in ids and exe and path:
+            try:
+                if pathlib.Path(path).resolve() == exe:
+                    roots.append(pid)
+            except OSError:
+                continue
+    if not roots:
         raise WBError('not_running')
-    if len(rows) != 1:
+    if len(roots) != 1:
         raise WBError('unavailable', '发现多个 WorkBuddy 主进程，拒绝连接')
-    return int(rows[0]['ProcessId'])
+    return roots[0]
 
 
 def find_node():
@@ -237,15 +292,18 @@ class Client:
             pipe = None
             sent = False
             try:
+                cfg = None
+                failed_pid = None
                 try:
                     cfg = self._load_cfg()
                     if not cfg:
                         raise WBError('unavailable')
                     pipe = self._open(cfg)
                 except Exception:
+                    failed_pid = cfg.get('pid') if cfg else None
                     pid = native_pid()
                     cfg = self._load_cfg()
-                    reuse = bool(cfg and cfg.get('pid') == pid)
+                    reuse = bool(cfg and cfg.get('pid') == pid and failed_pid != pid)
                     cfg = cfg if reuse else self._bootstrap(pid)
                     pipe = self._open(cfg)
                 rid = uuid.uuid4().hex
@@ -277,9 +335,15 @@ class Client:
                 return {'state': 'not_installed', 'installed': False, 'running': False,
                         'authenticated': False, 'version': '', 'capabilities': [], 'detail': 'not_installed'}
             version = str(self.call('getAppVersion', timeout=8))
-        except Exception:
-            return {'state': 'not_running', 'installed': True, 'running': False,
-                    'authenticated': False, 'version': '', 'capabilities': [], 'detail': 'not_running'}
+        except WBError as e:
+            if e.code == 'not_running':
+                return {'state': 'not_running', 'installed': True, 'running': False,
+                        'authenticated': False, 'version': '', 'capabilities': [], 'detail': 'not_running'}
+            return {'state': 'unavailable', 'installed': True, 'running': e.code != 'not_installed',
+                    'authenticated': False, 'version': '', 'capabilities': [], 'detail': str(e)[:120]}
+        except Exception as e:
+            return {'state': 'unavailable', 'installed': True, 'running': False,
+                    'authenticated': False, 'version': '', 'capabilities': [], 'detail': str(e)[:120]}
         try:
             report = self.call('protocolCapabilities', timeout=10)
             root = report.get('root') or {}

@@ -201,8 +201,9 @@
 
     /* ----------------- Left Sidebar ----------------- */
     .sidebar {
-      width: clamp(296px, 25vw, 348px);
-      flex: 0 0 clamp(296px, 25vw, 348px);
+      width: calc(clamp(296px, 25vw, 348px) + env(safe-area-inset-left, 0px));
+      flex: 0 0 calc(clamp(296px, 25vw, 348px) + env(safe-area-inset-left, 0px));
+      padding-left: env(safe-area-inset-left, 0px);
       display: flex;
       flex-direction: column;
       background: var(--bg-sidebar);
@@ -214,19 +215,39 @@
     .side-top {
       padding: calc(10px + env(safe-area-inset-top, 0px)) 12px 8px;
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 6px;
     }
 
+    .side-brand {
+      display: none;
+      order: 1;
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+    #nodeSel[style*="display:none"] + .side-brand,
+    #nodeSel[style*="display: none"] + .side-brand {
+      display: block;
+    }
+
     .agent-tabs {
-      flex: 1;
-      display: grid;
-      grid-template-columns: 1fr 1fr;
+      order: 3;
+      flex: 1 1 100%;
+      display: flex;
+      align-items: center;
       background: var(--bg-segment);
       padding: 3px;
       border-radius: 9px;
       gap: 3px;
       min-width: 0;
+      overflow: hidden;
     }
 
     /* 搜索框已移除（不需要） */
@@ -263,24 +284,40 @@
     @media (max-width: 820px) { .a2a-bar { padding: 9px 12px; font-size: 13px; } }
 
     .node-sel {
-      max-width: 140px;
+      order: 1;
+      flex: 1 1 0;
+      min-width: 0;
+      max-width: none;
+      height: 32px;
       border-radius: 8px;
-      padding: 4px;
-      background: transparent;
+      padding: 0 8px;
+      background: var(--bg-surface);
       color: inherit;
       border: 1px solid var(--line, #e2e8f0);
       font-size: 13px;
+      text-overflow: ellipsis;
+    }
+
+    .side-top > .icon-btn {
+      order: 2;
+      flex-shrink: 0;
+    }
+    .side-top > #sideRefreshBtn {
+      margin-left: auto;
     }
 
     .agent-tab {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 6px;
+      gap: 5px;
       height: 30px;
-      padding: 0 8px;
+      padding: 0 6px;
       border-radius: 7px;
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
       color: var(--ink-muted);
       cursor: pointer;
@@ -288,6 +325,12 @@
       position: relative;
       transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
       white-space: nowrap;
+    }
+    .agent-tab .tab-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
     }
     .agent-tab:hover { color: var(--ink); }
     .agent-tab.active {
@@ -1143,6 +1186,7 @@
         width: 100%;
         flex: 1 1 100%;
         border-right: none;
+        padding-right: env(safe-area-inset-right, 0px);
       }
       body[data-view="list"] .workspace {
         display: none;
@@ -1162,22 +1206,15 @@
         flex-wrap: wrap; /* 节点下拉单独占一行，避免与标签、按钮挤在一起 */
       }
       .node-sel {
-        order: -1;
-        flex: 1 1 100%;
-        max-width: none;
         height: 38px;
         font-size: 16px; /* 避免 iOS 聚焦缩放 */
         padding: 0 10px;
         border-radius: 10px;
       }
       .agent-tab {
-        min-width: 0;
-        overflow: hidden;
-        padding: 0 6px;
-      }
-      .agent-tab {
         height: 36px;
-        font-size: 14px;
+        font-size: 13.5px;
+        padding: 0 6px;
       }
       .icon-btn {
         width: 38px;
@@ -1286,21 +1323,22 @@
     <aside class="sidebar">
       <div class="side-top">
         <select id="nodeSel" class="node-sel" onchange="switchNode(this.value)" style="display:none"></select>
-        <span id="mirrorBadge" title="远端会话为本地镜像缓存，后台自动刷新；发消息仍走实时链路" style="display:none;font-size:11px;color:#94a3b8;background:rgba(148,163,184,.18);border-radius:8px;padding:1px 7px;white-space:nowrap;cursor:default"></span>
+        <span class="side-brand">Agent Bridge</span>
+        <span id="mirrorBadge" title="远端会话为本地镜像缓存，后台自动刷新；发消息仍走实时链路" style="display:none;order:4;font-size:11px;color:#94a3b8;background:rgba(148,163,184,.18);border-radius:8px;padding:1px 7px;white-space:nowrap;cursor:default"></span>
         <div class="agent-tabs" role="tablist">
           <div class="agent-tab active" id="tab-agy" role="tab" onclick="switchTab('agy')">
             <span class="health-dot" id="dot-agy"></span>
-            <span>Antigravity</span>
+            <span class="tab-label">Antigravity</span>
             <span class="tab-unread" id="tunread-agy" title="有未读回复"></span>
           </div>
           <div class="agent-tab" id="tab-codex" role="tab" onclick="switchTab('codex')">
             <span class="health-dot" id="dot-codex"></span>
-            <span>Codex</span>
+            <span class="tab-label">Codex</span>
             <span class="tab-unread" id="tunread-codex" title="有未读回复"></span>
           </div>
           <div class="agent-tab" id="tab-workbuddy" role="tab" onclick="switchTab('workbuddy')">
             <span class="health-dot" id="dot-workbuddy"></span>
-            <span>WorkBuddy</span>
+            <span class="tab-label">WorkBuddy</span>
             <span class="tab-unread" id="tunread-workbuddy" title="有未读回复"></span>
           </div>
         </div>
@@ -2033,6 +2071,9 @@
         if (j.ok && j.actual) {
           const okM = !j.actual.model || j.actual.model === model;
           const okE = !j.actual.effort || j.actual.effort === effort;
+          document.getElementById('modelCtl').title =
+            '当前会话：' + (j.actual.model || model || '?') + ' / ' + (j.actual.effort || effort || '?')
+            + (j.deferred ? '（待下条消息生效）' : '');
           toast(j.verified !== false && okM && okE ? '模型设置已更新' : ('已提交：' + (j.note || '桌面端会话可能不立即生效')));
         } else {
           toast('切换失败：' + (j.error || '未知错误'));

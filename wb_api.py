@@ -56,6 +56,8 @@ def status(force=False):
 def require_ready():
     s = status()
     if s.get('state') != 'ready':
+        s = status(force=True)
+    if s.get('state') != 'ready':
         raise WBError('not_running' if s.get('state') in ('not_running', 'not_installed') else 'unavailable',
                       s.get('detail', ''))
     return s

@@ -29,6 +29,7 @@ import html
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 
@@ -113,14 +114,98 @@ def _cmdline(pid):
         k32.CloseHandle(h)
 
 
-def find_ls():
+def _find_running_exe(exe_name):
+    """Windows 下通过 Toolhelp32 枚举运行中进程并返回首个存在的可执行文件路径。"""
+    if os.name != "nt":
+        return None
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD), ("cntUsage", wt.DWORD),
+            ("th32ProcessID", wt.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+            ("th32ParentProcessID", wt.DWORD), ("pcPriClassBase", wt.LONG),
+            ("dwFlags", wt.DWORD), ("szExeFile", wt.WCHAR * 260),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32FirstW.restype = wt.BOOL
+    k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32NextW.restype = wt.BOOL
+    k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    k32.OpenProcess.restype = wt.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    k32.QueryFullProcessImageNameW.restype = wt.BOOL
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    k32.CloseHandle.restype = wt.BOOL
+
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(pe)
+        if not k32.Process32FirstW(snap, ctypes.byref(pe)):
+            return None
+        target = exe_name.lower()
+        while True:
+            if pe.szExeFile.lower() == target:
+                h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pe.th32ProcessID)
+                if h:
+                    try:
+                        buf = ctypes.create_unicode_buffer(1024)
+                        sz = wt.DWORD(len(buf))
+                        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                            path = buf.value
+                            if path and os.path.exists(path):
+                                return path
+                    finally:
+                        k32.CloseHandle(h)
+            if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                break
+    finally:
+        k32.CloseHandle(snap)
+    return None
+
+
+def resolve_ls_exe():
+    env_exe = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE", "").strip()
+    if env_exe and os.path.exists(env_exe):
+        return env_exe
+    return LS_EXE
+
+
+def resolve_codex_exe():
+    env_exe = os.environ.get("CODEX_EXE", "").strip()
+    if env_exe and os.path.exists(env_exe):
+        return env_exe
+    if os.path.exists(CODEX_EXE):
+        return CODEX_EXE
+    which_exe = shutil.which("codex.exe") or shutil.which("codex")
+    if which_exe and os.path.exists(which_exe):
+        return which_exe
+    return _find_running_exe("codex.exe")
+
+
+def _ls_pids():
     out = subprocess.run(
         ["tasklist", "/FI", "IMAGENAME eq language_server.exe", "/FO", "CSV", "/NH"],
         capture_output=True, text=True,
     ).stdout
+    return [int(m.group(1)) for m in re.finditer(r'"language_server\.exe","(\d+)"', out)]
+
+
+def find_ls():
+    pids = _ls_pids()
+    pid_set = {str(p) for p in pids}
     tokens, ports = [], []
-    for m in re.finditer(r'"language_server\.exe","(\d+)"', out):
-        cmd = _cmdline(int(m.group(1))) or ""
+    for pid in pids:
+        cmd = _cmdline(pid) or ""
         t = re.search(r"--csrf_token[=\s]+([\w-]+)", cmd)
         if t and t.group(1) not in tokens:
             tokens.append(t.group(1))
@@ -128,23 +213,42 @@ def find_ls():
         if hb and hb.group(1) not in ports:
             ports.append(hb.group(1))
     # language_server 自身监听的本地端口（agentapi gRPC 端口随机，每次重启都会变）
-    try:
-        ps = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "Get-Process language_server -ErrorAction SilentlyContinue | ForEach-Object { "
-             "Get-NetTCPConnection -State Listen -OwningProcess $_.Id -ErrorAction SilentlyContinue "
-             "| ForEach-Object { $_.LocalPort } }"],
-            capture_output=True, text=True, timeout=10,
-        ).stdout
-        for p in ps.split():
-            if p.isdigit() and p not in ports:
-                ports.append(p)
-    except Exception:
-        pass
+    if pid_set:
+        try:
+            ns = subprocess.run(
+                ["netstat", "-ano", "-p", "TCP"],
+                capture_output=True, text=True, timeout=10,
+            ).stdout
+            for line in ns.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[4] in pid_set:
+                    m = re.search(r":(\d+)$", parts[1])
+                    if m and m.group(1) not in ports:
+                        ports.append(m.group(1))
+        except Exception:
+            pass
     return (tokens[0] if tokens else None), (["5000"] + [p for p in ports if p != "5000"])
 
 
 _conn_cache = {"addr": None, "token": None, "ts": 0}
+
+
+def _probe_ls(ls_exe, addr, token):
+    env = os.environ.copy()
+    env["ANTIGRAVITY_LS_ADDRESS"] = addr
+    env["ANTIGRAVITY_CSRF_TOKEN"] = token
+    try:
+        r = subprocess.run(
+            [ls_exe, "agentapi", "get-conversation-metadata", "probe"],
+            capture_output=True, text=True, env=env, timeout=4,
+        )
+        j = json.loads(r.stdout)
+        err = j.get("error", "")
+        return not err or not any(
+            k in err for k in ("Unavailable", "dial", "refused", "Unauthenticated", "PermissionDenied")
+        )
+    except Exception:
+        return False
 
 
 def resolve_conn(force=False):
@@ -152,26 +256,27 @@ def resolve_conn(force=False):
     now = time.time()
     if not force and _conn_cache["addr"] and now - _conn_cache["ts"] < 20:
         return _conn_cache["addr"], _conn_cache["token"]
+    ls_exe = resolve_ls_exe()
+    env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if env_addr and env_token and _probe_ls(ls_exe, env_addr, env_token):
+        _conn_cache.update(addr=env_addr, token=env_token, ts=now)
+        return env_addr, env_token
     token, ports = find_ls()
     if not token:
+        if _ls_pids():
+            raise RuntimeError(
+                "检测到 Antigravity (language_server.exe) 已运行，但新版客户端不再通过命令行暴露 --csrf_token，"
+                "无法自动提取鉴权令牌。请在包含 ANTIGRAVITY_LS_ADDRESS 和 ANTIGRAVITY_CSRF_TOKEN 的环境中启动桥接，"
+                "或改用官方 Antigravity CLI / SDK。"
+            )
         raise RuntimeError("未发现 language_server.exe，Antigravity 是否在运行？")
     addr = None
     for port in ports:
-        env = os.environ.copy()
-        env["ANTIGRAVITY_LS_ADDRESS"] = f"http://127.0.0.1:{port}"
-        env["ANTIGRAVITY_CSRF_TOKEN"] = token
-        try:
-            r = subprocess.run(
-                [LS_EXE, "agentapi", "get-conversation-metadata", "probe"],
-                capture_output=True, text=True, env=env, timeout=4,
-            )
-            j = json.loads(r.stdout)
-            err = j.get("error", "")
-            if not err or not any(k in err for k in ("Unavailable", "dial", "refused")):
-                addr = f"http://127.0.0.1:{port}"
-                break
-        except Exception:
-            continue
+        cand = f"http://127.0.0.1:{port}"
+        if _probe_ls(ls_exe, cand, token):
+            addr = cand
+            break
     if not addr:
         raise RuntimeError(f"agentapi 探测失败，候选：{ports}")
     _conn_cache.update(addr=addr, token=token, ts=now)
@@ -184,7 +289,7 @@ def agentapi(args, addr, token, timeout=20, extra_env=None):
     env["ANTIGRAVITY_CSRF_TOKEN"] = token
     if extra_env:
         env.update(extra_env)
-    r = subprocess.run([LS_EXE, "agentapi"] + args, capture_output=True, text=True, env=env, timeout=timeout)
+    r = subprocess.run([resolve_ls_exe(), "agentapi"] + args, capture_output=True, text=True, env=env, timeout=timeout)
     try:
         return json.loads(r.stdout)
     except Exception:
@@ -730,18 +835,27 @@ def codex_transcript(tid, limit=100):
 
 
 def codex_send(tid, content):
-    if not os.path.exists(CODEX_EXE):
-        raise RuntimeError(f"未找到 codex.exe: {CODEX_EXE}")
-    r = subprocess.run(
-        [CODEX_EXE, "queue", "--thread", tid, "--message", content],
-        capture_output=True, text=True, timeout=40,
-    )
+    codex_exe = resolve_codex_exe()
+    if not codex_exe:
+        raise RuntimeError("未找到 codex.exe（已检查默认安装路径、PATH 及运行中进程）")
+    with _codex_pending_model_lock:
+        pending = dict(_codex_pending_model.get(tid) or {})
+    cmd = [codex_exe, "queue", "--thread", tid, "--message", content]
+    if pending.get("model"):
+        cmd += ["--model", pending["model"]]
+    if pending.get("effort"):
+        cmd += ["-c", f'model_reasoning_effort="{pending["effort"]}"']
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
     out = (r.stdout or "").strip()
     err = (r.stderr or "").strip()
     if r.returncode != 0:
         # 去掉 CLI 启动时的无害 warning
         tail = "\n".join(x for x in err.splitlines() if "stale arg0" not in x)
         raise RuntimeError((tail or out or "queue 失败")[:400])
+    if pending:
+        with _codex_pending_model_lock:
+            if _codex_pending_model.get(tid) == pending:
+                _codex_pending_model.pop(tid, None)
     return {"stdout": out[-400:], "stderr": err[-200:]}
 
 
@@ -797,11 +911,12 @@ def _codex_active_turn(tid):
 
 def codex_interrupt(tid):
     """通过 app-server JSON-RPC 中断会话当前 turn。turnId 优先从 rollout 解析（权威），回退 thread/read。"""
-    if not os.path.exists(CODEX_EXE):
-        raise RuntimeError(f"未找到 codex.exe: {CODEX_EXE}")
+    codex_exe = resolve_codex_exe()
+    if not codex_exe:
+        raise RuntimeError("未找到 codex.exe（已检查默认安装路径、PATH 及运行中进程）")
     active_turn = _codex_active_turn(tid)
     p = subprocess.Popen(
-        [CODEX_EXE, "app-server", "--stdio"],
+        [codex_exe, "app-server", "--stdio"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -917,10 +1032,11 @@ def _codex_rpc_raw(method, params=None, capabilities=None):
     与 _codex_rpc 的区别：不 resume thread，可声明 capabilities（thread/settings/update
     需要 experimentalApi）。用于全局模型目录与配置的读取。
     """
-    if not os.path.exists(CODEX_EXE):
-        raise RuntimeError(f"未找到 codex.exe: {CODEX_EXE}")
+    codex_exe = resolve_codex_exe()
+    if not codex_exe:
+        raise RuntimeError("未找到 codex.exe（已检查默认安装路径、PATH 及运行中进程）")
     p = subprocess.Popen(
-        [CODEX_EXE, "app-server", "--stdio"],
+        [codex_exe, "app-server", "--stdio"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -970,6 +1086,10 @@ def _codex_rpc_raw(method, params=None, capabilities=None):
                 pass
 
 
+_codex_pending_model_lock = threading.Lock()
+_codex_pending_model = {}  # tid -> {"model": str, "effort": str}
+
+
 def codex_models():
     """返回 Codex 可用模型目录 + 每个模型支持的推理强度。"""
     d = _codex_rpc_raw("model/list", {})
@@ -996,11 +1116,23 @@ def codex_model_current(tid=""):
     if tid:
         d = _codex_rpc(tid, "thread/read", {"includeTurns": False})
         th = d.get("thread") or d
-        return {
+        model = th.get("model") or ""
+        effort = th.get("reasoningEffort") or ""
+        deferred = False
+        with _codex_pending_model_lock:
+            pending = _codex_pending_model.get(tid)
+            if pending:
+                model = pending.get("model") or model
+                effort = pending.get("effort") or effort
+                deferred = True
+        out = {
             "ok": True, "scope": "thread",
-            "model": th.get("model") or "",
-            "effort": th.get("reasoningEffort") or "",
+            "model": model,
+            "effort": effort,
         }
+        if deferred:
+            out["deferred"] = True
+        return out
     d = _codex_rpc_raw("config/read", {"key": "model"})
     cfg = d.get("config") or {}
     return {
@@ -1019,9 +1151,29 @@ def codex_model_update(tid, model="", effort=""):
         settings["reasoningEffort"] = effort
     if not settings:
         return {"ok": False, "error": "缺少 model 或 effort"}
-    # thread/settings/update 需要 experimentalApi
-    result = _codex_rpc(tid, "thread/settings/update", {"settings": settings},
-                        capabilities={"experimentalApi": True})
+    try:
+        # thread/settings/update 需要 experimentalApi
+        result = _codex_rpc(tid, "thread/settings/update", {"settings": settings},
+                            capabilities={"experimentalApi": True})
+    except Exception as e:
+        if any(k in str(e) for k in ("already has an active writer", "thread-writer-locks", "Access is denied")):
+            with _codex_pending_model_lock:
+                pending = _codex_pending_model.setdefault(tid, {})
+                if model:
+                    pending["model"] = model
+                if effort:
+                    pending["effort"] = effort
+                snap = dict(pending)
+            return {
+                "ok": True,
+                "deferred": True,
+                "verified": False,
+                "actual": {"model": snap.get("model", ""), "effort": snap.get("effort", "")},
+                "note": "该会话当前由 Codex 桌面端持有，已暂存新模型，将在通过本页发送下一条消息时生效",
+            }
+        raise
+    with _codex_pending_model_lock:
+        _codex_pending_model.pop(tid, None)
     # 主动读回验证：桌面端持锁时 RPC 可能返回 ok 但未真正生效，不能假装成功
     actual = {}
     try:
@@ -1061,10 +1213,11 @@ def agy_model_current(cid):
 
 def _codex_rpc(tid, method, params, capabilities=None):
     """起临时 app-server，resume 线程后调用一个 RPC；桌面端持锁时给出明确错误。"""
-    if not os.path.exists(CODEX_EXE):
-        raise RuntimeError(f"未找到 codex.exe: {CODEX_EXE}")
+    codex_exe = resolve_codex_exe()
+    if not codex_exe:
+        raise RuntimeError("未找到 codex.exe（已检查默认安装路径、PATH 及运行中进程）")
     p = subprocess.Popen(
-        [CODEX_EXE, "app-server", "--stdio"],
+        [codex_exe, "app-server", "--stdio"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -1095,9 +1248,14 @@ def _codex_rpc(tid, method, params, capabilities=None):
         if not r or "error" in r:
             raise RuntimeError(f"app-server 握手失败: {str(r)[:200]}")
         send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
-        send({"jsonrpc": "2.0", "id": 2, "method": "thread/resume",
-              "params": {"threadId": tid, "excludeTurns": True}})
-        wait(2)
+        if method != "thread/read":
+            send({"jsonrpc": "2.0", "id": 2, "method": "thread/resume",
+                  "params": {"threadId": tid, "excludeTurns": True}})
+            r2 = wait(2)
+            if r2 is None:
+                raise RuntimeError("app-server thread/resume 无响应")
+            if "error" in r2:
+                raise RuntimeError(json.dumps(r2["error"], ensure_ascii=False)[:300])
         send({"jsonrpc": "2.0", "id": 3, "method": method, "params": dict(params, threadId=tid)})
         r = wait(3)
         if r is None:
@@ -1217,10 +1375,11 @@ def agy_goal_cancel(cid):
 
 def codex_quota():
     """额度余量：app-server account/rateLimits/read（官方协议）。返回各 bucket 的 5h/周窗口已用百分比与重置时间。"""
-    if not os.path.exists(CODEX_EXE):
-        raise RuntimeError("未找到 codex.exe")
+    codex_exe = resolve_codex_exe()
+    if not codex_exe:
+        raise RuntimeError("未找到 codex.exe（已检查默认安装路径、PATH 及运行中进程）")
     p = subprocess.Popen(
-        [CODEX_EXE, "app-server", "--stdio"],
+        [codex_exe, "app-server", "--stdio"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -2299,7 +2458,7 @@ class Handler(BaseHTTPRequestHandler):
         # ---- Codex API ----
         if path == "/api/codex/health":
             try:
-                ok = os.path.exists(CODEX_EXE) and os.path.exists(CODEX_STATE)
+                ok = bool(resolve_codex_exe()) and os.path.exists(CODEX_STATE)
                 self._json({"ok": ok, "error": "" if ok else "未发现 Codex CLI 或数据文件"})
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
