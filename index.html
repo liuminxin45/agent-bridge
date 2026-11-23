@@ -1511,7 +1511,8 @@
     let hasNewBelow = false;
     let sending = false;
     let searchQuery = '';
-    let pushedMobileChat = false;
+    let navDepth = 0;
+    let savedSideScroll = 0;
 
     // 折叠与分组分页存内存：切 tab / 静默刷新均保留，F5 重载恢复默认收起
     const groupState = { agy: {}, codex: {}, workbuddy: {} };
@@ -1592,8 +1593,34 @@
       } catch (e) { nodeList = []; }
       const sel = document.getElementById('nodeSel');
       const prevNode = curNode;
-      if (nodeList.length < 2) { sel.style.display = 'none'; curNode = 'local'; if (prevNode !== 'local') { tabCache.agy = tabCache.codex = tabCache.workbuddy = null; loadList(); } return; }
-      if (!nodeList.some(n => n.id === curNode)) { curNode = 'local'; tabCache.agy = tabCache.codex = tabCache.workbuddy = null; loadList(); }
+      if (nodeList.length < 2) {
+        sel.style.display = 'none';
+        curNode = 'local';
+        if (prevNode !== 'local') {
+          localStorage.setItem('bridge_node', 'local');
+          tabCache.agy = tabCache.codex = tabCache.workbuddy = null;
+          const a2aOn = document.getElementById('a2aPanel').classList.contains('on');
+          history.replaceState(
+            makeNavState(navDepth, a2aOn ? 'a2a' : '', !!(history.state && history.state.fromList)),
+            '',
+            buildHash(curTab, cur, curNode)
+          );
+          loadList();
+        }
+        return;
+      }
+      if (!nodeList.some(n => n.id === curNode)) {
+        curNode = 'local';
+        localStorage.setItem('bridge_node', 'local');
+        tabCache.agy = tabCache.codex = tabCache.workbuddy = null;
+        const a2aOn = document.getElementById('a2aPanel').classList.contains('on');
+        history.replaceState(
+          makeNavState(navDepth, a2aOn ? 'a2a' : '', !!(history.state && history.state.fromList)),
+          '',
+          buildHash(curTab, cur, curNode)
+        );
+        loadList();
+      }
       sel.innerHTML = nodeList.map(n => `<option value="${esc(n.id)}"${n.id === curNode ? ' selected' : ''}>${{good:'🟢 ',poor:'🟡 ',down:'🔴 ',unknown:'⚪ '}[n.quality] || (n.online ? '🟢 ' : '🔴 ')}${esc(n.name)}${n.quality === 'down' || !n.online ? '（断开）' : (n.quality === 'unknown' ? '（检测中）' : (n.latency_ms != null ? '（' + (n.quality === 'poor' ? '差 ' : '优 ') + n.latency_ms + 'ms）' : ''))}</option>`).join('');
       sel.style.display = '';
     }
@@ -1604,7 +1631,8 @@
       tabCache.agy = tabCache.codex = tabCache.workbuddy = null;
       groupState.agy = {}; groupState.codex = {}; groupState.workbuddy = {};
       groupLimits.agy = {}; groupLimits.codex = {}; groupLimits.workbuddy = {};
-      cur = ''; curLive = ''; curSubagents = []; msgSignature = ''; window._qTs = 0;
+      cur = ''; curLive = ''; curSubagents = []; msgCount = 10; fetchLimit = 10; msgSignature = ''; window._qTs = 0;
+      pushNavState(buildHash(curTab, '', curNode), '', false);
       syncLayoutState();
       renderGroups();
       checkAllHealth();
@@ -2319,20 +2347,47 @@
     }
 
     // ---------- 导航与路由状态 ----------
-    function buildHash(tab, id) {
-      return id ? `#${tab}/${encodeURIComponent(id)}` : `#${tab}`;
+    function buildHash(tab, id, node = curNode) {
+      const base = (node && node !== 'local')
+        ? `#@${encodeURIComponent(node)}/${tab}`
+        : `#${tab}`;
+      return id ? `${base}/${encodeURIComponent(id)}` : base;
+    }
+
+    function safeDecode(s) {
+      try { return decodeURIComponent(s); } catch (e) { return s; }
     }
 
     function parseHash() {
       const raw = (location.hash || '').replace(/^#/, '');
-      if (!raw) return { tab: 'agy', id: '' };
-      if (Object.keys(AGENTS).some(t => raw.startsWith(t + '/'))) {
-        const idx = raw.indexOf('/');
-        return { tab: raw.slice(0, idx), id: decodeURIComponent(raw.slice(idx + 1)) };
+      if (!raw) return { node: '', tab: 'agy', id: '' };
+      let node = '';
+      let rest = raw;
+      if (rest.startsWith('@')) {
+        const slash = rest.indexOf('/');
+        if (slash > 1) {
+          node = safeDecode(rest.slice(1, slash));
+          rest = rest.slice(slash + 1);
+        } else {
+          return { node: safeDecode(rest.slice(1)), tab: 'agy', id: '' };
+        }
       }
-      if (Object.keys(AGENTS).includes(raw)) return { tab: raw, id: '' };
+      if (Object.keys(AGENTS).some(t => rest.startsWith(t + '/'))) {
+        const idx = rest.indexOf('/');
+        return { node, tab: rest.slice(0, idx), id: safeDecode(rest.slice(idx + 1)) };
+      }
+      if (Object.keys(AGENTS).includes(rest)) return { node, tab: rest, id: '' };
       // 兼容旧版 #<id> 格式
-      return { tab: curTab, id: decodeURIComponent(raw) };
+      return { node, tab: curTab, id: safeDecode(rest) };
+    }
+
+    function makeNavState(depth, modal = '', fromList = false) {
+      return { abNav: true, depth, node: curNode, tab: curTab, id: cur, modal, fromList };
+    }
+
+    function pushNavState(hash, modal = '', fromList = false) {
+      navDepth += 1;
+      history.pushState(makeNavState(navDepth, modal, fromList), '', hash);
     }
 
     function fmtReset(ms) {
@@ -2372,9 +2427,10 @@
       cur = '';
       curLive = '';
       curSubagents = [];
+      msgCount = 10;
+      fetchLimit = 10;
       msgSignature = '';
-      pushedMobileChat = false;
-      history.replaceState(null, '', buildHash(curTab, ''));
+      pushNavState(buildHash(curTab, '', curNode), '', false);
       syncLayoutState();
       renderGroups();
       loadList({ silent: !!tabCache[curTab] });
@@ -2383,8 +2439,13 @@
 
     function selectSession(id) {
       if (!id) return;
+      const prevCur = cur;
       const wasEmpty = !cur;
-      if (cur === id && !isMobile()) return;
+      if (prevCur === id && !isMobile()) return;
+      if (wasEmpty) {
+        const sl = document.getElementById('sideList');
+        if (sl) savedSideScroll = sl.scrollTop;
+      }
       cur = id;
       msgCount = 10;
       fetchLimit = 10;
@@ -2392,19 +2453,17 @@
       syncLayoutState();
       renderGroups();
 
-      const nextHash = buildHash(curTab, id);
-      if (isMobile() && wasEmpty) {
-        history.pushState({ mobileChat: true }, '', nextHash);
-        pushedMobileChat = true;
+      const nextHash = buildHash(curTab, id, curNode);
+      if (wasEmpty || prevCur !== id) {
+        pushNavState(nextHash, '', wasEmpty);
       } else {
-        history.replaceState(null, '', nextHash);
+        history.replaceState(makeNavState(navDepth, '', !!(history.state && history.state.fromList)), '', nextHash);
       }
       loadConv(id);
     }
 
     function backToList() {
-      if (pushedMobileChat) {
-        pushedMobileChat = false;
+      if (history.state && history.state.abNav && history.state.fromList && history.state.depth > 0) {
         history.back();
         return;
       }
@@ -2412,29 +2471,74 @@
       curLive = '';
       curSubagents = [];
       msgSignature = '';
-      history.replaceState(null, '', buildHash(curTab, ''));
+      pushNavState(buildHash(curTab, '', curNode), '', false);
       syncLayoutState();
       renderGroups();
+      requestAnimationFrame(() => {
+        const sl = document.getElementById('sideList');
+        if (sl) sl.scrollTop = savedSideScroll;
+      });
       loadList({ silent: true });
     }
 
-    window.addEventListener('popstate', () => {
-      const { tab, id } = parseHash();
-      pushedMobileChat = false;
-      if (AGENTS[tab] && tab !== curTab) {
-        curTab = tab;
-        document.querySelectorAll('.agent-tab').forEach(x => x.classList.remove('active'));
-        document.getElementById('tab-' + tab).classList.add('active');
+    window.addEventListener('popstate', (e) => {
+      const st = (e.state && e.state.abNav) ? e.state : null;
+      navDepth = st ? (st.depth || 0) : 0;
+      const parsed = parseHash();
+      const targetNode = (st && st.node) || parsed.node || curNode;
+      const targetTab = (st && st.tab) || parsed.tab || 'agy';
+      const targetId = (st && typeof st.id === 'string') ? st.id : (parsed.id || '');
+      const targetModal = (st && st.modal) || '';
+
+      const panel = document.getElementById('a2aPanel');
+      const modalOn = panel && panel.classList.contains('on');
+      if (targetModal === 'a2a' && !modalOn) {
+        openA2A({ fromHistory: true });
+      } else if (targetModal !== 'a2a' && modalOn) {
+        closeA2A({ fromHistory: true });
       }
-      cur = id || '';
+
+      const nodeChanged = targetNode !== curNode && (targetNode === 'local' || nodeList.some(n => n.id === targetNode));
+      const tabChanged = !!(AGENTS[targetTab] && targetTab !== curTab);
+      const idChanged = targetId !== cur;
+      if (!nodeChanged && !tabChanged && !idChanged) return;
+
+      if (nodeChanged) {
+        curNode = targetNode;
+        localStorage.setItem('bridge_node', curNode);
+        const sel = document.getElementById('nodeSel');
+        if (sel && Array.from(sel.options).some(o => o.value === curNode)) sel.value = curNode;
+        tabCache.agy = tabCache.codex = tabCache.workbuddy = null;
+        groupState.agy = {}; groupState.codex = {}; groupState.workbuddy = {};
+        groupLimits.agy = {}; groupLimits.codex = {}; groupLimits.workbuddy = {};
+        window._qTs = 0;
+        checkAllHealth();
+      }
+      if (tabChanged) {
+        curTab = targetTab;
+        document.querySelectorAll('.agent-tab').forEach(x => x.classList.remove('active'));
+        document.getElementById('tab-' + curTab).classList.add('active');
+      }
+      if (nodeChanged || tabChanged) {
+        loadQuota();
+      }
+
+      cur = targetId || '';
       if (!cur) {
         curLive = '';
         curSubagents = [];
         msgSignature = '';
         syncLayoutState();
         renderGroups();
-        loadList({ silent: true });
+        requestAnimationFrame(() => {
+          const sl = document.getElementById('sideList');
+          if (sl) sl.scrollTop = savedSideScroll;
+        });
+        loadList({ silent: !!tabCache[curTab] });
       } else {
+        msgCount = 10;
+        fetchLimit = 10;
+        msgSignature = '';
         syncLayoutState();
         renderGroups();
         loadConv(cur);
@@ -2766,8 +2870,13 @@
       const p = n => String(n).padStart(2, '0');
       return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
     }
-    async function openA2A() {
-      document.getElementById('a2aPanel').classList.add('on');
+    async function openA2A(opts = {}) {
+      const panel = document.getElementById('a2aPanel');
+      const wasOn = panel.classList.contains('on');
+      panel.classList.add('on');
+      if (!opts.fromHistory && !wasOn) {
+        pushNavState(location.hash || buildHash(curTab, cur, curNode), 'a2a', false);
+      }
       await refreshA2A(true);
       renderA2APanel();
       loadA2AEvents();
@@ -2776,7 +2885,11 @@
       clearInterval(a2aLinksTimer);
       a2aLinksTimer = setInterval(() => { loadA2ALinks(); loadA2AEvents(); }, 8000);
     }
-    function closeA2A() {
+    function closeA2A(opts = {}) {
+      if (!opts.fromHistory && history.state && history.state.abNav && history.state.modal === 'a2a' && history.state.depth > 0) {
+        history.back();
+        return;
+      }
       document.getElementById('a2aPanel').classList.remove('on');
       clearInterval(a2aLinksTimer);
     }
@@ -2919,13 +3032,18 @@
       updateComposerHint();
 
       const init = parseHash();
+      if (init.node) {
+        curNode = init.node;
+        localStorage.setItem('bridge_node', curNode);
+      }
       if (AGENTS[init.tab]) {
         curTab = init.tab;
         document.querySelectorAll('.agent-tab').forEach(x => x.classList.remove('active'));
         document.getElementById('tab-' + curTab).classList.add('active');
       }
       cur = init.id || '';
-      history.replaceState(null, '', buildHash(curTab, cur));
+      navDepth = 0;
+      history.replaceState(makeNavState(0, '', false), '', buildHash(curTab, cur, curNode));
       syncLayoutState();
 
       // 弱网优化：先用本地缓存的会话列表渲染，再用网络数据刷新；不再等节点探测
