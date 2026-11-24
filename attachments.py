@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""附件管理与多模态提示词构造（图片 + 任意文档/文本附件）。
+
+存储位置：data/uploads/<YYYY-MM>/<aid>_<safe_name>，索引 data/uploads/index.json，
+消息关联 sidecar：data/msg_attachments.json（用于历史记录展示缩略图/文件标签）。
+"""
+
+import base64
+import datetime as dt
+import email.parser
+import email.policy
+import json
+import mimetypes
+import os
+import re
+import threading
+import time
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(HERE, "data")
+UPLOADS_DIR = os.path.join(DATA_DIR, "uploads")
+INDEX_PATH = os.path.join(UPLOADS_DIR, "index.json")
+MSG_ATT_PATH = os.path.join(DATA_DIR, "msg_attachments.json")
+
+MAX_FILE_BYTES = 25 * 1024 * 1024   # 25 MB 单文件上限
+MAX_IMAGE_INLINE_BYTES = 15 * 1024 * 1024
+MAX_AGY_TEXT_EXCERPT = 64 * 1024
+MAX_CLI_TEXT_EXCERPT = 16 * 1024
+PRUNE_DAYS = 30
+
+IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+TEXT_EXTS = {
+    ".txt", ".md", ".markdown", ".log", ".json", ".jsonl", ".yaml", ".yml", ".toml",
+    ".ini", ".cfg", ".conf", ".csv", ".tsv", ".xml", ".html", ".htm", ".css", ".scss",
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".rs", ".java", ".c",
+    ".cc", ".cpp", ".h", ".hpp", ".cs", ".rb", ".php", ".sh", ".bash", ".zsh", ".ps1",
+    ".bat", ".cmd", ".sql", ".env", ".gitignore", ".diff", ".patch", ".svg",
+}
+
+_lock = threading.RLock()
+_last_prune_ts = 0.0
+
+
+def _ensure_dirs():
+    os.makedirs(UPLOADS_DIR, exist_ok=True)
+
+
+def _jload(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _jsave(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def _sanitize_name(name):
+    base = os.path.basename(str(name or "file").replace("\\", "/")).strip()
+    base = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", base).strip(" .")
+    if not base:
+        base = "file"
+    if len(base) > 120:
+        stem, ext = os.path.splitext(base)
+        base = stem[: 120 - len(ext)] + ext
+    return base
+
+
+def _detect_mime(name, mime):
+    m = (mime or "").split(";")[0].strip().lower()
+    if m == "image/jpg":
+        m = "image/jpeg"
+    if not m or m == "application/octet-stream":
+        guessed, _ = mimetypes.guess_type(name)
+        if guessed:
+            m = guessed.lower()
+    return m or "application/octet-stream"
+
+
+def _is_text_like(name, mime, raw_bytes=None):
+    ext = os.path.splitext(name)[1].lower()
+    if ext in TEXT_EXTS:
+        return True
+    if mime.startswith("text/") or mime in (
+        "application/json", "application/xml", "application/javascript",
+        "application/x-javascript", "application/typescript", "application/x-sh",
+    ):
+        return True
+    if raw_bytes is not None and b"\x00" not in raw_bytes[:4096]:
+        try:
+            raw_bytes[:4096].decode("utf-8")
+            return True
+        except UnicodeDecodeError:
+            return False
+    return False
+
+
+def _prune_old_unlocked():
+    global _last_prune_ts
+    now = time.time()
+    if now - _last_prune_ts < 3600:
+        return
+    _last_prune_ts = now
+    cutoff = now - PRUNE_DAYS * 86400
+    idx = _jload(INDEX_PATH, {})
+    changed = False
+    for aid in list(idx.keys()):
+        meta = idx[aid]
+        if (meta.get("created_ts") or now) < cutoff:
+            p = os.path.join(HERE, meta.get("rel_path", ""))
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+            idx.pop(aid, None)
+            changed = True
+    if changed:
+        _jsave(INDEX_PATH, idx)
+
+
+def save_attachment(name, mime, raw_bytes):
+    """校验并落盘单个附件，返回元数据字典。"""
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise ValueError("附件数据必须是字节流")
+    raw_bytes = bytes(raw_bytes)
+    if not raw_bytes:
+        raise ValueError("附件内容为空")
+    if len(raw_bytes) > MAX_FILE_BYTES:
+        raise ValueError(f"附件超过上限（最大 {MAX_FILE_BYTES // (1024 * 1024)} MB）")
+
+    safe = _sanitize_name(name)
+    norm_mime = _detect_mime(safe, mime)
+    is_image = norm_mime in IMAGE_MIMES
+    is_text = (not is_image) and _is_text_like(safe, norm_mime, raw_bytes)
+
+    aid = "att_" + uuid.uuid4().hex[:16]
+    ym = dt.datetime.now().strftime("%Y-%m")
+    rel_dir = os.path.join("data", "uploads", ym)
+    abs_dir = os.path.join(HERE, rel_dir)
+    os.makedirs(abs_dir, exist_ok=True)
+    disk_name = f"{aid}_{safe}"
+    rel_path = os.path.join(rel_dir, disk_name)
+    abs_path = os.path.join(HERE, rel_path)
+    with open(abs_path, "wb") as f:
+        f.write(raw_bytes)
+
+    meta = {
+        "id": aid,
+        "name": safe,
+        "mime": norm_mime,
+        "size": len(raw_bytes),
+        "is_image": is_image,
+        "is_text": is_text,
+        "rel_path": rel_path.replace("\\", "/"),
+        "path": abs_path,
+        "url": f"/api/attachments/{aid}",
+        "created_ts": int(time.time()),
+    }
+    with _lock:
+        _ensure_dirs()
+        _prune_old_unlocked()
+        idx = _jload(INDEX_PATH, {})
+        idx[aid] = meta
+        _jsave(INDEX_PATH, idx)
+    return dict(meta)
+
+
+def get_attachment(aid):
+    """按 ID 查找附件，返回 (meta, abs_path) 或 (None, None)。"""
+    if not aid or not re.fullmatch(r"att_[a-f0-9]{16}", str(aid)):
+        return None, None
+    with _lock:
+        idx = _jload(INDEX_PATH, {})
+        meta = idx.get(aid)
+    if not meta:
+        return None, None
+    abs_path = os.path.realpath(os.path.join(HERE, meta.get("rel_path", "")))
+    uploads_root = os.path.realpath(UPLOADS_DIR)
+    try:
+        if os.path.commonpath([uploads_root, abs_path]) != uploads_root:
+            return None, None
+    except ValueError:
+        return None, None
+    if not os.path.isfile(abs_path):
+        return None, None
+    out = dict(meta)
+    out["path"] = abs_path
+    return out, abs_path
+
+
+def parse_multipart(content_type, raw_bytes):
+    """纯标准库解析 multipart/form-data（兼容 Python 3.11+）。返回 [(filename, mime, bytes), ...]。"""
+    if not content_type or "multipart/form-data" not in content_type.lower():
+        raise ValueError("Content-Type 必须为 multipart/form-data")
+    header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+    msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(header + raw_bytes)
+    if not msg.is_multipart():
+        raise ValueError("无效的 multipart 请求体")
+    files = []
+    for part in msg.iter_parts():
+        disp = part.get("Content-Disposition", "")
+        if "form-data" not in disp:
+            continue
+        filename = part.get_filename()
+        if not filename:
+            continue
+        payload = part.get_payload(decode=True) or b""
+        ctype = part.get_content_type() or "application/octet-stream"
+        files.append((filename, ctype, payload))
+    return files
+
+
+def parse_json_uploads(data):
+    """解析 JSON base64 附件上传：{name, mime, data_b64} 或 {files:[...]}。"""
+    items = data.get("files") if isinstance(data.get("files"), list) else [data]
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        b64 = str(it.get("data_b64") or "")
+        if not b64:
+            continue
+        if b64.startswith("data:") and "," in b64:
+            head, b64 = b64.split(",", 1)
+            if not it.get("mime") and ";" in head:
+                it["mime"] = head[5:].split(";", 1)[0]
+        raw = base64.b64decode(b64, validate=True)
+        out.append((it.get("name") or "file", it.get("mime") or "", raw))
+    return out
+
+
+def _compact_meta(meta):
+    return {
+        "id": meta["id"],
+        "name": meta["name"],
+        "mime": meta["mime"],
+        "size": meta["size"],
+        "is_image": bool(meta.get("is_image")),
+        "url": meta["url"],
+    }
+
+
+def record_msg_attachments(cid, text, att_metas):
+    """记录会话消息附带的附件元数据，供历史记录显示图片缩略图/文件标签。"""
+    if not cid or not att_metas:
+        return
+    rec = {
+        "ts": int(time.time() * 1000),
+        "text_prefix": re.sub(r"\s+", " ", str(text or "")).strip()[:120],
+        "attachments": [_compact_meta(m) for m in att_metas],
+    }
+    with _lock:
+        db = _jload(MSG_ATT_PATH, {})
+        arr = db.setdefault(cid, [])
+        arr.append(rec)
+        if len(arr) > 80:
+            db[cid] = arr[-80:]
+        _jsave(MSG_ATT_PATH, db)
+
+
+def get_msg_attachments(cid):
+    if not cid:
+        return []
+    with _lock:
+        db = _jload(MSG_ATT_PATH, {})
+        return list(db.get(cid) or [])
+
+
+def _resolve_ids(attachment_ids):
+    resolved = []
+    for aid in (attachment_ids or []):
+        if isinstance(aid, dict):
+            aid = aid.get("id", "")
+        meta, path = get_attachment(str(aid or "").strip())
+        if meta and path:
+            resolved.append((meta, path))
+    return resolved
+
+
+def _read_text_excerpt(path, limit):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(limit + 1)
+        truncated = len(raw) > limit
+        txt = raw[:limit].decode("utf-8", errors="replace")
+        return txt, truncated
+    except Exception:
+        return "", False
+
+
+def _fmt_size(n):
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def build_agy_prompt_blocks(text, attachment_ids):
+    """为官方 `agy acp` session/prompt 构造多模态内容块列表，返回 (blocks, metas)。"""
+    items = _resolve_ids(attachment_ids)
+    metas = [m for m, _ in items]
+    clean_text = str(text or "").strip()
+    blocks = []
+
+    manifest_lines = []
+    extra_text_blocks = []
+    image_blocks = []
+
+    for m, p in items:
+        manifest_lines.append(f"- {m['name']} ({m['mime']}, {_fmt_size(m['size'])}) -> `{p}`")
+        if m.get("is_image") and m["size"] <= MAX_IMAGE_INLINE_BYTES:
+            try:
+                with open(p, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode("ascii")
+                image_blocks.append({"type": "image", "data": b64, "mimeType": m["mime"]})
+            except Exception:
+                pass
+        elif m.get("is_text"):
+            excerpt, trunc = _read_text_excerpt(p, MAX_AGY_TEXT_EXCERPT)
+            if excerpt.strip():
+                note = "（内容已截断，完整内容请读取上方路径）" if trunc else ""
+                extra_text_blocks.append({
+                    "type": "text",
+                    "text": f"[附件文件内容: {m['name']}{note}]\n```\n{excerpt}\n```",
+                })
+
+    if not clean_text and items:
+        clean_text = "请查看以下附件并结合上下文处理。"
+    if manifest_lines:
+        manifest = "\n".join(manifest_lines)
+        main_text = f"{clean_text}\n\n[附件列表]\n{manifest}" if clean_text else f"[附件列表]\n{manifest}"
+    else:
+        main_text = clean_text
+
+    if main_text:
+        blocks.append({"type": "text", "text": main_text})
+    blocks.extend(extra_text_blocks)
+    blocks.extend(image_blocks)
+    return blocks, metas
+
+
+def build_text_with_attachments(text, attachment_ids):
+    """为 Codex / WorkBuddy 构造带附件路径与轻量文本摘录的提示词，返回 (augmented_text, metas)。"""
+    items = _resolve_ids(attachment_ids)
+    metas = [m for m, _ in items]
+    clean_text = str(text or "").strip()
+    if not items:
+        return clean_text, metas
+
+    if not clean_text:
+        clean_text = "请查看以下附件文件并处理。"
+
+    lines = ["[附件列表]"]
+    excerpts = []
+    for m, p in items:
+        kind = "图片" if m.get("is_image") else "文件"
+        lines.append(f"- [{kind}] {m['name']} ({m['mime']}, {_fmt_size(m['size'])}) -> {p}")
+        if m.get("is_text"):
+            excerpt, trunc = _read_text_excerpt(p, MAX_CLI_TEXT_EXCERPT)
+            if excerpt.strip():
+                note = "（已截断，完整见上方路径）" if trunc else ""
+                excerpts.append(f"[附件预览: {m['name']}{note}]\n```\n{excerpt}\n```")
+
+    parts = [clean_text, "\n".join(lines), *excerpts]
+    return "\n\n".join(p for p in parts if p), metas
+
+
+def attach_sidecar_to_msgs(cid, msgs):
+    """把本地记录的附件元数据匹配回对应 user 消息，供前端气泡渲染图片与文件标签。"""
+    recs = get_msg_attachments(cid)
+    if not recs or not msgs:
+        return msgs
+    used = set()
+    user_msgs = [m for m in msgs if m.get("role") == "user"]
+    for m in user_msgs:
+        ts = int(m.get("ts") or 0)
+        txt = re.sub(r"\s+", " ", str(m.get("text") or "")).strip()
+        best_i, best_score = -1, 1e18
+        for i, rec in enumerate(recs):
+            if i in used:
+                continue
+            pref = rec.get("text_prefix") or ""
+            if pref and pref not in txt and txt[:40] not in pref:
+                continue
+            diff = abs(ts - int(rec.get("ts") or 0)) if ts else 0
+            if ts and diff > 180000:
+                continue
+            if diff < best_score:
+                best_score = diff
+                best_i = i
+        if best_i >= 0:
+            used.add(best_i)
+            m["attachments"] = recs[best_i].get("attachments") or []
+    return msgs
+

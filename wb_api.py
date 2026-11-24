@@ -115,7 +115,7 @@ def sessions(project=None, search='', archived=False):
     return {'ok': True, 'sessions': rows[:200]}
 
 
-def transcript(tid, limit=100):
+def transcript(tid, limit=100, full=False):
     require_ready()
     client().require_thread_protocol(tid)
     result = client().call('conversationGet', [tid], timeout=30)
@@ -125,24 +125,42 @@ def transcript(tid, limit=100):
     native = result.get('history') or {}
     rows = native.get('requests', []) or []
     msgs = []
+    live_steps = []
     for turn in rows:
+        ts = turn.get('timestamp') or 0
         user_text = _text(turn.get('userMessage'))
         if user_text:
-            msgs.append({'role': 'user', 'text': user_text, 'ts': turn.get('timestamp') or 0})
+            msgs.append({'role': 'user', 'text': user_text, 'ts': ts})
         state = STATES.get(turn.get('state'), 'inProgress')
         reply = _text(turn.get('assistantMessage'))
         if state == 'completed':
             reply, _ = capture_files(tid, reply)
+        steps = []
         for b in (turn.get('assistantMessage') or {}).get('content', []):
             if b.get('type') == 'tool':
-                msgs.append({'role': 'assistant', 'text': '⚙ 正在使用工具', 'ts': turn.get('timestamp') or 0,
-                             'phase': 'tool'})
-        msgs.append({'role': 'assistant', 'text': reply, 'ts': turn.get('timestamp') or 0,
-                     'phase': 'final_answer', 'status': state})
+                name = b.get('name') or b.get('toolName') or 'tool'
+                summary = b.get('summary') or b.get('title') or str(b.get('input') or '')[:120]
+                steps.append({'kind': 'tool', 'name': str(name), 'summary': str(summary), 'ts': ts})
+        if reply:
+            msg = {'role': 'assistant', 'text': reply if full else reply, 'ts': ts,
+                   'phase': 'final_answer', 'status': state}
+            if steps:
+                msg['steps'] = steps
+            msgs.append(msg)
+        elif state == 'inProgress' and steps:
+            live_steps = steps
     msgs.sort(key=lambda m: m.get('ts') or 0)
+    for i, m in enumerate(msgs):
+        m['idx'] = i
+    try:
+        import attachments as att_mod
+        att_mod.attach_sidecar_to_msgs(tid, msgs)
+    except Exception:
+        pass
     return {'ok': True, 'title': info.get('title', ''), 'ws': (info.get('space') or {}).get('cwd', ''),
             'project': info.get('id', ''), 'live': info.get('state', ''), 'model': info.get('model', ''),
-            'messages': msgs[-limit:], 'history_ready': bool(native.get('historyReady') or native.get('historyKnownEmpty')),
+            'messages': msgs[-limit:], 'liveSteps': live_steps,
+            'history_ready': bool(native.get('historyReady') or native.get('historyKnownEmpty')),
             'pending': bool(result.get('pending'))}
 
 
@@ -170,10 +188,16 @@ def create(project_id):
     return {'ok': True, 'id': tid, 'title': info.get('title', '新会话')}
 
 
-def send(tid, content, mid=''):
+def send(tid, content, mid='', attachments=None):
     require_ready()
     client().require_thread_protocol(tid)
-    text = str(content or '')
+    att_metas = []
+    raw_text = str(content or '')
+    if attachments:
+        import attachments as att_mod
+        text, att_metas = att_mod.build_text_with_attachments(raw_text, attachments)
+    else:
+        text = raw_text
     if not text.strip():
         raise WBError('unsupported', '消息内容为空')
     content_hash = hashlib.sha256((tid + '\x00' + text).encode()).hexdigest()
@@ -192,6 +216,12 @@ def send(tid, content, mid=''):
                            [tid, blocks, {'clientRequestId': mid or uuid.uuid4().hex,
                                           '_meta': {'codebuddy.ai/conversationRequestId': native_id}}],
                            timeout=45)
+    if att_metas:
+        try:
+            import attachments as att_mod
+            att_mod.record_msg_attachments(tid, raw_text, att_metas)
+        except Exception:
+            pass
     return {'ok': True, 'accepted': bool(result and result.get('accepted')), 'native_id': native_id}
 
 

@@ -568,6 +568,113 @@ _agy_cid_locks = {}     # cid -> Lock (serializes handshake/spawn per cid)
 _agy_health_lock = threading.Lock()
 _agy_health_cache = {"ts": 0.0, "val": None}
 
+AGY_PREFS_PATH = os.path.join(HERE, "data", "agy_session_prefs.json")
+_agy_prefs_lock = threading.RLock()
+_agy_models_lock = threading.Lock()
+_agy_models_cache = {"ts": 0.0, "val": None}
+
+_agy_stream_lock = threading.Lock()
+_agy_stream_subs = {}   # cid -> set[queue.Queue]
+_agy_live_state = {}    # cid -> {"text": str, "steps": list, "ts": int}
+
+
+def _agy_prefs_get(cid):
+    if not cid:
+        return {}
+    with _agy_prefs_lock:
+        d = _jload(AGY_PREFS_PATH, {})
+        return dict(d.get(cid) or {})
+
+
+def _agy_prefs_set(cid, patch):
+    if not cid:
+        return {}
+    with _agy_prefs_lock:
+        d = _jload(AGY_PREFS_PATH, {})
+        cur = dict(d.get(cid) or {})
+        for k in ("model", "effort", "mode"):
+            if k in patch and patch[k] is not None:
+                v = str(patch[k]).strip()
+                if v:
+                    cur[k] = v
+                else:
+                    cur.pop(k, None)
+        d[cid] = cur
+        os.makedirs(os.path.dirname(AGY_PREFS_PATH), exist_ok=True)
+        _jsave(AGY_PREFS_PATH, d)
+        return cur
+
+
+def _agy_stream_emit(cid, ev):
+    with _agy_stream_lock:
+        subs = list(_agy_stream_subs.get(cid) or ())
+    for q in subs:
+        try:
+            q.put_nowait(ev)
+        except Exception:
+            pass
+
+
+def _agy_extract_update_text(upd):
+    c = upd.get("content")
+    if isinstance(c, dict):
+        return str(c.get("text") or "")
+    if isinstance(c, list):
+        return "".join(str(x.get("text") or "") for x in c if isinstance(x, dict))
+    if isinstance(c, str):
+        return c
+    return str(upd.get("textDelta") or upd.get("text") or "")
+
+
+def _agy_handle_session_update(cid, params):
+    upd = (params or {}).get("update") if isinstance(params, dict) else None
+    if not isinstance(upd, dict):
+        upd = params if isinstance(params, dict) else {}
+    kind = str(upd.get("sessionUpdate") or upd.get("type") or "")
+    now_ms = int(time.time() * 1000)
+    if kind in ("agent_message_chunk", "agentMessageChunk"):
+        txt = _agy_extract_update_text(upd)
+        if txt:
+            with _agy_stream_lock:
+                st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "ts": now_ms})
+                st["text"] += txt
+                st["ts"] = now_ms
+            _agy_stream_emit(cid, {"type": "delta", "text": txt, "ts": now_ms})
+    elif kind in ("agent_thought_chunk", "agentThoughtChunk"):
+        txt = _agy_extract_update_text(upd)
+        if txt:
+            step = {"kind": "thought", "name": "思考", "summary": txt.replace("\n", " ")[:140], "ts": now_ms}
+            with _agy_stream_lock:
+                st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "ts": now_ms})
+                if st["steps"] and st["steps"][-1].get("kind") == "thought":
+                    st["steps"][-1]["summary"] = (st["steps"][-1]["summary"] + txt.replace("\n", " "))[:160]
+                else:
+                    st["steps"].append(step)
+                st["ts"] = now_ms
+            _agy_stream_emit(cid, {"type": "step", "step": step, "ts": now_ms})
+    elif kind in ("tool_call", "toolCall", "tool_call_update", "toolCallUpdate"):
+        title = str(upd.get("title") or upd.get("name") or upd.get("toolName") or "tool")
+        status = str(upd.get("status") or "")
+        tc_id = str(upd.get("toolCallId") or upd.get("id") or "")
+        ck = str(upd.get("kind") or "").lower()
+        step_kind = "cmd" if ("exec" in ck or "bash" in ck or "cmd" in ck or "command" in title.lower()) else (
+            "file" if ("edit" in ck or "write" in ck or "read" in ck or "file" in title.lower()) else "tool"
+        )
+        step = {"id": tc_id, "kind": step_kind, "name": title[:80], "summary": status or title, "ts": now_ms}
+        with _agy_stream_lock:
+            st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "ts": now_ms})
+            if tc_id:
+                idx = next((i for i, x in enumerate(st["steps"]) if x.get("id") == tc_id), -1)
+                if idx >= 0:
+                    st["steps"][idx].update({k: v for k, v in step.items() if v})
+                else:
+                    st["steps"].append(step)
+            else:
+                st["steps"].append(step)
+            st["steps"] = st["steps"][-40:]
+            st["ts"] = now_ms
+        _agy_stream_emit(cid, {"type": "step", "step": step, "ts": now_ms})
+
 
 def _agy_cid_lock(cid):
     with _agy_turns_lock:
@@ -583,10 +690,11 @@ def _agy_is_running(cid):
         return cid in _agy_active_turns
 
 
-def _agy_acp_cmd(agy_exe, app_data_dir):
+def _agy_acp_cmd(agy_exe, app_data_dir, mode=""):
     cmd = [agy_exe, "acp", "--app-data-dir", app_data_dir]
     skip = os.environ.get("AGY_CLI_SKIP_PERMISSIONS", "1").strip().lower()
-    if skip not in ("0", "false", "no"):
+    # 默认保持无感自动批准；仅当用户显式将当前会话设为 plan 模式时按模式约束
+    if skip not in ("0", "false", "no") and str(mode or "").strip() != "plan":
         cmd.append("--dangerously-skip-permissions")
     return cmd
 
@@ -668,10 +776,53 @@ def _agy_acp_err_text(resp, fallback="ACP 调用失败"):
     return (str(err) if err else fallback)[:400]
 
 
-def _agy_acp_open_session(agy_exe, app_data_dir, cid, cwd, timeout=20):
-    """启动 agy acp 并完成 initialize + session/resume（失败回退 session/load）。"""
+def _agy_acp_apply_prefs(call_fn, cid, prefs, next_id, session_info=None):
+    """在 ACP 会话上应用 model / effort / mode 设置，返回 (next_id, merged_config)。"""
+    if not prefs:
+        return next_id, session_info or {}
+    merged = dict(session_info or {})
+    model = str(prefs.get("model") or "").strip()
+    effort = str(prefs.get("effort") or "").strip()
+    mode = str(prefs.get("mode") or "").strip()
+
+    if model:
+        r = call_fn(next_id, "session/set_config_option",
+                    {"sessionId": cid, "configId": "model", "value": model}, call_timeout=8)
+        next_id += 1
+        if r and "error" in r:
+            full_id = f"{model}-{effort}" if effort and not model.endswith(f"-{effort}") else model
+            r2 = call_fn(next_id, "session/set_model", {"sessionId": cid, "modelId": full_id}, call_timeout=8)
+            next_id += 1
+            if r2 and "result" in r2 and isinstance(r2["result"], dict):
+                merged.update(r2["result"])
+        elif r and "result" in r and isinstance(r["result"], dict):
+            merged.update(r["result"])
+
+    if effort:
+        r = call_fn(next_id, "session/set_config_option",
+                    {"sessionId": cid, "configId": "thought_level", "value": effort}, call_timeout=8)
+        next_id += 1
+        if r and "result" in r and isinstance(r["result"], dict):
+            merged.update(r["result"])
+
+    if mode:
+        r = call_fn(next_id, "session/set_config_option",
+                    {"sessionId": cid, "configId": "mode", "value": mode}, call_timeout=8)
+        next_id += 1
+        if r and "error" in r:
+            r2 = call_fn(next_id, "session/set_mode", {"sessionId": cid, "modeId": mode}, call_timeout=8)
+            next_id += 1
+            if r2 and "result" in r2 and isinstance(r2["result"], dict):
+                merged.update(r2["result"])
+        elif r and "result" in r and isinstance(r["result"], dict):
+            merged.update(r["result"])
+    return next_id, merged
+
+
+def _agy_acp_open_session(agy_exe, app_data_dir, cid, cwd, timeout=20, mode="", prefs=None, create_new=False):
+    """启动 agy acp 并完成 initialize + session/resume（或 session/new）。"""
     proc = subprocess.Popen(
-        _agy_acp_cmd(agy_exe, app_data_dir),
+        _agy_acp_cmd(agy_exe, app_data_dir, mode=mode),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", bufsize=1, cwd=cwd,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -738,18 +889,31 @@ def _agy_acp_open_session(agy_exe, app_data_dir, cid, cwd, timeout=20):
         if "error" in r_init:
             raise RuntimeError(_agy_acp_err_text(r_init, "ACP initialize 失败"))
 
-        r_res = _call(2, "session/resume", {"sessionId": cid, "cwd": cwd, "mcpServers": []}, call_timeout=min(15, timeout))
-        next_id = 3
-        if "error" in r_res:
-            r_load = _call(3, "session/load", {"sessionId": cid, "cwd": cwd, "mcpServers": []}, call_timeout=min(15, timeout))
-            next_id = 4
-            if "error" in r_load:
+        if create_new:
+            r_new = _call(2, "session/new", {"cwd": cwd, "mcpServers": []}, call_timeout=min(15, timeout))
+            next_id = 3
+            if "error" in r_new:
                 tail = " | ".join(stderr_lines)
-                msg = _agy_acp_err_text(r_load, _agy_acp_err_text(r_res, "打开会话失败"))
+                msg = _agy_acp_err_text(r_new, "创建会话失败")
                 raise RuntimeError(f"{msg}" + (f" [{tail}]" if tail else ""))
-            session_info = r_load.get("result") or {}
+            session_info = r_new.get("result") or {}
+            cid = session_info.get("sessionId") or cid
         else:
-            session_info = r_res.get("result") or {}
+            r_res = _call(2, "session/resume", {"sessionId": cid, "cwd": cwd, "mcpServers": []}, call_timeout=min(15, timeout))
+            next_id = 3
+            if "error" in r_res:
+                r_load = _call(3, "session/load", {"sessionId": cid, "cwd": cwd, "mcpServers": []}, call_timeout=min(15, timeout))
+                next_id = 4
+                if "error" in r_load:
+                    tail = " | ".join(stderr_lines)
+                    msg = _agy_acp_err_text(r_load, _agy_acp_err_text(r_res, "打开会话失败"))
+                    raise RuntimeError(f"{msg}" + (f" [{tail}]" if tail else ""))
+                session_info = r_load.get("result") or {}
+            else:
+                session_info = r_res.get("result") or {}
+
+        if prefs and cid:
+            next_id, session_info = _agy_acp_apply_prefs(_call, cid, prefs, next_id, session_info)
         return proc, stdin_lock, msg_q, stderr_lines, next_id, session_info
     except Exception:
         _agy_acp_close_proc(proc, stdin_lock)
@@ -757,7 +921,7 @@ def _agy_acp_open_session(agy_exe, app_data_dir, cid, cwd, timeout=20):
 
 
 def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepted_ev):
-    """后台线程：消费 ACP 输出、处理排队提示词，并在结束后清理进程。"""
+    """后台线程：消费 ACP 输出、推送 SSE 增量事件、处理排队提示词，并在结束后清理进程。"""
     proc = state["proc"]
     stdin_lock = state["stdin_lock"]
     msg_q = state["msg_q"]
@@ -770,13 +934,17 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                 if proc.poll() is not None and msg_q.empty():
                     if not cur_done_ev.is_set():
                         tail = " | ".join(stderr_lines)
-                        cur_res.update({"ok": False, "error": f"ACP 进程意外退出 (code={proc.returncode}): {tail or '无输出'}"})
+                        err = f"ACP 进程意外退出 (code={proc.returncode}): {tail or '无输出'}"
+                        cur_res.update({"ok": False, "error": err})
+                        _agy_stream_emit(cid, {"type": "error", "error": err})
                     break
                 continue
             if line is None:
                 if not cur_done_ev.is_set():
                     tail = " | ".join(stderr_lines)
-                    cur_res.update({"ok": False, "error": f"ACP 连接已关闭: {tail or '无输出'}"})
+                    err = f"ACP 连接已关闭: {tail or '无输出'}"
+                    cur_res.update({"ok": False, "error": err})
+                    _agy_stream_emit(cid, {"type": "error", "error": err})
                 break
             try:
                 o = json.loads(line)
@@ -788,13 +956,17 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                 continue
             if o.get("method") == "session/update":
                 accepted_ev.set()
+                _agy_handle_session_update(cid, o.get("params"))
                 continue
             if o.get("id") == cur_prompt_id:
                 accepted_ev.set()
                 if "error" in o:
-                    cur_res.update({"ok": False, "error": _agy_acp_err_text(o, "session/prompt 失败")})
+                    err = _agy_acp_err_text(o, "session/prompt 失败")
+                    cur_res.update({"ok": False, "error": err})
+                    _agy_stream_emit(cid, {"type": "error", "error": err})
                 else:
                     cur_res.update({"ok": True, "transport": "agy-acp", "result": o.get("result") or {}})
+                    _agy_stream_emit(cid, {"type": "done", "result": cur_res["result"]})
                 cur_done_ev.set()
 
                 next_item = None
@@ -805,17 +977,20 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                         _agy_active_turns.pop(cid, None)
                 if next_item is None:
                     break
-                next_text, cur_done_ev, cur_res = next_item
+                next_blocks, cur_done_ev, cur_res = next_item
+                with _agy_stream_lock:
+                    _agy_live_state[cid] = {"text": "", "steps": [], "ts": int(time.time() * 1000)}
                 cur_prompt_id = state["next_id"]
                 state["next_id"] += 1
                 try:
                     _agy_acp_send_json(
                         proc, stdin_lock,
                         {"jsonrpc": "2.0", "id": cur_prompt_id, "method": "session/prompt",
-                         "params": {"sessionId": cid, "prompt": [{"type": "text", "text": next_text}]}},
+                         "params": {"sessionId": cid, "prompt": next_blocks}},
                     )
                 except Exception as e:
                     cur_res.update({"ok": False, "error": f"发送排队消息失败: {e}"})
+                    _agy_stream_emit(cid, {"type": "error", "error": cur_res["error"]})
                     cur_done_ev.set()
                     break
     finally:
@@ -825,6 +1000,8 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                 _agy_active_turns.pop(cid, None)
             while state["queue"]:
                 leftover.append(state["queue"].popleft())
+        with _agy_stream_lock:
+            _agy_live_state.pop(cid, None)
         accepted_ev.set()
         if not cur_done_ev.is_set():
             if not cur_res:
@@ -842,17 +1019,25 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
             pass
 
 
-def agy_send(cid, content, wait=False, timeout=300):
-    """通过官方 Antigravity CLI (`agy acp`) 向指定会话发送消息。"""
+def agy_send(cid, content, wait=False, timeout=300, attachments=None):
+    """通过官方 Antigravity CLI (`agy acp`) 向指定会话发送消息（支持图片与文件附件）。"""
+    import attachments as att_mod
+    prompt_blocks, att_metas = att_mod.build_agy_prompt_blocks(content, attachments)
+    if not prompt_blocks:
+        raise ValueError("缺少消息内容或附件")
+
     agy_exe = resolve_agy_cli()
     if not agy_exe:
         env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
         env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
         if env_addr and env_token:
             addr, token = resolve_conn(force=True)
-            j = agentapi(["send-message", cid, content], addr, token)
+            txt_aug, _ = att_mod.build_text_with_attachments(content, attachments)
+            j = agentapi(["send-message", cid, txt_aug], addr, token)
             if "error" in j:
                 return {"ok": False, "error": j["error"]}
+            if att_metas:
+                att_mod.record_msg_attachments(cid, content, att_metas)
             return {"ok": True, "transport": "agentapi", "result": j.get("response", j)}
         raise RuntimeError("未找到官方 Antigravity CLI (agy.exe)，请先安装：irm https://antigravity.google/cli/install.ps1 | iex")
 
@@ -864,13 +1049,14 @@ def agy_send(cid, content, wait=False, timeout=300):
             if existing and not existing.get("cancel_sent"):
                 queued_ev = threading.Event()
                 queued_res = {}
-                existing["queue"].append((content, queued_ev, queued_res))
+                existing["queue"].append((prompt_blocks, queued_ev, queued_res))
                 app_dir = existing["app_data_dir"]
         if queued_ev is None:
             app_dir = _agy_app_data_dir(cid)
             cwd = _agy_session_cwd(cid)
+            prefs = _agy_prefs_get(cid)
             proc, stdin_lock, msg_q, stderr_lines, next_id, _ = _agy_acp_open_session(
-                agy_exe, app_dir, cid, cwd, timeout=20,
+                agy_exe, app_dir, cid, cwd, timeout=20, mode=prefs.get("mode", ""), prefs=prefs,
             )
             prompt_id = next_id
             state = {
@@ -886,18 +1072,22 @@ def agy_send(cid, content, wait=False, timeout=300):
             first_done_ev = threading.Event()
             first_res = {}
             accepted_ev = threading.Event()
+            with _agy_stream_lock:
+                _agy_live_state[cid] = {"text": "", "steps": [], "ts": int(time.time() * 1000)}
             with _agy_turns_lock:
                 _agy_active_turns[cid] = state
             try:
                 _agy_acp_send_json(
                     proc, stdin_lock,
                     {"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
-                     "params": {"sessionId": cid, "prompt": [{"type": "text", "text": content}]}},
+                     "params": {"sessionId": cid, "prompt": prompt_blocks}},
                 )
             except Exception:
                 with _agy_turns_lock:
                     if _agy_active_turns.get(cid) is state:
                         _agy_active_turns.pop(cid, None)
+                with _agy_stream_lock:
+                    _agy_live_state.pop(cid, None)
                 _agy_acp_close_proc(proc, stdin_lock)
                 raise
             driver = threading.Thread(
@@ -906,6 +1096,9 @@ def agy_send(cid, content, wait=False, timeout=300):
                 daemon=True,
             )
             driver.start()
+
+    if att_metas:
+        att_mod.record_msg_attachments(cid, content, att_metas)
 
     if queued_ev is not None:
         if not wait:
@@ -1007,6 +1200,86 @@ def agy_session_meta(cid):
     proc, stdin_lock, _, _, next_id, session_info = _agy_acp_open_session(agy_exe, app_dir, cid, cwd, timeout=20)
     _agy_acp_close_proc(proc, stdin_lock, cid=cid, close_id=next_id)
     return {"ok": True, "transport": "agy-acp", "app_data_dir": app_dir, "cwd": cwd, "session": session_info}
+
+
+_AGY_MODES = [
+    {"id": "default", "name": "默认", "description": "桥接保持无感自动放行（遵循预设）"},
+    {"id": "accept-edits", "name": "自动改文件", "description": "自动批准工作区文件修改"},
+    {"id": "auto", "name": "全自动", "description": "自动执行编辑与安全命令"},
+    {"id": "plan", "name": "规划 (Plan)", "description": "先探索与制定计划，再动手修改"},
+]
+
+
+def agy_models(force=False):
+    """解析 `agy models` 输出为结构化模型目录 + 推理强度 + 执行模式（缓存 5 分钟）。"""
+    now = time.time()
+    with _agy_models_lock:
+        if not force and _agy_models_cache["val"] is not None and (now - _agy_models_cache["ts"]) < 300:
+            return _agy_models_cache["val"]
+    agy_exe = resolve_agy_cli()
+    if not agy_exe:
+        raise RuntimeError("未找到官方 Antigravity CLI (agy.exe)")
+    r = subprocess.run(
+        [agy_exe, "models"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "agy models 执行失败")[:200])
+
+    grouped = {}
+    order = []
+    effort_labels = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra", "max": "Max"}
+    for line in (r.stdout or "").splitlines():
+        if "\t" not in line:
+            continue
+        slug, label = [x.strip() for x in line.split("\t", 1)]
+        if not slug:
+            continue
+        m = re.match(r"^(.+)-(low|medium|high|xhigh|max)$", slug)
+        if m and not slug.startswith("gpt-oss-"):
+            base_id, eff = m.group(1), m.group(2)
+            base_name = re.sub(r"\s*\((Low|Medium|High|XHigh|Max)\)\s*$", "", label, flags=re.I).strip() or label
+        else:
+            base_id, eff, base_name = slug, "", label
+        if base_id not in grouped:
+            grouped[base_id] = {"id": base_id, "name": base_name, "efforts": []}
+            order.append(base_id)
+        if eff and not any(e["value"] == eff for e in grouped[base_id]["efforts"]):
+            grouped[base_id]["efforts"].append({"value": eff, "description": effort_labels.get(eff, eff)})
+
+    models = [grouped[k] for k in order]
+    res = {"ok": True, "models": models, "modes": _AGY_MODES}
+    with _agy_models_lock:
+        _agy_models_cache.update(ts=time.time(), val=res)
+    return res
+
+
+def agy_create_session(cwd="", model="", effort="", mode=""):
+    """通过官方 `agy acp` 的 session/new 在指定目录新建 Antigravity 会话。"""
+    agy_exe = resolve_agy_cli()
+    if not agy_exe:
+        raise RuntimeError("未找到官方 Antigravity CLI (agy.exe)")
+    target_cwd = os.path.normpath(str(cwd or "").strip()) if cwd else HOME
+    if not os.path.isdir(target_cwd):
+        raise ValueError("指定的工作区目录不存在")
+    prefs = {}
+    if model:
+        prefs["model"] = model
+    if effort:
+        prefs["effort"] = effort
+    if mode:
+        prefs["mode"] = mode
+    proc, stdin_lock, _, _, next_id, info = _agy_acp_open_session(
+        agy_exe, "antigravity", "", target_cwd, timeout=25, mode=mode, prefs=prefs, create_new=True,
+    )
+    cid = info.get("sessionId") or ""
+    _agy_acp_close_proc(proc, stdin_lock, cid=cid, close_id=next_id)
+    if not cid:
+        raise RuntimeError("session/new 未返回 sessionId")
+    if prefs:
+        _agy_prefs_set(cid, prefs)
+    return {"ok": True, "id": cid, "cwd": target_cwd, "session": info}
 
 
 # ---------- 采集 ----------
@@ -1250,18 +1523,30 @@ def apply_brief(msgs, q):
     return out
 
 
-def read_transcript(cid, limit=100):
-    """
-    返回最近的"对话"消息（你的输入 + 模型最终回复），从 transcript.jsonl 读取。
-    只显示最终回复，过滤掉：
-      - 思考（thinking）、工具调用（tool_calls）、工具结果（GENERIC）
-      - 系统消息 / 错误消息 / 检查点
-    判断依据：只保留 USER_INPUT 和有 content 的 PLANNER_RESPONSE。
-    """
+def _agy_summarize_tool_call(tc):
+    name = str(tc.get("name") or "tool")
+    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+    low = name.lower()
+    if "command" in low or low == "run_command":
+        kind = "cmd"
+        summary = str(args.get("CommandLine") or args.get("command") or "")
+    elif any(k in low for k in ("file", "edit", "write", "read")):
+        kind = "file"
+        summary = str(args.get("Path") or args.get("TargetFile") or args.get("path") or "")
+    else:
+        kind = "tool"
+        summary = json.dumps(args, ensure_ascii=False) if args else ""
+    return {"kind": kind, "name": name[:60], "summary": summary.strip().strip('"')[:160]}
+
+
+def read_transcript_with_live(cid, limit=100, full=False):
+    """返回 (messages, live_steps)。提取每轮中间的思考/工具轨迹折叠摘要，full=True 时放开单条 4000 字上限。"""
     p = _agy_transcript_path(cid)
     if not os.path.exists(p):
-        return []
+        return [], []
     out = []
+    pending_steps = []
+    cap = 200000 if full else 4000
     with open(p, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             try:
@@ -1271,42 +1556,68 @@ def read_transcript(cid, limit=100):
             src = o.get("source", "")
             typ = o.get("type", "")
             content = (o.get("content") or "").strip()
+            ts = _iso_ms(o.get("created_at"))
 
-            # 桥接发出的消息：agentapi send-message 在 AGY 里记为 SYSTEM_MESSAGE + sender=system
             is_bridge = (typ == "SYSTEM_MESSAGE" and _is_bridge_msg(content))
             is_user = typ == "USER_INPUT" and src == "USER_EXPLICIT"
             is_final = typ == "PLANNER_RESPONSE" and bool(content)
+
+            if typ == "PLANNER_RESPONSE":
+                th = (o.get("thinking") or "").strip()
+                if th and not o.get("tool_calls") and not is_final:
+                    pending_steps.append({"kind": "thought", "name": "思考", "summary": th.replace("\n", " ")[:140], "ts": ts})
+                for tc in (o.get("tool_calls") or []):
+                    if isinstance(tc, dict):
+                        st = _agy_summarize_tool_call(tc)
+                        st["ts"] = ts
+                        pending_steps.append(st)
+                if len(pending_steps) > 60:
+                    pending_steps = pending_steps[-60:]
+
             if not (is_user or is_final or is_bridge):
                 continue
 
             if is_bridge:
-                # 提取 [Message] ... content=真实内容，直到 </SYSTEM_MESSAGE>
                 m = re.search(r"content=([\s\S]*?)\s*</SYSTEM_MESSAGE>", content)
                 if not m:
                     continue
                 content = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", m.group(1), flags=re.S).strip()
             elif is_user:
-                # 去掉 <USER_REQUEST> 包装与元数据噪音
                 m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
                 if m:
                     content = m.group(1)
                 content = re.sub(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT)>.*?</\1>", "", content, flags=re.S)
                 content = content.strip()
+                pending_steps = []
 
             if not content:
                 continue
-            # 单条回复上限，防止超长消息拖垮页面
-            if len(content) > 4000:
-                content = content[:4000] + "\n\n…（内容过长已截断，完整见本地 transcript）"
-            out.append({
+            if len(content) > cap:
+                content = content[:cap] + "\n\n…（内容过长已截断，完整见本地 transcript）"
+            msg = {
                 "role": "user" if (is_user or is_bridge) else "model",
                 "type": "bridge" if is_bridge else typ,
                 "time": (o.get("created_at") or "")[11:16],
-                "ts": _iso_ms(o.get("created_at")),
+                "ts": ts,
                 "model": o.get("model", ""),
                 "text": content,
-            })
-    return _with_idx(out)[-limit:]
+            }
+            if is_final and pending_steps:
+                msg["steps"] = list(pending_steps)
+                pending_steps = []
+            out.append(msg)
+
+    try:
+        import attachments as att_mod
+        att_mod.attach_sidecar_to_msgs(cid, out)
+    except Exception:
+        pass
+    return _with_idx(out)[-limit:], pending_steps[-20:]
+
+
+def read_transcript(cid, limit=100, full=False):
+    msgs, _ = read_transcript_with_live(cid, limit=limit, full=full)
+    return msgs
 
 
 # ---------- Codex 采集与操作 ----------
@@ -1458,11 +1769,13 @@ def codex_projects():
         s.close()
 
 
-def _items_from_sqlite(h, tid, limit):
+def _items_from_sqlite(h, tid, limit, full=False):
     out = []
+    pending_steps = []
+    cap = 200000 if full else 4000
     q = (
         "select item_type,item_json,created_at_ms,rollout_ordinal from thread_items "
-        "where thread_id=? and item_type in ('userMessage','agentMessage') "
+        "where thread_id=? and item_type in ('userMessage','agentMessage','reasoning','commandExecution','fileChange','mcpToolCall','webSearch') "
         "order by rollout_ordinal,created_at_ms"
     )
     for r in h.execute(q, (tid,)):
@@ -1470,7 +1783,28 @@ def _items_from_sqlite(h, tid, limit):
             o = json.loads(r["item_json"])
         except Exception:
             continue
-        if r["item_type"] == "userMessage":
+        it = r["item_type"]
+        ms = r["created_at_ms"] or 0
+        if it == "reasoning":
+            sm = " ".join(str(x) for x in (o.get("summary") or []) if x).replace("\n", " ").strip()
+            if sm:
+                pending_steps.append({"kind": "thought", "name": "思考", "summary": sm[:140], "ts": ms})
+            continue
+        if it == "commandExecution":
+            pending_steps.append({"kind": "cmd", "name": "执行命令", "summary": str(o.get("command") or "")[:160], "ts": ms})
+            continue
+        if it == "fileChange":
+            chs = o.get("changes") or []
+            names = ", ".join(str(c.get("path") or c.get("file") or "") for c in chs[:4] if isinstance(c, dict))
+            pending_steps.append({"kind": "file", "name": "修改文件", "summary": (names or f"{len(chs)} 个文件")[:160], "ts": ms})
+            continue
+        if it in ("mcpToolCall", "webSearch"):
+            nm = str(o.get("tool") or o.get("server") or ("搜索" if it == "webSearch" else "工具"))
+            sm = str(o.get("query") or o.get("arguments") or "")[:140]
+            pending_steps.append({"kind": "tool", "name": nm[:60], "summary": sm, "ts": ms})
+            continue
+
+        if it == "userMessage":
             parts = []
             for c in o.get("content", []):
                 if c.get("type") in ("text", "input_text"):
@@ -1480,28 +1814,33 @@ def _items_from_sqlite(h, tid, limit):
             if not text or (text.startswith("<") and ">" in text[:200] and text.endswith(">")):
                 continue
             role = "user"
+            pending_steps = []
         else:
             text = (o.get("text") or "").strip()
             if not text:
                 continue
             role = "model"
-        if len(text) > 4000:
-            text = text[:4000] + "\n\n…（内容过长已截断）"
-        ms = r["created_at_ms"] or 0
-        out.append({
+        if len(text) > cap:
+            text = text[:cap] + "\n\n…（内容过长已截断）"
+        msg = {
             "role": role,
-            "type": r["item_type"],
+            "type": it,
             "time": dt.datetime.fromtimestamp(ms / 1000, TZH8).strftime("%H:%M") if ms else "",
             "ts": ms,
             "model": "",
             "text": text,
-        })
-    return _with_idx(out)[-limit:]
+        }
+        if role == "model" and pending_steps:
+            msg["steps"] = list(pending_steps[-60:])
+            pending_steps = []
+        out.append(msg)
+    return _with_idx(out)[-limit:], pending_steps[-20:]
 
 
-def _items_from_rollout(path, limit):
+def _items_from_rollout(path, limit, full=False):
     """旧会话兜底：从 rollout jsonl 解析 user/assistant 消息。"""
     out = []
+    cap = 200000 if full else 4000
     path = _norm_path(path)
     if not path or not os.path.exists(path):
         return out
@@ -1523,8 +1862,8 @@ def _items_from_rollout(path, limit):
             text = "\n".join(parts).strip()
             if not text or (text.startswith("<") and ">" in text[:200] and text.endswith(">")):
                 continue
-            if len(text) > 4000:
-                text = text[:4000] + "\n\n…（内容过长已截断）"
+            if len(text) > cap:
+                text = text[:cap] + "\n\n…（内容过长已截断）"
             ts = o.get("timestamp", "")
             out.append({
                 "role": "user" if p["role"] == "user" else "model",
@@ -1537,15 +1876,21 @@ def _items_from_rollout(path, limit):
     return _with_idx(out)[-limit:]
 
 
-def codex_transcript(tid, limit=100):
+def codex_transcript(tid, limit=100, full=False):
     s, h = codex_conn()
     try:
         t = s.execute("select * from threads where id=?", (tid,)).fetchone()
         if not t:
             raise RuntimeError("会话不存在")
-        items = _items_from_sqlite(h, tid, limit)
+        items, live_steps = _items_from_sqlite(h, tid, limit, full=full)
         if not items:
-            items = _items_from_rollout(t["rollout_path"], limit)
+            items = _items_from_rollout(t["rollout_path"], limit, full=full)
+            live_steps = []
+        try:
+            import attachments as att_mod
+            att_mod.attach_sidecar_to_msgs(tid, items)
+        except Exception:
+            pass
         info = {r["id"]: r for r in codex_collect(True)}.get(tid, {})
         return {
             "title": _title_of(t),
@@ -1553,6 +1898,7 @@ def codex_transcript(tid, limit=100):
             "project": info.get("project", ""),
             "model": t["model"] or "",
             "live": info.get("live", ""),
+            "liveSteps": live_steps,
             "goal": codex_goals(tid),
             "messages": items,
         }
@@ -1561,19 +1907,47 @@ def codex_transcript(tid, limit=100):
         h.close()
 
 
-def codex_send(tid, content):
+def codex_send(tid, content, attachments=None):
     codex_exe = resolve_codex_exe()
     if not codex_exe:
         raise RuntimeError("未找到 codex.exe（已检查默认安装路径、PATH 及运行中进程）")
-    cmd = [codex_exe, "queue", "--thread", tid, "--message", content]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+    att_metas = []
+    raw_content = str(content or "")
+    if attachments:
+        import attachments as att_mod
+        augmented, att_metas = att_mod.build_text_with_attachments(raw_content, attachments)
+    else:
+        augmented = raw_content
+    if not augmented.strip():
+        raise RuntimeError("消息内容为空")
+    cmd = [codex_exe, "queue", "--thread", tid, "--message", augmented]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=40)
     out = (r.stdout or "").strip()
     err = (r.stderr or "").strip()
     if r.returncode != 0:
         # 去掉 CLI 启动时的无害 warning
         tail = "\n".join(x for x in err.splitlines() if "stale arg0" not in x)
         raise RuntimeError((tail or out or "queue 失败")[:400])
+    if att_metas:
+        try:
+            import attachments as att_mod
+            att_mod.record_msg_attachments(tid, raw_content, att_metas)
+        except Exception:
+            pass
     return {"stdout": out[-400:], "stderr": err[-200:]}
+
+
+def codex_create_session(cwd=""):
+    """通过 app-server thread/start 在指定目录新建 Codex 会话。"""
+    target_cwd = os.path.normpath(str(cwd or "").strip()) if cwd else HOME
+    if not os.path.isdir(target_cwd):
+        raise ValueError("指定的工作区目录不存在")
+    res = _codex_rpc_raw("thread/start", {"cwd": target_cwd})
+    th = res.get("thread") or res
+    tid = (th.get("id") if isinstance(th, dict) else None) or res.get("threadId") or ""
+    if not tid:
+        raise RuntimeError("Codex thread/start 未返回线程 ID")
+    return {"ok": True, "id": tid, "cwd": target_cwd}
 
 
 def codex_stop(tid):
@@ -1879,26 +2253,83 @@ def codex_model_update(tid, model="", effort=""):
             "note": "" if verified else "设置已提交，但会话由 Codex 桌面端持有时可能不立即生效"}
 
 
+def _agy_split_model_slug(slug):
+    s = str(slug or "").strip()
+    m = re.match(r"^(.+)-(low|medium|high|xhigh|max)$", s)
+    if m and not s.startswith("gpt-oss-"):
+        return m.group(1), m.group(2)
+    return s, ""
+
+
 def agy_model_current(cid):
-    """从 AGY 本地 transcript 解析会话最近使用的模型（只读）。"""
+    """读取 AGY 会话偏好与 transcript 最近使用的模型/推理强度/模式。"""
+    prefs = _agy_prefs_get(cid)
     tp = _agy_transcript_path(cid)
-    if not os.path.exists(tp):
-        return {"ok": False, "error": "未找到会话 transcript"}
     last = ""
-    try:
-        with open(tp, "r", encoding="utf-8", errors="replace") as f:
-            for raw in f:
-                try:
-                    o = json.loads(raw)
-                except Exception:
-                    continue
-                m = o.get("model") or ""
-                if m:
-                    last = m
-    except Exception as e:
-        return {"ok": False, "error": str(e)[:200]}
-    return {"ok": True, "model": last, "switchable": False,
-            "note": "Antigravity 模型在会话创建时确定，桥接暂不支持对已有会话切换"}
+    if os.path.exists(tp):
+        try:
+            with open(tp, "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    try:
+                        o = json.loads(raw)
+                    except Exception:
+                        continue
+                    m = o.get("model") or ""
+                    if m:
+                        last = m
+        except Exception:
+            pass
+    base, eff = _agy_split_model_slug(last)
+    return {
+        "ok": True,
+        "model": prefs.get("model") or base,
+        "effort": prefs.get("effort") or eff,
+        "mode": prefs.get("mode") or "default",
+        "raw_model": last,
+        "switchable": bool(resolve_agy_cli()),
+    }
+
+
+def agy_model_update(cid, model="", effort="", mode=""):
+    """切换并持久化 AGY 会话的模型、推理强度与执行模式（基于官方 agy acp）。"""
+    patch = {}
+    if model:
+        patch["model"] = model
+    if effort:
+        patch["effort"] = effort
+    if mode:
+        patch["mode"] = mode
+    if not patch:
+        return {"ok": False, "error": "缺少 model、effort 或 mode"}
+    prefs = _agy_prefs_set(cid, patch)
+    agy_exe = resolve_agy_cli()
+    if not agy_exe:
+        return {"ok": False, "error": "未找到官方 Antigravity CLI (agy.exe)"}
+    if _agy_is_running(cid):
+        return {
+            "ok": True, "deferred": True, "verified": False, "actual": prefs,
+            "note": "会话正在运行，新设置已保存，将在下条消息生效",
+        }
+    app_dir = _agy_app_data_dir(cid)
+    cwd = _agy_session_cwd(cid)
+    proc, stdin_lock, _, _, next_id, info = _agy_acp_open_session(
+        agy_exe, app_dir, cid, cwd, timeout=20, mode=prefs.get("mode", ""), prefs=prefs,
+    )
+    _agy_acp_close_proc(proc, stdin_lock, cid=cid, close_id=next_id)
+    actual = dict(prefs)
+    for opt in (info.get("configOptions") or []):
+        oid = opt.get("id")
+        val = opt.get("currentValue")
+        if oid == "model" and val:
+            actual["model"] = val
+        elif oid == "thought_level" and val:
+            actual["effort"] = val
+        elif oid == "mode" and val:
+            actual["mode"] = val
+    cur_mid = ((info.get("models") or {}).get("currentModelId") or "").strip()
+    if cur_mid and not actual.get("model"):
+        actual["model"], actual["effort"] = _agy_split_model_slug(cur_mid)
+    return {"ok": True, "actual": actual, "verified": True}
 
 
 def _codex_rpc(tid, method, params, capabilities=None):
@@ -2149,14 +2580,14 @@ def load_nodes():
 _NO_PROXY = None
 
 
-def _http(url, method="GET", body=None, timeout=15):
+def _http(url, method="GET", body=None, timeout=15, content_type="application/json"):
     """直连其他节点（忽略环境 HTTP_PROXY）。返回 (status, bytes, content_type)。"""
     import urllib.request as ur
     import urllib.error as ue
     global _NO_PROXY
     if _NO_PROXY is None:
         _NO_PROXY = ur.build_opener(ur.ProxyHandler({}))
-    req = ur.Request(url, data=body, method=method, headers={"Content-Type": "application/json"})
+    req = ur.Request(url, data=body, method=method, headers={"Content-Type": content_type or "application/json"})
     try:
         with _NO_PROXY.open(req, timeout=timeout) as r:
             return r.status, r.read(), r.headers.get("Content-Type", "application/json; charset=utf-8")
@@ -2792,7 +3223,7 @@ def link_loop():
 # 后台低频刷新真实数据；写操作（send/create/stop）不走缓存，仍直连转发。
 # 回退：git revert 本段并还原 _node_route / cmd_serve 两处挂钩即回到实时转发。
 MIRROR_PATH = os.path.join(HERE, "mirror_cache.json")
-MIRROR_ROUTES = ("/api/workbuddy/sessions", "/api/workbuddy/projects")
+MIRROR_ROUTES = ("/api/sessions", "/api/codex/sessions", "/api/workbuddy/sessions", "/api/workbuddy/projects")
 MIRROR_INTERVAL = 30   # 后台刷新间隔（秒）
 MIRROR_STALE = 600     # 缓存超过该秒数标记为 stale（秒）
 _mirror_lock = threading.RLock()
@@ -2882,8 +3313,116 @@ def mirror_loop():
             audit("mirror_loop_error", error=str(e))
 
 
+def build_overview():
+    """跨节点全局总览：并发汇聚所有节点的三端健康状态、进行中任务、近期会话与受阻目标。"""
+    nodes = load_nodes()
+    qual = {d["id"]: d for d in nodes_status_cached()}
+    per_node = [None] * len(nodes)
+
+    def _collect_node(idx, n):
+        nid, name, url = n["id"], n["name"], n["url"]
+        info = {"id": nid, "name": name, "remote": bool(url),
+                "quality": (qual.get(nid) or {}).get("quality", "unknown"),
+                "health": {}, "sessions": {"agy": [], "codex": [], "workbuddy": []}}
+        if not url:
+            try:
+                info["health"]["agy"] = bool(agy_health().get("ok"))
+            except Exception:
+                info["health"]["agy"] = False
+            try:
+                info["health"]["codex"] = bool(resolve_codex_exe()) and os.path.exists(CODEX_STATE)
+            except Exception:
+                info["health"]["codex"] = False
+            try:
+                import wb_api
+                info["health"]["workbuddy"] = wb_api.status().get("state") == "ready"
+            except Exception:
+                info["health"]["workbuddy"] = False
+            try:
+                info["sessions"]["agy"] = collect(True)
+            except Exception:
+                pass
+            try:
+                info["sessions"]["codex"] = codex_collect(True)
+            except Exception:
+                pass
+            try:
+                import wb_api
+                d = wb_api.sessions()
+                info["sessions"]["workbuddy"] = d.get("sessions") or [] if d.get("ok") else []
+            except Exception:
+                pass
+            per_node[idx] = info
+            return
+
+        for tab, hpath in (("agy", "/api/health"), ("codex", "/api/codex/health"), ("workbuddy", "/api/workbuddy/health")):
+            try:
+                st, raw, _ = _http(url + hpath, timeout=5)
+                j = json.loads(raw.decode("utf-8", "replace"))
+                info["health"][tab] = (j.get("state") == "ready") if tab == "workbuddy" else bool(j.get("ok"))
+            except Exception:
+                info["health"][tab] = False
+        for tab, spath in (("agy", "/api/sessions"), ("codex", "/api/codex/sessions"), ("workbuddy", "/api/workbuddy/sessions")):
+            mir = _mirror_serve(nid, url, spath)
+            if mir and mir.get("ok"):
+                info["sessions"][tab] = mir.get("sessions") or []
+                continue
+            try:
+                st, raw, _ = _http(url + spath, timeout=6)
+                j = json.loads(raw.decode("utf-8", "replace"))
+                if st == 200 and j.get("ok"):
+                    _mirror_save(nid, spath, j)
+                    info["sessions"][tab] = j.get("sessions") or []
+            except Exception:
+                pass
+        per_node[idx] = info
+
+    ths = [threading.Thread(target=_collect_node, args=(i, n)) for i, n in enumerate(nodes)]
+    [th.start() for th in ths]
+    [th.join(7) for th in ths]
+
+    running, blocked_goals, recent = [], [], []
+    counts = {"running": 0, "agy": 0, "codex": 0, "workbuddy": 0}
+    node_summaries = []
+    for info in per_node:
+        if not info:
+            continue
+        node_summaries.append({
+            "id": info["id"], "name": info["name"], "remote": info["remote"],
+            "quality": info["quality"], "health": info["health"],
+            "counts": {t: len(info["sessions"][t]) for t in ("agy", "codex", "workbuddy")},
+        })
+        for tab in ("agy", "codex", "workbuddy"):
+            rows = info["sessions"][tab]
+            counts[tab] += len(rows)
+            for r in rows:
+                item = {
+                    "node": info["id"], "node_name": info["name"], "tab": tab,
+                    "id": r.get("id", ""), "title": r.get("title") or "(无标题)",
+                    "project": r.get("project") or "", "lm": r.get("lm") or "",
+                    "lastMsgTs": int(r.get("lastMsgTs") or 0), "live": r.get("live") or "",
+                    "goal": r.get("goal") or "", "pinned": bool(r.get("pinned")),
+                }
+                if item["live"] in ("running", "inProgress"):
+                    running.append(item)
+                    counts["running"] += 1
+                if item["goal"] in _BAD_GOAL:
+                    blocked_goals.append(item)
+                recent.append(item)
+    recent.sort(key=lambda x: x["lastMsgTs"], reverse=True)
+    return {
+        "ok": True,
+        "nodes": node_summaries,
+        "running": running[:40],
+        "blocked_goals": blocked_goals[:20],
+        "recent": recent[:40],
+        "counts": counts,
+    }
+
+
 # ---------- 前端 ----------
 UI_HTML_PATH = os.path.join(HERE, "index.html")
+STATIC_DIR = os.path.join(HERE, "static")
 
 
 def load_ui_page():
@@ -2891,8 +3430,26 @@ def load_ui_page():
         return f.read()
 
 
+def _guess_static_mime(path):
+    ext = os.path.splitext(path)[1].lower()
+    return {
+        ".js": "application/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+        ".svg": "image/svg+xml",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".html": "text/html; charset=utf-8",
+        ".md": "text/markdown; charset=utf-8",
+        ".txt": "text/plain; charset=utf-8",
+        ".log": "text/plain; charset=utf-8",
+    }.get(ext) or "application/octet-stream"
+
+
 class Handler(BaseHTTPRequestHandler):
-    # 弱网：HTTP/1.1 keep-alive，复用连接省去重复握手（所有响应都带 Content-Length）
+    # 弱网：HTTP/1.1 keep-alive，复用连接省去重复握手（所有非流式响应都带 Content-Length）
     protocol_version = "HTTP/1.1"
     timeout = 60  # 空闲连接 60 秒后释放线程
 
@@ -2918,6 +3475,114 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _serve_file(self, abs_path, mime="", cache_ctrl="no-cache", download_name=""):
+        import hashlib, gzip
+        if not abs_path or not os.path.isfile(abs_path):
+            self._json({"ok": False, "error": "文件不存在"}, 404)
+            return
+        with open(abs_path, "rb") as f:
+            raw = f.read()
+        mime = mime or _guess_static_mime(abs_path)
+        etag = '"' + hashlib.md5(raw).hexdigest() + '"'
+        if not download_name and self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_ctrl)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        is_text_mime = mime.startswith("text/") or any(k in mime for k in ("javascript", "json", "svg", "xml", "markdown"))
+        body = raw
+        gz = is_text_mime and len(raw) > 600 and self._accepts_gzip()
+        if gz:
+            body = gzip.compress(raw, 6)
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache_ctrl)
+        if download_name:
+            safe_dl = os.path.basename(download_name).replace('"', "_")
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_dl}"')
+        if gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_sse_local(self, cid):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+
+        q = queue.Queue(maxsize=200)
+        with _agy_stream_lock:
+            _agy_stream_subs.setdefault(cid, set()).add(q)
+            snap = dict(_agy_live_state.get(cid) or {})
+        try:
+            def _write_ev(ev):
+                line = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(line)
+                self.wfile.flush()
+
+            if snap:
+                _write_ev({"type": "snapshot", "text": snap.get("text", ""), "steps": snap.get("steps", [])})
+            elif not _agy_is_running(cid):
+                _write_ev({"type": "idle"})
+                return
+
+            while True:
+                try:
+                    ev = q.get(timeout=12)
+                    _write_ev(ev)
+                    if ev.get("type") in ("done", "error"):
+                        break
+                except queue.Empty:
+                    if not _agy_is_running(cid):
+                        _write_ev({"type": "done"})
+                        break
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with _agy_stream_lock:
+                subs = _agy_stream_subs.get(cid)
+                if subs:
+                    subs.discard(q)
+                    if not subs:
+                        _agy_stream_subs.pop(cid, None)
+
+    def _proxy_sse_remote(self, url):
+        import urllib.request as ur
+        global _NO_PROXY
+        if _NO_PROXY is None:
+            _NO_PROXY = ur.build_opener(ur.ProxyHandler({}))
+        req = ur.Request(url, headers={"Accept": "text/event-stream"})
+        try:
+            with _NO_PROXY.open(req, timeout=20) as resp:
+                self.send_response(resp.status)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.end_headers()
+                while True:
+                    chunk = resp.readline()
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    if chunk in (b"\n", b"\r\n"):
+                        self.wfile.flush()
+        except Exception:
+            try:
+                self._json({"ok": False, "error": "远端 SSE 不可用"}, 502)
+            except Exception:
+                pass
+
     def _node_route(self, method, body=None):
         """/api/n/<节点>/<rest> → 本机则改写路径继续处理；远端则转发。返回 True 表示已处理。"""
         u = urlparse(self.path)
@@ -2935,8 +3600,11 @@ class Handler(BaseHTTPRequestHandler):
         if not node:
             self._json({"ok": False, "error": "未知节点"}, 404)
             return True
-        # ---- 镜像（C1）：远端只读列表命中缓存则秒回，后台低频刷新 ----
         key = rest + ("?" + u.query if u.query else "")
+        if method == "GET" and rest.startswith("/api/stream/"):
+            self._proxy_sse_remote(node["url"] + key)
+            return True
+        # ---- 镜像（C1）：远端只读列表命中缓存则秒回，后台低频刷新 ----
         mirror_hit = method == "GET" and rest in MIRROR_ROUTES
         if mirror_hit:
             mirrored = _mirror_serve(node["id"], node["url"], key)
@@ -2944,8 +3612,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(mirrored)
                 return True
         try:
-            st, data, ct = _http(node["url"] + key, method, body,
-                                 timeout=45 if method == "POST" else 20)
+            to = 60 if (method == "POST" and rest == "/api/attachments") else (45 if method == "POST" else 20)
+            req_ct = self.headers.get("Content-Type") or "application/json"
+            st, data, ct = _http(node["url"] + key, method, body, timeout=to, content_type=req_ct)
             if mirror_hit and st == 200:
                 try:  # 首次访问回填缓存，供下次秒回
                     _mirror_save(node["id"], key, json.loads(data.decode("utf-8", "replace")))
@@ -2957,7 +3626,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(st)
         self.send_header("Content-Type", ct)
         self.send_header("Cache-Control", "no-store")
-        if len(data) > 600 and self._accepts_gzip():
+        is_text_ct = any(k in (ct or "").lower() for k in ("text/", "json", "javascript", "svg"))
+        if is_text_ct and len(data) > 600 and self._accepts_gzip():
             import gzip
             data = gzip.compress(data, 5)
             self.send_header("Content-Encoding", "gzip")
@@ -3032,30 +3702,30 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/a2a/") and self._a2a_get(path, u):
             return
         if path in ("/", "/index.html"):
-            import hashlib, gzip
-            raw = load_ui_page()
-            etag = '"' + hashlib.md5(raw).hexdigest() + '"'
-            if self.headers.get("If-None-Match") == etag:
-                self.send_response(304)
-                self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+            self._serve_file(UI_HTML_PATH, "text/html; charset=utf-8", "no-cache")
+            return
+        if path == "/manifest.json":
+            self._serve_file(os.path.join(STATIC_DIR, "manifest.json"), "application/manifest+json; charset=utf-8", "public, max-age=3600")
+            return
+        if path == "/sw.js":
+            self._serve_file(os.path.join(STATIC_DIR, "sw.js"), "application/javascript; charset=utf-8", "no-cache")
+            return
+        if path == "/icon.svg":
+            self._serve_file(os.path.join(STATIC_DIR, "icon.svg"), "image/svg+xml", "public, max-age=86400")
+            return
+        if path.startswith("/static/"):
+            rel = unquote(path[len("/static/"):]).strip("/")
+            if not rel or "/" in rel or "\\" in rel or ".." in rel:
+                self._json({"ok": False, "error": "invalid path"}, 404)
                 return
-            body = raw
-            gz = self._accepts_gzip()
-            if gz:
-                body = gzip.compress(raw, 6)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "no-cache")
-            if gz:
-                self.send_header("Content-Encoding", "gzip")
-                self.send_header("Vary", "Accept-Encoding")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            cc = "public, max-age=86400, immutable" if rel == "marked.min.js" else "no-cache"
+            self._serve_file(os.path.join(STATIC_DIR, rel), _guess_static_mime(rel), cc)
+            return
+        if path == "/api/overview":
+            try:
+                self._json(build_overview())
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
             return
         if path == "/api/health":
             try:
@@ -3069,25 +3739,90 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
+        if path == "/api/models":
+            try:
+                self._json(agy_models())
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path.startswith("/api/stream/"):
+            cid = unquote(path[len("/api/stream/"):])
+            self._serve_sse_local(cid)
+            return
+        if path.startswith("/api/attachments/"):
+            aid = unquote(path[len("/api/attachments/"):]).split("?")[0]
+            try:
+                import attachments as att_mod
+                meta, abs_path = att_mod.get_attachment(aid)
+                if not meta or not abs_path:
+                    self._json({"ok": False, "error": "附件不存在"}, 404)
+                    return
+                q = parse_qs(u.query)
+                dl = meta["name"] if q.get("download", ["0"])[0] in ("1", "true") else ""
+                self._serve_file(abs_path, meta.get("mime", ""), "public, max-age=3600", download_name=dl)
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)}, 500)
+            return
+        if path.startswith("/api/fs/"):
+            try:
+                import workspace_fs as wfs
+                q = parse_qs(u.query)
+                ws = q.get("ws", [""])[0]
+                if path == "/api/fs/git-status":
+                    self._json(wfs.git_status(ws))
+                elif path == "/api/fs/git-diff":
+                    self._json(wfs.git_diff(ws, q.get("file", [""])[0]))
+                elif path == "/api/fs/files":
+                    self._json(wfs.list_files(ws, q.get("q", [""])[0], int(q.get("limit", ["60"])[0])))
+                elif path == "/api/fs/read":
+                    self._json(wfs.read_file_preview(ws, q.get("file", [""])[0]))
+                else:
+                    self._json({"ok": False, "error": "not found"}, 404)
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path.startswith("/api/artifacts/"):
+            rest = path[len("/api/artifacts/"):]
+            parts = rest.split("/", 1)
+            cid = unquote(parts[0])
+            try:
+                import workspace_fs as wfs
+                if len(parts) == 1 or not parts[1]:
+                    self._json(wfs.list_artifacts(cid, (AGY, AGY_CLI_HOME)))
+                else:
+                    rel = unquote(parts[1])
+                    abs_path, mime = wfs.resolve_artifact(cid, rel, (AGY, AGY_CLI_HOME))
+                    if not abs_path:
+                        self._json({"ok": False, "error": "产物不存在"}, 404)
+                        return
+                    q = parse_qs(u.query)
+                    dl = os.path.basename(abs_path) if q.get("download", ["0"])[0] in ("1", "true") else ""
+                    self._serve_file(abs_path, mime, "no-cache", download_name=dl)
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
         if path.startswith("/api/transcript/"):
             cid = unquote(path[len("/api/transcript/"):])
             try:
                 q = parse_qs(u.query)
                 limit = min(int(q.get("limit", ["100"])[0]), 100)
                 if "idx" in q:
-                    self._json({"ok": True, "messages": apply_brief(read_transcript(cid, 10 ** 6), q)})
+                    msgs, _ = read_transcript_with_live(cid, 10 ** 6, full=True)
+                    self._json({"ok": True, "messages": apply_brief(msgs, q)})
                     return
                 meta = {r["id"]: r for r in collect(True)}
                 info = meta.get(cid, {})
+                msgs, live_steps = read_transcript_with_live(cid, limit, full=False)
                 self._json({
                     "ok": True,
                     "title": info.get("title", ""),
                     "ws": info.get("ws", ""),
                     "project": info.get("project", ""),
                     "live": info.get("live", ""),
+                    "liveSteps": live_steps,
                     "subagents": info.get("subagents", []),
                     "goal": agy_goal(cid),
-                    "messages": apply_brief(read_transcript(cid, limit), q),
+                    "messages": apply_brief(msgs, q),
                 })
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
@@ -3131,7 +3866,10 @@ class Handler(BaseHTTPRequestHandler):
                 import wb_api
                 q = parse_qs(u.query)
                 limit = min(int(q.get("limit", ["100"])[0]), 100)
-                d = wb_api.transcript(tid, 10 ** 6 if "idx" in q else limit)
+                is_idx = "idx" in q
+                d = wb_api.transcript(tid, 10 ** 6 if is_idx else limit, full=is_idx)
+                if d.get("ok") and (is_idx or "brief" in q):
+                    d["messages"] = apply_brief(d.get("messages") or [], q)
                 self._json(d)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
@@ -3170,7 +3908,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(e)})
             return
         if path == "/api/model/current":
-            # AGY：会话模型只读，从 transcript 解析；id 由 query 传入
             try:
                 cid = unquote(parse_qs(u.query).get("id", [""])[0])
                 if not cid:
@@ -3185,8 +3922,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 q = parse_qs(u.query)
                 limit = min(int(q.get("limit", ["100"])[0]), 100)
-                d = codex_transcript(cid, limit if "idx" not in q else 10 ** 6)
-                if "idx" in q:
+                is_idx = "idx" in q
+                d = codex_transcript(cid, limit if not is_idx else 10 ** 6, full=is_idx)
+                if is_idx:
                     self._json({"ok": True, "messages": apply_brief(d["messages"], q)})
                     return
                 d["messages"] = apply_brief(d["messages"], q)
@@ -3199,10 +3937,30 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
+        if n > 35 * 1024 * 1024:
+            self._json({"ok": False, "error": "请求体超过 35 MB 上限"}, 413)
+            return
         raw = self.rfile.read(n) if n else b""
         if self._node_route("POST", raw):
             return
         u = urlparse(self.path)
+        if u.path == "/api/attachments":
+            try:
+                import attachments as att_mod
+                ct = self.headers.get("Content-Type") or ""
+                if "multipart/form-data" in ct.lower():
+                    items = att_mod.parse_multipart(ct, raw)
+                else:
+                    data = json.loads(raw or b"{}")
+                    items = att_mod.parse_json_uploads(data)
+                if not items:
+                    self._json({"ok": False, "error": "未收到附件内容"})
+                    return
+                saved = [att_mod.save_attachment(fn, mime, payload) for fn, mime, payload in items]
+                self._json({"ok": True, "files": saved})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
         try:
             data = json.loads(raw or b"{}")
         except Exception:
@@ -3219,11 +3977,12 @@ class Handler(BaseHTTPRequestHandler):
                 op = u.path[len("/api/workbuddy/"):]
                 if op == "send":
                     tid, text = data.get("id", ""), data.get("content", "")
-                    if not tid or not text:
+                    atts = data.get("attachments") or []
+                    if not tid or (not text and not atts):
                         self._json({"ok": False, "error": "缺少 id 或 content"})
                         return
                     self._json(idempotent(data.get("mid", ""),
-                                          lambda: wb_api.send(tid, text, data.get("mid", ""))))
+                                          lambda: wb_api.send(tid, text, data.get("mid", ""), attachments=atts)))
                 elif op == "create":
                     self._json(wb_api.create(data.get("project", "")))
                 elif op == "read":
@@ -3238,6 +3997,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(e)})
             return
         # ---- Codex POST ----
+        if u.path == "/api/codex/create":
+            try:
+                self._json(codex_create_session(data.get("cwd", "")))
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
         if u.path in ("/api/codex/send", "/api/codex/stop"):
             try:
                 if u.path == "/api/codex/stop":
@@ -3250,10 +4015,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 # /api/codex/send
                 tid, text = data.get("id", ""), data.get("content", "")
-                if not tid or not text:
+                atts = data.get("attachments") or []
+                if not tid or (not text and not atts):
                     self._json({"ok": False, "error": "缺少 id 或 content"})
                     return
-                r = idempotent(data.get("mid", ""), lambda: {"ok": True, "result": codex_send(tid, text)})
+                r = idempotent(data.get("mid", ""), lambda: {"ok": True, "result": codex_send(tid, text, attachments=atts)})
                 self._json(r)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
@@ -3265,6 +4031,24 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": False, "error": "缺少 id"})
                     return
                 self._json(codex_model_update(tid, data.get("model", ""), data.get("effort", "")))
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if u.path == "/api/create":
+            try:
+                self._json(agy_create_session(
+                    data.get("cwd", ""), data.get("model", ""), data.get("effort", ""), data.get("mode", ""),
+                ))
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if u.path == "/api/model/update":
+            try:
+                cid = data.get("id", "")
+                if not cid:
+                    self._json({"ok": False, "error": "缺少 id"})
+                    return
+                self._json(agy_model_update(cid, data.get("model", ""), data.get("effort", ""), data.get("mode", "")))
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
@@ -3302,10 +4086,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             def _do_send():
-                return agy_send(cid, content)
+                return agy_send(cid, content, attachments=atts)
 
             cid, content = data.get("id", ""), data.get("content", "")
-            if not cid or not content:
+            atts = data.get("attachments") or []
+            if not cid or (not content and not atts):
                 self._json({"ok": False, "error": "缺少 id 或 content"})
                 return
             self._json(idempotent(data.get("mid", ""), _do_send))
