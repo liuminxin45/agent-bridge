@@ -157,11 +157,106 @@ def transcript(tid, limit=100, full=False):
         att_mod.attach_sidecar_to_msgs(tid, msgs)
     except Exception:
         pass
-    return {'ok': True, 'title': info.get('title', ''), 'ws': (info.get('space') or {}).get('cwd', ''),
-            'project': info.get('id', ''), 'live': info.get('state', ''), 'model': info.get('model', ''),
+    ws_cwd = (info.get('space') or {}).get('cwd', '')
+    proj_name = pathlib.PureWindowsPath(ws_cwd).name if ws_cwd else ''
+    cfg = {}
+    try:
+        cfg = client().call('conversationConfig', [tid], timeout=8) or {}
+    except Exception:
+        cfg = {}
+    model = (cfg.get('model') if isinstance(cfg, dict) else None) or info.get('model', '') or ''
+    mode = (cfg.get('mode') if isinstance(cfg, dict) else None) or ''
+    thought_level = (cfg.get('thoughtLevel') if isinstance(cfg, dict) else None) or ''
+    return {'ok': True, 'title': info.get('title', ''), 'ws': ws_cwd,
+            'project': proj_name, 'live': info.get('state', ''), 'model': model,
+            'mode': mode, 'thoughtLevel': thought_level,
             'messages': msgs[-limit:], 'liveSteps': live_steps,
             'history_ready': bool(native.get('historyReady') or native.get('historyKnownEmpty')),
             'pending': bool(result.get('pending'))}
+
+
+def _normalize_wb_models(raw_info):
+    out = []
+    seen = set()
+    if not isinstance(raw_info, dict):
+        return out
+    cands = []
+    for key in ('raw', 'variantsRaw'):
+        val = raw_info.get(key)
+        if isinstance(val, list):
+            cands.extend(val)
+        elif isinstance(val, dict):
+            for subk in ('items', 'models', 'list', 'data'):
+                if isinstance(val.get(subk), list):
+                    cands.extend(val[subk])
+    for item in cands:
+        if isinstance(item, str):
+            mid, name = item, item
+        elif isinstance(item, dict):
+            mid = str(item.get('id') or item.get('modelId') or item.get('model') or item.get('key') or item.get('value') or '').strip()
+            name = str(item.get('name') or item.get('displayName') or item.get('label') or item.get('title') or mid).strip()
+        else:
+            continue
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        out.append({'id': mid, 'name': name or mid, 'efforts': []})
+    return out
+
+
+def models():
+    require_ready()
+    info = client().call('modelList', [], timeout=12) or {}
+    items = _normalize_wb_models(info)
+    # 若内置模型目录列表接口名未覆盖到，补充历史会话中已出现过的模型供选择与校验
+    if not items:
+        seen = set()
+        for s in (sessions().get('sessions') or [])[:25]:
+            try:
+                cfg = client().call('conversationConfig', [s['id']], timeout=5) or {}
+                mid = str(cfg.get('model') or '').strip()
+                if mid and mid not in seen:
+                    seen.add(mid)
+                    items.append({'id': mid, 'name': mid, 'efforts': []})
+            except Exception:
+                continue
+    return {
+        'ok': True,
+        'models': items,
+        'switchable': True,
+        'debug': {'modelKeys': info.get('modelKeys', []), 'variantKeys': info.get('variantKeys', []), 'via': info.get('via', '')},
+    }
+
+
+def model_current(tid):
+    require_ready()
+    cfg = client().call('conversationConfig', [tid], timeout=10) or {}
+    return {
+        'ok': True,
+        'model': cfg.get('model') or '',
+        'mode': cfg.get('mode') or '',
+        'thoughtLevel': cfg.get('thoughtLevel') or '',
+        'permissionMode': cfg.get('permissionMode') or '',
+        'switchable': True,
+    }
+
+
+def model_update(tid, model=None, thought_level=None, mode=None):
+    require_ready()
+    patch = {}
+    if model is not None and str(model).strip():
+        patch['model'] = str(model).strip()
+    if mode is not None and str(mode).strip():
+        patch['mode'] = str(mode).strip()
+    if thought_level is not None and str(thought_level).strip():
+        patch['thoughtLevel'] = str(thought_level).strip()
+    if not patch:
+        return {'ok': False, 'error': '缺少 model 或 mode'}
+    res = client().call('conversationSetConfig', [tid, patch], timeout=15) or {}
+    verified = True
+    if 'model' in patch and res.get('model') and res.get('model') != patch['model']:
+        verified = False
+    return {'ok': True, 'actual': res, 'verified': verified}
 
 
 def capture_files(tid, reply):

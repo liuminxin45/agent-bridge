@@ -28,9 +28,10 @@ CJS = HERE / "wb_bridge.cjs"
 
 READS = {'probe', 'sdkShape', 'protocolCapabilities', 'projectList', 'conversationList',
          'conversationGet', 'conversationArtifacts', 'getAppVersion', 'authStatus',
-         'conversationInspect', 'conversationConfig', 'conversationQueue'}
+         'conversationInspect', 'conversationConfig', 'conversationQueue', 'modelList'}
 WRITES = {'conversationCreate', 'conversationPrompt', 'conversationCancel', 'conversationMarkRead',
-          'conversationDeleteQueued', 'conversationSteer', 'conversationPause', 'conversationResume'}
+          'conversationDeleteQueued', 'conversationSteer', 'conversationPause', 'conversationResume',
+          'conversationSetConfig'}
 MAX_FRAME = 8 * 1024 * 1024
 
 _ROOT_REQUIRED = {'projectList', 'conversationList', 'conversationGet',
@@ -278,7 +279,7 @@ class Client:
         try:
             p.send({'token': cfg['token']})
             hello = p.receive(5)
-            if hello.get('ok') is not True or hello.get('bridgeVersion') != 4:
+            if hello.get('ok') is not True or hello.get('bridgeVersion') != 5:
                 raise WBError('unavailable')
             return p
         except BaseException:

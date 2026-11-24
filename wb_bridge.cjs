@@ -22,8 +22,9 @@ const SDK = {
   conversationMarkRead: ['conversations', 'markRead'],
   conversationArtifacts: ['conversations', 'artifacts', 'list'],
 };
-ALLOWED.push('conversationInspect', 'conversationConfig', 'conversationQueue',
-  'conversationDeleteQueued', 'conversationSteer', 'conversationPause', 'conversationResume');
+ALLOWED.push('conversationInspect', 'conversationConfig', 'conversationSetConfig',
+  'conversationQueue', 'conversationDeleteQueued', 'conversationSteer', 'conversationPause',
+  'conversationResume', 'modelList');
 ALLOWED.push('sdkShape', ...Object.keys(SDK));
 
 // Executed by executeJavaScript in the renderer; globalThis.wb is the native SDK.
@@ -66,6 +67,15 @@ function nativeInvoke(method, channel, args, path) {
     if (!c) throw Error('conversation_missing');
     if (method === 'conversationInspect') return { info: c.info, methods: Object.keys(c), queueMethods: Object.keys(c.queueManager || {}), configMethods: Object.keys(c.configManager || {}) };
     if (method === 'conversationConfig') return { mode: c.configManager.mode, model: c.configManager.model, permissionMode: c.configManager.permissionMode, thoughtLevel: c.configManager.thoughtLevel, useSandboxCLI: c.configManager.useSandboxCLI };
+    if (method === 'conversationSetConfig') {
+      const patch = args[1] || {};
+      const cm = c.configManager;
+      if (!cm) throw Error('method_unavailable');
+      if (patch.model && typeof cm.setModel === 'function') await cm.setModel(patch.model);
+      if (patch.mode && typeof cm.setMode === 'function') await cm.setMode(patch.mode);
+      if (patch.thoughtLevel && typeof cm.setThoughtLevel === 'function') await cm.setThoughtLevel(patch.thoughtLevel);
+      return { mode: cm.mode, model: cm.model, permissionMode: cm.permissionMode, thoughtLevel: cm.thoughtLevel, useSandboxCLI: cm.useSandboxCLI };
+    }
     if (method === 'conversationGet') return { info: c.info, history: await c.requestEntries({ byteLength: 3 * 1024 * 1024, resultScope: 'page', ...(args[1] ? { beforeRequestId: args[1] } : {}) }), queue: c.queueManager.items(), pending: await c.getPendingInfo() };
     if (method === 'conversationPrompt') { const r = await c.sendPrompt(args[1], args[2]); if (r?.errorCode) throw Error('native_send_rejected'); return { accepted: true }; }
     if (method === 'conversationCancel') {
@@ -80,6 +90,29 @@ function nativeInvoke(method, channel, args, path) {
     if (method === 'conversationPause') return await c.queueManager.pause();
     if (method === 'conversationResume') return await c.queueManager.resume();
     if (method === 'conversationArtifacts') return await c.fileManager.artifacts();
+  })();
+  if (method === 'modelList') return (async () => {
+    const wb = globalThis.wb || {};
+    const mns = wb.models || {};
+    const vns = wb.modelVariants || {};
+    const info = { modelKeys: Object.keys(mns), variantKeys: Object.keys(vns), raw: null, variantsRaw: null };
+    for (const k of ['list', 'getAll', 'getAvailableModels', 'getModels', 'all', 'items', 'models']) {
+      const fn = mns[k];
+      if (typeof fn === 'function') {
+        try { info.raw = await fn.call(mns); info.via = 'models.' + k; break; } catch (e) { info.err = String(e?.message || e); }
+      } else if (Array.isArray(fn)) {
+        info.raw = fn; info.via = 'models.' + k; break;
+      }
+    }
+    for (const k of ['list', 'getAll', 'all', 'items']) {
+      const fn = vns[k];
+      if (typeof fn === 'function') {
+        try { info.variantsRaw = await fn.call(vns); info.variantsVia = 'modelVariants.' + k; break; } catch (e) {}
+      } else if (Array.isArray(fn)) {
+        info.variantsRaw = fn; info.variantsVia = 'modelVariants.' + k; break;
+      }
+    }
+    return info;
   })();
   if (method === 'sdkShape') return { namespaces: Object.keys(globalThis.wb || {}), conversations: Object.keys(globalThis.wb?.conversations || {}), projects: Object.keys(globalThis.wb?.projects || {}), workspaces: Object.keys(globalThis.wb?.workspaces || {}) };
   if (path) { let object = globalThis.wb; for (const key of path.slice(0, -1)) object = object?.[key]; const fn = object?.[path.at(-1)]; if (typeof fn !== 'function') throw Error('method_unavailable'); return fn.apply(object, args); }
@@ -118,7 +151,7 @@ async function install(config) {
       while ((split = buffer.indexOf('\n')) >= 0) {
         const raw = buffer.slice(0, split); buffer = buffer.slice(split + 1); let q;
         try { q = JSON.parse(raw); } catch { socket.destroy(); return; }
-        if (!authenticated) { if (!equal(q.token)) { socket.destroy(); return; } authenticated = true; send({ ok: true, bridgeVersion: 4 }); continue; }
+        if (!authenticated) { if (!equal(q.token)) { socket.destroy(); return; } authenticated = true; send({ ok: true, bridgeVersion: 5 }); continue; }
         if (!q || typeof q.id !== 'string' || q.id.length > 100) { socket.destroy(); return; }
         invoke(q.method, q.args || []).then(result => send({ id: q.id, result: result ?? null })).catch(error => send({ id: q.id, error: /method_unavailable/.test(error.message) ? 'method_unavailable' : 'native_operation_failed' }));
       }

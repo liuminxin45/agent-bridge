@@ -655,7 +655,7 @@
       let j = null, lastErr = null;
       for (let attempt = 1; attempt <= 3; attempt++) {
         const ctl = new AbortController();
-        const to = setTimeout(() => ctl.abort(), 25000);
+        const to = setTimeout(() => ctl.abort(), 40000);
         try {
           j = await api(apiBase().send, {
             method: 'POST',
@@ -674,15 +674,30 @@
       }
       if (lastErr) throw lastErr;
       if (j.ok) {
+        const nextId = (j.id && j.id !== sendCur) ? j.id : sendCur;
+        if (nextId !== sendCur) {
+          pend.cid = nextId;
+          try { localStorage.removeItem(draftKey(sendCur)); } catch (e) {}
+          if (cur === sendCur) {
+            cur = nextId;
+            const a2aOn = document.getElementById('a2aPanel')?.classList.contains('on');
+            history.replaceState(
+              makeNavState(navDepth, a2aOn ? 'a2a' : '', !!(history.state && history.state.fromList)),
+              '',
+              buildHash(curTab, cur, curNode)
+            );
+          }
+          loadList({ tab: curTab, expandActive: true, silent: true });
+        }
         pend.done = true;
         pend.ts = Date.now();
-        if (cur === sendCur) renderMsgs();
+        if (cur === nextId) renderMsgs();
         toast('已发送');
-        const targetId = cur;
-        if (curTab === 'agy') {
+        const targetId = nextId;
+        if (cur === targetId && (curTab === 'agy' || curTab === 'codex' || curTab === 'workbuddy')) {
           curLive = 'running';
           updateStopAndLiveUI();
-          syncSseStream();
+          if (curTab === 'agy') syncSseStream();
         }
         setTimeout(() => { if (cur === targetId) loadConv(targetId, { silent: true }); }, 750);
         setTimeout(() => { if (cur === targetId) loadConv(targetId, { silent: true }); loadList({ silent: true }); }, 2400);
@@ -718,7 +733,7 @@
         const it = q[0];
         let j;
         const ctl = new AbortController();
-        const to = setTimeout(() => ctl.abort(), 25000);
+        const to = setTimeout(() => ctl.abort(), 40000);
         try {
           const r = await fetch(it.url, {
             method: 'POST',
@@ -737,8 +752,17 @@
         updateQueueBadge();
         const p = pendingMsgs.find((x) => x.mid === it.mid);
         if (j && j.ok) {
-          if (p) { p.done = true; p.queued = false; p.ts = Date.now(); }
-          if (cur === it.cid) { renderMsgs(); setTimeout(() => loadConv(it.cid, { silent: true }), 750); }
+          const nextId = (j.id && j.id !== it.cid) ? j.id : it.cid;
+          if (nextId !== it.cid && cur === it.cid) {
+            cur = nextId;
+            history.replaceState(
+              makeNavState(navDepth, '', !!(history.state && history.state.fromList)),
+              '',
+              buildHash(curTab, cur, curNode)
+            );
+          }
+          if (p) { p.cid = nextId; p.done = true; p.queued = false; p.ts = Date.now(); }
+          if (cur === nextId) { renderMsgs(); setTimeout(() => loadConv(nextId, { silent: true }), 750); }
           loadList({ silent: true });
         } else {
           pendingMsgs = pendingMsgs.filter((x) => x.mid !== it.mid);
@@ -752,21 +776,73 @@
     }
   };
 
-  // ---------- 9. Antigravity 模型 / 推理强度 / 模式切换 ----------
+  // ---------- 9. Antigravity & WorkBuddy 模型 / 推理强度 / 模式切换 ----------
   let agyModelCache = null;
+  let wbModelCache = null;
+  window._resetModelCaches = function () {
+    agyModelCache = null;
+    wbModelCache = null;
+  };
 
   const origLoadModelInfo = loadModelInfo;
   window.loadModelInfo = loadModelInfo = async function () {
     const modeSel = document.getElementById('modeSel');
-    if (curTab !== 'agy') {
-      if (modeSel) modeSel.style.display = 'none';
-      return origLoadModelInfo();
-    }
     const ctl = document.getElementById('modelCtl');
     const selM = document.getElementById('modelSel');
     const selE = document.getElementById('effortSel');
     const ro = document.getElementById('modelRo');
+    if (curTab === 'codex') {
+      if (modeSel) modeSel.style.display = 'none';
+      return origLoadModelInfo();
+    }
     if (!ctl || !cur) return;
+
+    if (curTab === 'workbuddy') {
+      ctl.classList.add('on');
+      if (selE) selE.style.display = 'none';
+      try {
+        if (!wbModelCache) {
+          const d = await api('/api/workbuddy/models');
+          if (d && d.ok) wbModelCache = d;
+        }
+      } catch (e) {}
+      const models = (wbModelCache && wbModelCache.models) || [];
+      const curInfo = await api('/api/workbuddy/model/current?id=' + encodeURIComponent(cur)).catch(() => ({}));
+      const cm = curInfo.model || (window._wbModel && window._wbModel[cur]) || '';
+      const cmd = curInfo.mode || '';
+      if (models.length || cm) {
+        if (ro) ro.style.display = 'none';
+        selM.style.display = '';
+        selM.innerHTML = models.map((m) => `<option value="${esc(m.id)}"${m.id === cm ? ' selected' : ''}>${esc(m.name || m.id)}</option>`).join('');
+        if (cm && !models.some((m) => m.id === cm)) {
+          selM.innerHTML = `<option value="${esc(cm)}" selected>${esc(cm)}</option>` + selM.innerHTML;
+        }
+        selM.disabled = !selM.options.length;
+      } else {
+        selM.style.display = 'none';
+        if (ro) {
+          ro.style.display = 'inline-flex';
+          ro.textContent = '模型：' + (cm || '默认');
+        }
+      }
+      if (modeSel) {
+        const baseModes = [
+          { id: 'craft', name: 'Craft' },
+          { id: 'ask', name: 'Ask' },
+          { id: 'plan', name: 'Plan' }
+        ];
+        if (cmd && !baseModes.some((x) => x.id === cmd)) baseModes.unshift({ id: cmd, name: cmd });
+        modeSel.style.display = cmd || models.length ? '' : 'none';
+        modeSel.innerHTML = baseModes.map((m) => `<option value="${esc(m.id)}"${m.id === cmd ? ' selected' : ''}>${esc(m.name)}</option>`).join('');
+      }
+      ctl.title = `WorkBuddy：${cm || '默认'}${cmd ? ' / ' + cmd : ''}`;
+      return;
+    }
+
+    if (curTab !== 'agy') {
+      if (modeSel) modeSel.style.display = 'none';
+      return origLoadModelInfo();
+    }
     ctl.classList.add('on');
     if (ro) ro.style.display = 'none';
     selM.style.display = '';
@@ -796,7 +872,7 @@
     const chosen = models.find((m) => m.id === (selM.value || cm));
     const efforts = (chosen && chosen.efforts) || [];
     selE.innerHTML = efforts.map((e) => `<option value="${esc(e.value)}"${e.value === ce ? ' selected' : ''}>${esc(e.value)}</option>`).join('');
-    if (ce && !efforts.some((e) => e.value === ce)) {
+    if (ce && efforts.length && !efforts.some((e) => e.value === ce)) {
       selE.innerHTML = `<option value="${esc(ce)}" selected>${esc(ce)}</option>` + selE.innerHTML;
     }
     selM.disabled = !models.length;
@@ -811,6 +887,10 @@
 
   const origOnModelChange = onModelChange;
   window.onModelChange = onModelChange = function () {
+    if (curTab === 'workbuddy') {
+      applyModelUpdate();
+      return;
+    }
     if (curTab !== 'agy') return origOnModelChange();
     const selE = document.getElementById('effortSel');
     const models = (agyModelCache && agyModelCache.models) || [];
@@ -824,18 +904,48 @@
   };
 
   window.onModeChange = function () {
-    if (curTab === 'agy') applyModelUpdate();
+    if (curTab === 'agy' || curTab === 'workbuddy') applyModelUpdate();
   };
 
   const origApplyModelUpdate = applyModelUpdate;
   window.applyModelUpdate = applyModelUpdate = async function () {
+    if (curTab === 'workbuddy') {
+      if (modelBusy || !cur) return;
+      modelBusy = true;
+      let revert = false;
+      try {
+        const selM = document.getElementById('modelSel');
+        const modeSel = document.getElementById('modeSel');
+        const model = selM && selM.style.display !== 'none' ? selM.value : '';
+        const mode = modeSel && modeSel.style.display !== 'none' ? modeSel.value : '';
+        const j = await api('/api/workbuddy/model/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: cur, model, mode })
+        });
+        if (j && j.ok) {
+          toast(j.verified === false ? '已提交切换，将在下条消息生效' : 'WorkBuddy 设置已更新');
+        } else {
+          toast('切换失败：' + ((j && j.error) || '未知错误'));
+          revert = true;
+        }
+      } catch (e) {
+        toast('切换失败：网络异常');
+        revert = true;
+      } finally {
+        modelBusy = false;
+        if (revert) loadModelInfo();
+      }
+      return;
+    }
     if (curTab !== 'agy') return origApplyModelUpdate();
     if (modelBusy || !cur) return;
     modelBusy = true;
     let revert = false;
     try {
+      const selE = document.getElementById('effortSel');
       const model = document.getElementById('modelSel').value;
-      const effort = document.getElementById('effortSel').value;
+      const effort = (selE && selE.style.display !== 'none' && !selE.disabled) ? selE.value : '';
       const mode = document.getElementById('modeSel').value;
       const j = await api('/api/model/update', {
         method: 'POST',
@@ -1086,10 +1196,12 @@
     }
     const projs = (tabCache[agent] && tabCache[agent].projects) || [];
     const selP = document.getElementById('ncProj');
+    const inp = document.getElementById('ncCwd');
+    if (inp) inp.value = '';
     selP.innerHTML = (projs.length ? '' : '<option value="">（无已有项目，请填下方目录）</option>') +
       projs.map((p) => {
         let ws = cleanWsPath(p.workspace || p.path || '');
-        if (!ws && p.roots && p.roots[0]) ws = p.roots[0].path || '';
+        if (!ws && p.roots && p.roots[0]) ws = cleanWsPath(p.roots[0].path || '');
         return `<option value="${esc(p.id)}" data-ws="${esc(ws)}">${esc(p.name || p.id)}</option>`;
       }).join('') +
       (agent !== 'workbuddy' ? '<option value="__custom__">自定义工作区路径…</option>' : '');
@@ -1098,9 +1210,15 @@
   window.onNewChatProjChange = function () {
     const selP = document.getElementById('ncProj');
     const o = selP.options[selP.selectedIndex];
-    const ws = (o && o.dataset && o.dataset.ws) || '';
     const inp = document.getElementById('ncCwd');
-    if (inp && ws) inp.value = ws;
+    if (!inp) return;
+    if (o && o.value === '__custom__') {
+      inp.value = '';
+      inp.focus();
+      return;
+    }
+    const ws = (o && o.dataset && o.dataset.ws) || '';
+    if (ws) inp.value = ws;
   };
   window.submitNewChat = async function () {
     const agent = document.getElementById('ncAgent').value;
@@ -1117,9 +1235,32 @@
       if (j && j.ok && j.id) {
         closeModal('newChatModal');
         toast('已创建新会话');
-        if (curTab !== agent) switchTab(agent);
+        if (curTab !== agent) {
+          closeSse();
+          curTab = agent;
+          document.querySelectorAll('.agent-tab').forEach((x) => x.classList.remove('active'));
+          const tabEl = document.getElementById('tab-' + curTab);
+          if (tabEl) tabEl.classList.add('active');
+          loadQuota();
+        }
+        const wasEmpty = !cur;
+        if (wasEmpty) {
+          const sl = document.getElementById('sideList');
+          if (sl) savedSideScroll = sl.scrollTop;
+        }
+        cur = j.id;
+        curLive = 'idle';
+        curSubagents = [];
+        msgData = [];
+        msgCount = 10;
+        fetchLimit = 10;
+        msgSignature = '';
         await loadList({ tab: agent, expandActive: true });
-        selectSession(j.id);
+        ensureActiveGroupExpanded();
+        renderGroups();
+        pushNavState(buildHash(curTab, j.id, curNode), '', wasEmpty);
+        syncLayoutState();
+        await loadConv(j.id);
       } else {
         toast('创建失败：' + ((j && j.error) || '未知错误'));
       }
@@ -1351,13 +1492,18 @@
     const selE = document.getElementById('effortSel');
     const selMd = document.getElementById('modeSel');
     let modelHtml = '';
-    if (curTab === 'agy' || curTab === 'codex') {
-      modelHtml = `<div style="margin:8px 0 12px;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--bg-sidebar)">` +
-        `<div style="font-size:12px;font-weight:700;margin-bottom:6px;color:var(--ink-muted)">模型与模式</div>` +
-        `<select id="msModel" style="width:100%;height:38px;margin-bottom:6px;border-radius:8px;border:1px solid var(--line);background:var(--bg-surface);color:var(--ink);padding:0 8px">${selM ? selM.innerHTML : ''}</select>` +
-        (selE && selE.options.length ? `<select id="msEffort" style="width:100%;height:38px;margin-bottom:6px;border-radius:8px;border:1px solid var(--line);background:var(--bg-surface);color:var(--ink);padding:0 8px">${selE.innerHTML}</select>` : '') +
-        (curTab === 'agy' && selMd ? `<select id="msMode" style="width:100%;height:38px;border-radius:8px;border:1px solid var(--line);background:var(--bg-surface);color:var(--ink);padding:0 8px">${selMd.innerHTML}</select>` : '') +
-        `<button type="button" class="ab-btn-primary" style="width:100%;margin-top:8px" onclick="applyMobileModelSheet()">应用设置</button></div>`;
+    if (curTab === 'agy' || curTab === 'codex' || curTab === 'workbuddy') {
+      const hasM = selM && selM.style.display !== 'none' && selM.options.length;
+      const hasE = selE && selE.style.display !== 'none' && selE.options.length;
+      const hasMd = (curTab === 'agy' || curTab === 'workbuddy') && selMd && selMd.style.display !== 'none' && selMd.options.length;
+      if (hasM || hasMd) {
+        modelHtml = `<div style="margin:8px 0 12px;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--bg-sidebar)">` +
+          `<div style="font-size:12px;font-weight:700;margin-bottom:6px;color:var(--ink-muted)">模型与模式</div>` +
+          (hasM ? `<select id="msModel" style="width:100%;height:38px;margin-bottom:6px;border-radius:8px;border:1px solid var(--line);background:var(--bg-surface);color:var(--ink);padding:0 8px">${selM.innerHTML}</select>` : '') +
+          (hasE ? `<select id="msEffort" style="width:100%;height:38px;margin-bottom:6px;border-radius:8px;border:1px solid var(--line);background:var(--bg-surface);color:var(--ink);padding:0 8px">${selE.innerHTML}</select>` : '') +
+          (hasMd ? `<select id="msMode" style="width:100%;height:38px;border-radius:8px;border:1px solid var(--line);background:var(--bg-surface);color:var(--ink);padding:0 8px">${selMd.innerHTML}</select>` : '') +
+          `<button type="button" class="ab-btn-primary" style="width:100%;margin-top:8px" onclick="applyMobileModelSheet()">应用设置</button></div>`;
+      }
     }
     body.innerHTML =
       `<div class="ab-sheet-grip"></div>` +

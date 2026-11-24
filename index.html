@@ -1637,7 +1637,9 @@
         transcript: id => '/api/workbuddy/transcript/' + encodeURIComponent(id) + '?limit=' + fetchLimit,
         send: '/api/workbuddy/send',
         stop: '/api/workbuddy/stop',
-        create: '/api/workbuddy/create'
+        create: '/api/workbuddy/create',
+        models: '/api/workbuddy/models',
+        modelUpdate: '/api/workbuddy/model/update'
       }
     };
 
@@ -1707,8 +1709,16 @@
 
     function cleanWsPath(ws) {
       if (!ws) return '';
-      try { ws = decodeURIComponent(ws); } catch (e) {}
-      return ws.replace(/^\/([a-zA-Z]:\/)/, '$1');
+      let s = String(ws).trim();
+      if (s.startsWith('[') && s.endsWith(']')) {
+        try {
+          const arr = JSON.parse(s);
+          if (Array.isArray(arr) && arr[0]) s = String(arr[0]);
+        } catch (e) {}
+      }
+      s = s.replace(/^file:\/\//i, '');
+      try { s = decodeURIComponent(s); } catch (e) {}
+      return s.replace(/^\/([a-zA-Z]:\/)/, '$1');
     }
 
     let toastTimer = null;
@@ -1740,6 +1750,8 @@
         if (prevNode !== 'local') {
           localStorage.setItem('bridge_node', 'local');
           tabCache.agy = tabCache.codex = tabCache.workbuddy = null;
+      modelCache = null;
+      if (window._resetModelCaches) window._resetModelCaches();
           const a2aOn = document.getElementById('a2aPanel').classList.contains('on');
           history.replaceState(
             makeNavState(navDepth, a2aOn ? 'a2a' : '', !!(history.state && history.state.fromList)),
@@ -1754,6 +1766,8 @@
         curNode = 'local';
         localStorage.setItem('bridge_node', 'local');
         tabCache.agy = tabCache.codex = tabCache.workbuddy = null;
+      modelCache = null;
+      if (window._resetModelCaches) window._resetModelCaches();
         const a2aOn = document.getElementById('a2aPanel').classList.contains('on');
         history.replaceState(
           makeNavState(navDepth, a2aOn ? 'a2a' : '', !!(history.state && history.state.fromList)),
@@ -1770,6 +1784,8 @@
       curNode = id;
       localStorage.setItem('bridge_node', id);
       tabCache.agy = tabCache.codex = tabCache.workbuddy = null;
+      modelCache = null;
+      if (window._resetModelCaches) window._resetModelCaches();
       groupState.agy = {}; groupState.codex = {}; groupState.workbuddy = {};
       groupLimits.agy = {}; groupLimits.codex = {}; groupLimits.workbuddy = {};
       cur = ''; curLive = ''; curSubagents = []; msgCount = 10; fetchLimit = 10; msgSignature = ''; window._qTs = 0;
@@ -2219,6 +2235,7 @@
       selE.innerHTML = efforts.map(e => `<option value="${esc(e.value)}"${e.value === ce ? ' selected' : ''}>${esc(e.value)}</option>`).join('');
       if (ce && !efforts.some(e => e.value === ce)) selE.innerHTML = `<option value="${esc(ce)}" selected>${esc(ce)}</option>` + selE.innerHTML;
       selM.disabled = !models.length; selE.disabled = !efforts.length;
+      selE.style.display = efforts.length ? '' : 'none';
       ctl.title = '当前会话：' + (cm || '?') + ' / ' + (ce || '?');
     }
 
@@ -2226,8 +2243,11 @@
       const selE = document.getElementById('effortSel');
       const chosen = (modelCache || []).find(m => m.id === document.getElementById('modelSel').value);
       const ce = selE.value;
-      selE.innerHTML = ((chosen && chosen.efforts) || []).map(e =>
+      const efforts = (chosen && chosen.efforts) || [];
+      selE.innerHTML = efforts.map(e =>
         `<option value="${esc(e.value)}"${e.value === ce ? ' selected' : ''}>${esc(e.value)}</option>`).join('');
+      selE.disabled = !efforts.length;
+      selE.style.display = efforts.length ? '' : 'none';
       applyModelUpdate();
     }
     function onEffortChange() { applyModelUpdate(); }
@@ -2661,6 +2681,8 @@
         const sel = document.getElementById('nodeSel');
         if (sel && Array.from(sel.options).some(o => o.value === curNode)) sel.value = curNode;
         tabCache.agy = tabCache.codex = tabCache.workbuddy = null;
+      modelCache = null;
+      if (window._resetModelCaches) window._resetModelCaches();
         groupState.agy = {}; groupState.codex = {}; groupState.workbuddy = {};
         groupLimits.agy = {}; groupLimits.codex = {}; groupLimits.workbuddy = {};
         window._qTs = 0;

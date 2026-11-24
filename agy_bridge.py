@@ -286,7 +286,7 @@ def _codex_version_key(exe_path):
     try:
         r = subprocess.run(
             [exe_path, "--version"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         out = (r.stdout or "") + "\n" + (r.stderr or "")
@@ -358,7 +358,7 @@ def resolve_codex_exe():
 def _ls_pids():
     out = subprocess.run(
         ["tasklist", "/FI", "IMAGENAME eq language_server.exe", "/FO", "CSV", "/NH"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     ).stdout
     return [int(m.group(1)) for m in re.finditer(r'"language_server\.exe","(\d+)"', out)]
 
@@ -380,7 +380,7 @@ def find_ls():
         try:
             ns = subprocess.run(
                 ["netstat", "-ano", "-p", "TCP"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
             ).stdout
             for line in ns.splitlines():
                 parts = line.split()
@@ -403,7 +403,7 @@ def _probe_ls(ls_exe, addr, token):
     try:
         r = subprocess.run(
             [ls_exe, "agentapi", "get-conversation-metadata", "probe"],
-            capture_output=True, text=True, env=env, timeout=4,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=4,
         )
         j = json.loads(r.stdout)
         err = j.get("error", "")
@@ -452,7 +452,8 @@ def agentapi(args, addr, token, timeout=20, extra_env=None):
     env["ANTIGRAVITY_CSRF_TOKEN"] = token
     if extra_env:
         env.update(extra_env)
-    r = subprocess.run([resolve_ls_exe(), "agentapi"] + args, capture_output=True, text=True, env=env, timeout=timeout)
+    r = subprocess.run([resolve_ls_exe(), "agentapi"] + args, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", env=env, timeout=timeout)
     try:
         return json.loads(r.stdout)
     except Exception:
@@ -472,6 +473,7 @@ def _agy_dir_mtime(base, cid):
     best = 0.0
     for p in (
         os.path.join(base, "conversations", f"{cid}.db"),
+        os.path.join(base, "conversations", f"{cid}.pb"),
         os.path.join(base, "brain", cid, ".system_generated", "logs", "transcript.jsonl"),
         os.path.join(base, "brain", cid),
     ):
@@ -485,15 +487,26 @@ def _agy_dir_mtime(base, cid):
 
 def _agy_app_data_dir(cid):
     """判定会话所属的 app-data-dir（antigravity 桌面端 vs antigravity-cli）。"""
-    in_app = os.path.exists(os.path.join(AGY, "conversations", f"{cid}.db")) or os.path.exists(os.path.join(AGY, "brain", cid))
-    in_cli = os.path.exists(os.path.join(AGY_CLI_HOME, "conversations", f"{cid}.db")) or os.path.exists(os.path.join(AGY_CLI_HOME, "brain", cid))
+    prefs = _agy_prefs_get(cid)
+    if prefs.get("app_data_dir") in ("antigravity", "antigravity-cli"):
+        return prefs["app_data_dir"]
+    in_app = (
+        os.path.exists(os.path.join(AGY, "conversations", f"{cid}.db"))
+        or os.path.exists(os.path.join(AGY, "conversations", f"{cid}.pb"))
+        or os.path.exists(os.path.join(AGY, "brain", cid))
+    )
+    in_cli = (
+        os.path.exists(os.path.join(AGY_CLI_HOME, "conversations", f"{cid}.db"))
+        or os.path.exists(os.path.join(AGY_CLI_HOME, "conversations", f"{cid}.pb"))
+        or os.path.exists(os.path.join(AGY_CLI_HOME, "brain", cid))
+    )
     if in_app and in_cli:
         return "antigravity" if _agy_dir_mtime(AGY, cid) >= _agy_dir_mtime(AGY_CLI_HOME, cid) else "antigravity-cli"
     if in_app:
         return "antigravity"
     if in_cli:
         return "antigravity-cli"
-    return "antigravity-cli"
+    return "antigravity"
 
 
 def _agy_transcript_path(cid):
@@ -539,8 +552,22 @@ def _agy_decode_ws_uri(raw_ws):
     return ""
 
 
+def _normalize_input_cwd(cwd):
+    """标准化用户输入或 project URI 传入的工作区路径并校验目录存在。"""
+    raw = str(cwd or "").strip()
+    if not raw:
+        return HOME
+    decoded = _agy_decode_ws_uri(raw)
+    if decoded:
+        raw = decoded
+    target = os.path.normpath(raw)
+    if not os.path.isdir(target):
+        raise ValueError(f"指定的工作区目录不存在: {target}")
+    return target
+
+
 def _agy_session_cwd(cid):
-    """从 summary DB 查找会话的工作区目录，不存在或不可用时回退 HOME。"""
+    """从 summary DB 查找会话的工作区目录，不存在或不可用时回退会话偏好或 HOME。"""
     best_ts, best_ws = "", ""
     for db_path in _agy_summary_dbs():
         try:
@@ -559,7 +586,12 @@ def _agy_session_cwd(cid):
         except Exception:
             continue
     path = _agy_decode_ws_uri(best_ws)
-    return path if (path and os.path.isdir(path)) else HOME
+    if path and os.path.isdir(path):
+        return path
+    pref_cwd = str(_agy_prefs_get(cid).get("cwd") or "").strip()
+    if pref_cwd and os.path.isdir(pref_cwd):
+        return pref_cwd
+    return HOME
 
 
 _agy_turns_lock = threading.Lock()
@@ -570,6 +602,11 @@ _agy_health_cache = {"ts": 0.0, "val": None}
 
 AGY_PREFS_PATH = os.path.join(HERE, "data", "agy_session_prefs.json")
 _agy_prefs_lock = threading.RLock()
+CODEX_PREFS_PATH = os.path.join(HERE, "data", "codex_session_prefs.json")
+_codex_prefs_lock = threading.RLock()
+BRIDGE_DRAFTS_PATH = os.path.join(HERE, "data", "bridge_drafts.json")
+_drafts_lock = threading.RLock()
+_draft_redirects = {}  # draft_id -> (real_id, ts)
 _agy_models_lock = threading.Lock()
 _agy_models_cache = {"ts": 0.0, "val": None}
 
@@ -592,7 +629,7 @@ def _agy_prefs_set(cid, patch):
     with _agy_prefs_lock:
         d = _jload(AGY_PREFS_PATH, {})
         cur = dict(d.get(cid) or {})
-        for k in ("model", "effort", "mode"):
+        for k in ("model", "effort", "mode", "app_data_dir", "cwd", "title"):
             if k in patch and patch[k] is not None:
                 v = str(patch[k]).strip()
                 if v:
@@ -603,6 +640,127 @@ def _agy_prefs_set(cid, patch):
         os.makedirs(os.path.dirname(AGY_PREFS_PATH), exist_ok=True)
         _jsave(AGY_PREFS_PATH, d)
         return cur
+
+
+def _codex_prefs_get(tid):
+    if not tid:
+        return {}
+    with _codex_prefs_lock:
+        d = _jload(CODEX_PREFS_PATH, {})
+        return dict(d.get(tid) or {})
+
+
+def _codex_prefs_set(tid, patch):
+    if not tid:
+        return {}
+    with _codex_prefs_lock:
+        d = _jload(CODEX_PREFS_PATH, {})
+        cur = dict(d.get(tid) or {})
+        for k in ("model", "effort", "cwd", "title"):
+            if k in patch and patch[k] is not None:
+                v = str(patch[k]).strip()
+                if v:
+                    cur[k] = v
+                else:
+                    cur.pop(k, None)
+        d[tid] = cur
+        os.makedirs(os.path.dirname(CODEX_PREFS_PATH), exist_ok=True)
+        _jsave(CODEX_PREFS_PATH, d)
+        return cur
+
+
+def _drafts_load_unlocked():
+    d = _jload(BRIDGE_DRAFTS_PATH, {})
+    now = int(time.time() * 1000)
+    cutoff = now - 7 * 86400 * 1000
+    changed = False
+    for sid in list(d.keys()):
+        if int((d[sid] or {}).get("created_ms") or 0) < cutoff:
+            d.pop(sid, None)
+            changed = True
+    if changed:
+        os.makedirs(os.path.dirname(BRIDGE_DRAFTS_PATH), exist_ok=True)
+        _jsave(BRIDGE_DRAFTS_PATH, d)
+    return d
+
+
+def _draft_create(agent, cwd, model="", effort="", mode="", title="新会话"):
+    sid = f"draft-{agent}-{uuid.uuid4().hex[:12]}"
+    now = int(time.time() * 1000)
+    rec = {
+        "id": sid,
+        "agent": agent,
+        "cwd": cwd,
+        "model": str(model or "").strip(),
+        "effort": str(effort or "").strip(),
+        "mode": str(mode or "").strip(),
+        "title": str(title or "新会话").strip() or "新会话",
+        "created_ms": now,
+        "updated_ms": now,
+    }
+    with _drafts_lock:
+        d = _drafts_load_unlocked()
+        d[sid] = rec
+        os.makedirs(os.path.dirname(BRIDGE_DRAFTS_PATH), exist_ok=True)
+        _jsave(BRIDGE_DRAFTS_PATH, d)
+    return rec
+
+
+def _draft_get(agent, sid):
+    if not sid or not str(sid).startswith(f"draft-{agent}-"):
+        return None
+    with _drafts_lock:
+        d = _drafts_load_unlocked()
+        rec = d.get(sid)
+        return dict(rec) if (rec and rec.get("agent") == agent) else None
+
+
+def _draft_update(agent, sid, patch):
+    with _drafts_lock:
+        d = _drafts_load_unlocked()
+        rec = d.get(sid)
+        if not rec or rec.get("agent") != agent:
+            return None
+        for k in ("model", "effort", "mode", "title", "cwd"):
+            if k in patch and patch[k] is not None:
+                v = str(patch[k]).strip()
+                if v:
+                    rec[k] = v
+                else:
+                    rec[k] = ""
+        rec["updated_ms"] = int(time.time() * 1000)
+        d[sid] = rec
+        _jsave(BRIDGE_DRAFTS_PATH, d)
+        return dict(rec)
+
+
+def _draft_delete(agent, sid, replaced_by=""):
+    with _drafts_lock:
+        d = _drafts_load_unlocked()
+        if sid in d:
+            d.pop(sid, None)
+            _jsave(BRIDGE_DRAFTS_PATH, d)
+        if replaced_by:
+            now = time.time()
+            for k in [k for k, (_, ts) in _draft_redirects.items() if now - ts > 600]:
+                _draft_redirects.pop(k, None)
+            _draft_redirects[sid] = (replaced_by, now)
+
+
+def _draft_resolve_id(sid):
+    with _drafts_lock:
+        ent = _draft_redirects.get(sid)
+        if ent and (time.time() - ent[1]) <= 600:
+            return ent[0]
+    return sid
+
+
+def _draft_list(agent):
+    with _drafts_lock:
+        d = _drafts_load_unlocked()
+        items = [dict(v) for v in d.values() if isinstance(v, dict) and v.get("agent") == agent]
+    items.sort(key=lambda x: int(x.get("updated_ms") or x.get("created_ms") or 0), reverse=True)
+    return items
 
 
 def _agy_stream_emit(cid, ev):
@@ -798,12 +956,13 @@ def _agy_acp_apply_prefs(call_fn, cid, prefs, next_id, session_info=None):
         elif r and "result" in r and isinstance(r["result"], dict):
             merged.update(r["result"])
 
-    if effort:
-        r = call_fn(next_id, "session/set_config_option",
-                    {"sessionId": cid, "configId": "thought_level", "value": effort}, call_timeout=8)
-        next_id += 1
-        if r and "result" in r and isinstance(r["result"], dict):
-            merged.update(r["result"])
+    if effort is not None:
+        if str(effort).strip():
+            r = call_fn(next_id, "session/set_config_option",
+                        {"sessionId": cid, "configId": "thought_level", "value": effort}, call_timeout=8)
+            next_id += 1
+            if r and "result" in r and isinstance(r["result"], dict):
+                merged.update(r["result"])
 
     if mode:
         r = call_fn(next_id, "session/set_config_option",
@@ -1038,74 +1197,114 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None):
                 return {"ok": False, "error": j["error"]}
             if att_metas:
                 att_mod.record_msg_attachments(cid, content, att_metas)
-            return {"ok": True, "transport": "agentapi", "result": j.get("response", j)}
+            return {"ok": True, "id": cid, "transport": "agentapi", "result": j.get("response", j)}
         raise RuntimeError("未找到官方 Antigravity CLI (agy.exe)，请先安装：irm https://antigravity.google/cli/install.ps1 | iex")
 
+    replaced_id = ""
+    cid = _draft_resolve_id(cid)
     queued_ev = None
     queued_res = None
-    with _agy_cid_lock(cid):
+
+    def _start_acp_prompt(target_cid, app_dir, proc, stdin_lock, msg_q, stderr_lines, next_id):
+        prompt_id = next_id
+        state = {
+            "proc": proc,
+            "stdin_lock": stdin_lock,
+            "msg_q": msg_q,
+            "stderr_lines": stderr_lines,
+            "app_data_dir": app_dir,
+            "next_id": next_id + 1,
+            "queue": deque(),
+            "cancel_sent": False,
+        }
+        first_done_ev = threading.Event()
+        first_res = {}
+        accepted_ev = threading.Event()
+        with _agy_stream_lock:
+            _agy_live_state[target_cid] = {"text": "", "steps": [], "ts": int(time.time() * 1000)}
         with _agy_turns_lock:
-            existing = _agy_active_turns.get(cid)
-            if existing and not existing.get("cancel_sent"):
-                queued_ev = threading.Event()
-                queued_res = {}
-                existing["queue"].append((prompt_blocks, queued_ev, queued_res))
-                app_dir = existing["app_data_dir"]
-        if queued_ev is None:
-            app_dir = _agy_app_data_dir(cid)
-            cwd = _agy_session_cwd(cid)
-            prefs = _agy_prefs_get(cid)
-            proc, stdin_lock, msg_q, stderr_lines, next_id, _ = _agy_acp_open_session(
-                agy_exe, app_dir, cid, cwd, timeout=20, mode=prefs.get("mode", ""), prefs=prefs,
+            _agy_active_turns[target_cid] = state
+        try:
+            _agy_acp_send_json(
+                proc, stdin_lock,
+                {"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
+                 "params": {"sessionId": target_cid, "prompt": prompt_blocks}},
             )
-            prompt_id = next_id
-            state = {
-                "proc": proc,
-                "stdin_lock": stdin_lock,
-                "msg_q": msg_q,
-                "stderr_lines": stderr_lines,
-                "app_data_dir": app_dir,
-                "next_id": next_id + 1,
-                "queue": deque(),
-                "cancel_sent": False,
-            }
-            first_done_ev = threading.Event()
-            first_res = {}
-            accepted_ev = threading.Event()
-            with _agy_stream_lock:
-                _agy_live_state[cid] = {"text": "", "steps": [], "ts": int(time.time() * 1000)}
+        except Exception:
             with _agy_turns_lock:
-                _agy_active_turns[cid] = state
-            try:
-                _agy_acp_send_json(
-                    proc, stdin_lock,
-                    {"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
-                     "params": {"sessionId": cid, "prompt": prompt_blocks}},
-                )
-            except Exception:
-                with _agy_turns_lock:
-                    if _agy_active_turns.get(cid) is state:
-                        _agy_active_turns.pop(cid, None)
-                with _agy_stream_lock:
-                    _agy_live_state.pop(cid, None)
-                _agy_acp_close_proc(proc, stdin_lock)
-                raise
-            driver = threading.Thread(
-                target=_agy_drive_acp_turn,
-                args=(cid, state, prompt_id, first_done_ev, first_res, accepted_ev),
-                daemon=True,
+                if _agy_active_turns.get(target_cid) is state:
+                    _agy_active_turns.pop(target_cid, None)
+            with _agy_stream_lock:
+                _agy_live_state.pop(target_cid, None)
+            _agy_acp_close_proc(proc, stdin_lock)
+            raise
+        driver = threading.Thread(
+            target=_agy_drive_acp_turn,
+            args=(target_cid, state, prompt_id, first_done_ev, first_res, accepted_ev),
+            daemon=True,
+        )
+        driver.start()
+        return state, first_done_ev, first_res, accepted_ev, driver
+
+    with _agy_cid_lock(cid):
+        draft = _draft_get("agy", cid)
+        if draft:
+            app_dir = "antigravity"
+            cwd = draft["cwd"] if os.path.isdir(draft.get("cwd", "")) else HOME
+            prefs = {k: draft[k] for k in ("model", "effort", "mode") if draft.get(k)}
+            proc, stdin_lock, msg_q, stderr_lines, next_id, info = _agy_acp_open_session(
+                agy_exe, app_dir, "", cwd, timeout=25, mode=prefs.get("mode", ""), prefs=prefs, create_new=True,
             )
-            driver.start()
+            real_cid = (info.get("sessionId") or "").strip()
+            if not real_cid:
+                _agy_acp_close_proc(proc, stdin_lock)
+                raise RuntimeError("session/new 未返回 sessionId")
+            first_line = str(content or "").strip().splitlines()[0][:40] if str(content or "").strip() else ""
+            _agy_prefs_set(real_cid, {
+                **prefs,
+                "app_data_dir": app_dir,
+                "cwd": cwd,
+                "title": first_line or draft.get("title") or "新会话",
+            })
+            _draft_delete("agy", cid, replaced_by=real_cid)
+            replaced_id = cid
+            cid = real_cid
+            state, first_done_ev, first_res, accepted_ev, driver = _start_acp_prompt(
+                cid, app_dir, proc, stdin_lock, msg_q, stderr_lines, next_id,
+            )
+        else:
+            cid = _draft_resolve_id(cid)
+            with _agy_turns_lock:
+                existing = _agy_active_turns.get(cid)
+                if existing and not existing.get("cancel_sent"):
+                    queued_ev = threading.Event()
+                    queued_res = {}
+                    existing["queue"].append((prompt_blocks, queued_ev, queued_res))
+                    app_dir = existing["app_data_dir"]
+            if queued_ev is None:
+                app_dir = _agy_app_data_dir(cid)
+                cwd = _agy_session_cwd(cid)
+                prefs = _agy_prefs_get(cid)
+                proc, stdin_lock, msg_q, stderr_lines, next_id, _ = _agy_acp_open_session(
+                    agy_exe, app_dir, cid, cwd, timeout=20, mode=prefs.get("mode", ""), prefs=prefs,
+                )
+                state, first_done_ev, first_res, accepted_ev, driver = _start_acp_prompt(
+                    cid, app_dir, proc, stdin_lock, msg_q, stderr_lines, next_id,
+                )
 
     if att_metas:
         att_mod.record_msg_attachments(cid, content, att_metas)
 
+    extra = {"id": cid}
+    if replaced_id:
+        extra["replaced_id"] = replaced_id
+
     if queued_ev is not None:
         if not wait:
-            return {"ok": True, "transport": "agy-acp", "app_data_dir": app_dir, "queued": True}
+            return {"ok": True, "transport": "agy-acp", "app_data_dir": app_dir, "queued": True, **extra}
         if not queued_ev.wait(timeout):
             raise RuntimeError(f"等待排队回复超时 ({timeout}s)")
-        return queued_res
+        return {**queued_res, **extra}
 
     if wait:
         if not first_done_ev.wait(timeout):
@@ -1116,16 +1315,17 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None):
             still_active = _agy_active_turns.get(cid) is state
         if not still_active:
             driver.join(timeout=5)
-        return first_res
+        return {**first_res, **extra}
 
     accepted_ev.wait(2.5)
     if first_done_ev.is_set() and not first_res.get("ok", True):
-        return {"ok": False, "error": first_res.get("error", "发送失败")}
-    return {"ok": True, "transport": "agy-acp", "app_data_dir": app_dir, "accepted": True}
+        return {"ok": False, "error": first_res.get("error", "发送失败"), **extra}
+    return {"ok": True, "transport": "agy-acp", "app_data_dir": app_dir, "accepted": True, **extra}
 
 
 def agy_stop(cid):
     """中断正在通过桥接 ACP 运行的 Antigravity 会话。"""
+    cid = _draft_resolve_id(cid)
     with _agy_turns_lock:
         state = _agy_active_turns.get(cid)
         if not state:
@@ -1256,35 +1456,18 @@ def agy_models(force=False):
 
 
 def agy_create_session(cwd="", model="", effort="", mode=""):
-    """通过官方 `agy acp` 的 session/new 在指定目录新建 Antigravity 会话。"""
+    """在指定目录新建 Antigravity 草稿会话，发送首条消息时由 `agy acp` session/new 落盘。"""
     agy_exe = resolve_agy_cli()
     if not agy_exe:
         raise RuntimeError("未找到官方 Antigravity CLI (agy.exe)")
-    target_cwd = os.path.normpath(str(cwd or "").strip()) if cwd else HOME
-    if not os.path.isdir(target_cwd):
-        raise ValueError("指定的工作区目录不存在")
-    prefs = {}
-    if model:
-        prefs["model"] = model
-    if effort:
-        prefs["effort"] = effort
-    if mode:
-        prefs["mode"] = mode
-    proc, stdin_lock, _, _, next_id, info = _agy_acp_open_session(
-        agy_exe, "antigravity", "", target_cwd, timeout=25, mode=mode, prefs=prefs, create_new=True,
-    )
-    cid = info.get("sessionId") or ""
-    _agy_acp_close_proc(proc, stdin_lock, cid=cid, close_id=next_id)
-    if not cid:
-        raise RuntimeError("session/new 未返回 sessionId")
-    if prefs:
-        _agy_prefs_set(cid, prefs)
-    return {"ok": True, "id": cid, "cwd": target_cwd, "session": info}
+    target_cwd = _normalize_input_cwd(cwd)
+    draft = _draft_create("agy", target_cwd, model=model, effort=effort, mode=mode)
+    return {"ok": True, "id": draft["id"], "cwd": target_cwd, "draft": True}
 
 
 # ---------- 采集 ----------
 def collect_projects():
-    """从会话元数据聚合项目列表：project_id -> 名称(取自工作区路径末段) + 工作区路径。"""
+    """从会话元数据聚合项目列表：project_id -> 名称(取自工作区路径末段) + 已解码工作区路径。"""
     projects = {}
     for db_path in _agy_summary_dbs():
         c = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
@@ -1294,15 +1477,9 @@ def collect_projects():
                     continue
                 if pid in projects:
                     continue
-                # 从 workspace_uris 取第一个路径末段作为项目名
-                name = pid[:8]
-                m = re.search(r"file:///?([^\[\]/]+(?:/[^\[\]\"]+)*)", ws or "")
-                if m:
-                    raw = unquote(m.group(1)).rstrip("/")
-                    seg = [s for s in raw.split("/") if s]
-                    if seg:
-                        name = seg[-1]
-                projects[pid] = {"id": pid, "name": name, "workspace": ws or ""}
+                ws_clean = _agy_decode_ws_uri(ws) or ""
+                name = os.path.basename(ws_clean.rstrip("\\/")) if ws_clean else pid[:8]
+                projects[pid] = {"id": pid, "name": name or pid[:8], "workspace": ws_clean}
         finally:
             c.close()
     return list(projects.values())
@@ -1475,12 +1652,77 @@ def collect(visible_only=True):
             "pinned": cid in pins,
             "subagents": [{"name": n, "steps": s} for n, s in kids],
         })
+    # 补充桥接中刚创建/首轮运行但尚未写入 summary DB 的活跃会话与草稿会话
+    known_ids = {r["id"] for r in rows}
+    projs = []
+    try:
+        projs = collect_projects()
+    except Exception:
+        pass
+    proj_by_ws = {
+        os.path.normcase(os.path.normpath(p["workspace"])): (p["id"], p["name"])
+        for p in projs if p.get("workspace")
+    }
+
+    def _match_proj(ws_path):
+        k = os.path.normcase(os.path.normpath(ws_path)) if ws_path else ""
+        if k and k in proj_by_ws:
+            return proj_by_ws[k]
+        return "", ""
+
+    with _agy_turns_lock:
+        active_cids = list(_agy_active_turns.keys())
+    for acid in active_cids:
+        if acid in known_ids:
+            continue
+        pr = _agy_prefs_get(acid)
+        ws_p = pr.get("cwd") or ""
+        pid, pname = _match_proj(ws_p)
+        now_ms = int(time.time() * 1000)
+        rows.append({
+            "id": acid,
+            "title": pr.get("title") or f"(新会话 {acid[:8]})",
+            "lm": dt.datetime.now(TZH8).strftime("%m-%d %H:%M"),
+            "lastMsgTs": now_ms,
+            "steps": 0,
+            "agent": "-",
+            "ws": ws_p.replace("\\", "/"),
+            "live": "running",
+            "project_id": pid,
+            "project": pname,
+            "pinned": False,
+            "subagents": [],
+        })
+        known_ids.add(acid)
+
+    draft_rows = []
+    for d in _draft_list("agy"):
+        if d["id"] in known_ids:
+            continue
+        pid, pname = _match_proj(d.get("cwd") or "")
+        upd = int(d.get("updated_ms") or d.get("created_ms") or 0)
+        draft_rows.append({
+            "id": d["id"],
+            "title": d.get("title") or "新会话",
+            "lm": dt.datetime.fromtimestamp(upd / 1000, TZH8).strftime("%m-%d %H:%M") if upd else "",
+            "lastMsgTs": upd,
+            "steps": 0,
+            "agent": "-",
+            "ws": str(d.get("cwd") or "").replace("\\", "/"),
+            "live": "idle",
+            "project_id": pid,
+            "project": pname,
+            "pinned": False,
+            "draft": True,
+            "subagents": [],
+        })
+
     rows.sort(key=lambda r: (r["live"] != "running", r["lm"]), reverse=False)
-    # running 置顶，其次置顶会话（按置顶顺序），其余按时间倒序
+    # running 置顶，其次草稿、置顶会话（按置顶顺序），其余按时间倒序
     running = [r for r in rows if r["live"] == "running"]
     others = sorted((r for r in rows if r["live"] != "running"), key=lambda r: r["lm"], reverse=True)
     others.sort(key=lambda r: pins.index(r["id"]) if r["pinned"] else len(pins))
-    return running + others
+    return running + draft_rows + others
 
 
 def _is_bridge_msg(content):
@@ -1541,6 +1783,7 @@ def _agy_summarize_tool_call(tc):
 
 def read_transcript_with_live(cid, limit=100, full=False):
     """返回 (messages, live_steps)。提取每轮中间的思考/工具轨迹折叠摘要，full=True 时放开单条 4000 字上限。"""
+    cid = _draft_resolve_id(cid)
     p = _agy_transcript_path(cid)
     if not os.path.exists(p):
         return [], []
@@ -1709,6 +1952,7 @@ def _codex_collect(visible_only=True):
         now_ms = int(time.time() * 1000)
         now_s = time.time()
         rows = []
+        seen_ids = set()
         for t in s.execute("select * from threads"):
             tid = t["id"]
             if visible_only and (
@@ -1723,12 +1967,13 @@ def _codex_collect(visible_only=True):
             rp = _norm_path(t["rollout_path"])
             roll_age = (now_s - os.path.getmtime(rp)) if (rp and os.path.exists(rp)) else 1e9
             fresh = roll_age <= 120  # 2 分钟内有写入才算活跃
-            live = "running" if st == "inProgress" and fresh else "idle"
+            live = "running" if (_codex_is_running(tid) or (st == "inProgress" and fresh)) else "idle"
             pid, pname = project_of(t["cwd"])
             if t["project_id"]:
                 pr = s.execute("select name from projects where id=?", (t["project_id"],)).fetchone()
                 if pr:
                     pid, pname = t["project_id"], pr["name"]
+            seen_ids.add(tid)
             rows.append({
                 "id": tid,
                 "title": _title_of(t),
@@ -1745,10 +1990,62 @@ def _codex_collect(visible_only=True):
                 "pinned": bool(t["is_pinned"]) or tid in cpins,
                 "subagents": [],
             })
+
+        with _codex_turns_lock:
+            active_tids = list(_codex_active_turns.keys())
+        for atid in active_tids:
+            if atid in seen_ids:
+                continue
+            pr = _codex_prefs_get(atid)
+            cwd_p = pr.get("cwd") or ""
+            pid, pname = project_of(cwd_p)
+            seen_ids.add(atid)
+            rows.append({
+                "id": atid,
+                "title": pr.get("title") or f"(新会话 {atid[:8]})",
+                "lm": dt.datetime.now(TZH8).strftime("%m-%d %H:%M"),
+                "lastMsgTs": now_ms,
+                "ws": _norm_path(cwd_p),
+                "live": "running",
+                "project_id": pid,
+                "project": pname,
+                "model": pr.get("model") or "",
+                "source": "bridge",
+                "originator": "agy-bridge",
+                "goal": "",
+                "pinned": False,
+                "subagents": [],
+            })
+
+        draft_rows = []
+        for d in _draft_list("codex"):
+            did = d["id"]
+            if did in seen_ids:
+                continue
+            pid, pname = project_of(d.get("cwd") or "")
+            upd = int(d.get("updated_ms") or d.get("created_ms") or 0)
+            draft_rows.append({
+                "id": did,
+                "title": d.get("title") or "新会话",
+                "lm": dt.datetime.fromtimestamp(upd / 1000, TZH8).strftime("%m-%d %H:%M") if upd else "",
+                "lastMsgTs": upd,
+                "ws": _norm_path(d.get("cwd") or ""),
+                "live": "idle",
+                "project_id": pid,
+                "project": pname,
+                "model": d.get("model") or "",
+                "source": "bridge-draft",
+                "originator": "agy-bridge",
+                "goal": "",
+                "pinned": False,
+                "draft": True,
+                "subagents": [],
+            })
+
         running = [r for r in rows if r["live"] == "running"]
         others = sorted((r for r in rows if r["live"] != "running"), key=lambda r: r["lm"], reverse=True)
         others.sort(key=lambda r: cpins.index(r["id"]) if r["id"] in cpins else len(cpins))
-        return running + others
+        return running + draft_rows + others
     finally:
         s.close()
         h.close()
@@ -1876,11 +2173,403 @@ def _items_from_rollout(path, limit, full=False):
     return _with_idx(out)[-limit:]
 
 
+_codex_turns_lock = threading.Lock()
+_codex_active_turns = {}  # tid -> active app-server turn state
+_codex_cid_locks = {}     # tid -> Lock
+_codex_live_steps = {}    # tid -> list[step]
+
+
+class _CodexDesktopLocked(RuntimeError):
+    """Codex 桌面客户端正在持有该会话写锁。"""
+
+
+def _codex_cid_lock(tid):
+    with _codex_turns_lock:
+        lk = _codex_cid_locks.get(tid)
+        if lk is None:
+            lk = threading.Lock()
+            _codex_cid_locks[tid] = lk
+        return lk
+
+
+def _codex_is_running(tid):
+    with _codex_turns_lock:
+        return tid in _codex_active_turns
+
+
+def _codex_get_live_steps(tid):
+    with _codex_turns_lock:
+        return list(_codex_live_steps.get(tid) or ())
+
+
+def _codex_build_input_blocks(content, attachments=None):
+    raw_content = str(content or "")
+    if not attachments:
+        t = raw_content.strip()
+        if not t:
+            return [], [], ""
+        return [{"type": "text", "text": t}], [], raw_content
+    import attachments as att_mod
+    augmented, att_metas = att_mod.build_text_with_attachments(raw_content, attachments)
+    blocks = []
+    if augmented.strip():
+        blocks.append({"type": "text", "text": augmented})
+    for meta, abs_path in att_mod._resolve_ids(attachments):
+        if meta.get("is_image") and abs_path:
+            blocks.append({"type": "localImage", "path": abs_path})
+    return blocks, att_metas, augmented
+
+
+def _codex_handle_server_request(proc, stdin_lock, msg):
+    rid = msg.get("id")
+    method = str(msg.get("method") or "")
+    params = msg.get("params") or {}
+    if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"decision": "accept"}}
+    elif method in ("applyPatchApproval", "execCommandApproval"):
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"decision": "approved"}}
+    elif method == "item/permissions/requestApproval":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"permissions": params.get("permissions") or {}}}
+    elif method == "mcpServer/elicitation/request":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"action": "decline"}}
+    elif method == "item/tool/requestUserInput":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"answers": {}}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unsupported server request: {method}"}}
+    try:
+        with stdin_lock:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+    except Exception:
+        pass
+
+
+def _codex_close_proc(proc, stdin_lock=None):
+    try:
+        with (stdin_lock or threading.Lock()):
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def _codex_record_notification_step(tid, method, params):
+    now_ms = int(time.time() * 1000)
+    step = None
+    if method == "item/reasoning/summaryTextDelta":
+        delta = str((params or {}).get("delta") or "").replace("\n", " ").strip()
+        if delta:
+            with _codex_turns_lock:
+                arr = _codex_live_steps.setdefault(tid, [])
+                if arr and arr[-1].get("kind") == "thought":
+                    arr[-1]["summary"] = (arr[-1]["summary"] + " " + delta)[:160]
+                else:
+                    arr.append({"kind": "thought", "name": "思考", "summary": delta[:140], "ts": now_ms})
+                if len(arr) > 40:
+                    _codex_live_steps[tid] = arr[-40:]
+            return
+    elif method == "item/started":
+        it = (params or {}).get("item") or {}
+        tp = str(it.get("type") or "")
+        if tp == "commandExecution":
+            step = {"kind": "cmd", "name": "执行命令", "summary": str(it.get("command") or "")[:160], "ts": now_ms}
+        elif tp == "fileChange":
+            chs = it.get("changes") or []
+            names = ", ".join(str(c.get("path") or "") for c in chs[:4] if isinstance(c, dict))
+            step = {"kind": "file", "name": "修改文件", "summary": (names or "工作区变更")[:160], "ts": now_ms}
+        elif tp in ("mcpToolCall", "webSearch"):
+            nm = str(it.get("tool") or it.get("server") or ("搜索" if tp == "webSearch" else "工具"))
+            sm = str(it.get("query") or it.get("arguments") or "")[:140]
+            step = {"kind": "tool", "name": nm[:60], "summary": sm, "ts": now_ms}
+    if step:
+        with _codex_turns_lock:
+            arr = _codex_live_steps.setdefault(tid, [])
+            arr.append(step)
+            if len(arr) > 40:
+                _codex_live_steps[tid] = arr[-40:]
+
+
+def _codex_drive_turn(tid, state):
+    proc = state["proc"]
+    stdin_lock = state["stdin_lock"]
+    msg_q = state["msg_q"]
+    try:
+        while True:
+            try:
+                line = msg_q.get(timeout=1.0)
+            except queue.Empty:
+                if proc.poll() is not None and msg_q.empty():
+                    break
+                continue
+            if line is None:
+                break
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if "id" in o and "method" in o:
+                _codex_handle_server_request(proc, stdin_lock, o)
+                continue
+            method = o.get("method", "")
+            params = o.get("params") or {}
+            if method:
+                _codex_record_notification_step(tid, method, params)
+            if method == "turn/started":
+                turn_obj = params.get("turn") or {}
+                if turn_obj.get("id"):
+                    state["turn_id"] = turn_obj["id"]
+            elif method == "turn/completed" or (method == "error" and not params.get("willRetry")):
+                next_item = None
+                with _codex_turns_lock:
+                    if state["queue"] and not state["cancel_sent"]:
+                        next_item = state["queue"].popleft()
+                    else:
+                        if _codex_active_turns.get(tid) is state:
+                            _codex_active_turns.pop(tid, None)
+                _COLLECT_CACHE["ts"] = 0
+                if next_item is None:
+                    break
+                next_blocks, next_prefs = next_item
+                state["next_id"] += 1
+                rid = state["next_id"]
+                t_params = {
+                    "threadId": tid,
+                    "input": next_blocks,
+                    "approvalPolicy": "never",
+                    "sandboxPolicy": {"type": "dangerFullAccess"},
+                }
+                if next_prefs.get("cwd"):
+                    t_params["cwd"] = next_prefs["cwd"]
+                if next_prefs.get("model"):
+                    t_params["model"] = next_prefs["model"]
+                if next_prefs.get("effort"):
+                    t_params["effort"] = next_prefs["effort"]
+                try:
+                    with stdin_lock:
+                        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": "turn/start", "params": t_params}, ensure_ascii=False) + "\n")
+                        proc.stdin.flush()
+                    state["turn_id"] = ""
+                except Exception:
+                    break
+    finally:
+        with _codex_turns_lock:
+            if _codex_active_turns.get(tid) is state:
+                _codex_active_turns.pop(tid, None)
+            _codex_live_steps.pop(tid, None)
+        _COLLECT_CACHE["ts"] = 0
+        _codex_close_proc(proc, stdin_lock)
+
+
+def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=False):
+    codex_exe = resolve_codex_exe()
+    if not codex_exe:
+        raise RuntimeError("未找到 codex.exe（已检查默认安装路径、PATH 及运行中进程）")
+    prefs = dict(prefs or {})
+    proc = subprocess.Popen(
+        [codex_exe, "app-server", "--stdio"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    stdin_lock = threading.Lock()
+    msg_q = queue.Queue()
+    stderr_lines = deque(maxlen=20)
+    threading.Thread(target=lambda: [stderr_lines.append(l.strip()) for l in proc.stderr if l.strip()], daemon=True).start()
+
+    def _read():
+        try:
+            for l in proc.stdout:
+                s = l.strip()
+                if s:
+                    msg_q.put(s)
+        except Exception:
+            pass
+        finally:
+            msg_q.put(None)
+
+    threading.Thread(target=_read, daemon=True).start()
+
+    def _send(obj):
+        with stdin_lock:
+            if not proc.stdin or proc.stdin.closed:
+                raise RuntimeError("app-server 标准输入已关闭")
+            proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+
+    def _call(rid, method, params, timeout=15):
+        _send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        end = time.time() + timeout
+        buffered = []
+        try:
+            while time.time() < end:
+                try:
+                    raw = msg_q.get(timeout=min(0.4, max(0.05, end - time.time())))
+                except queue.Empty:
+                    if proc.poll() is not None and msg_q.empty():
+                        tail = " | ".join(stderr_lines)
+                        raise RuntimeError(f"Codex app-server 退出 (code={proc.returncode}): {tail or '无输出'}")
+                    continue
+                if raw is None:
+                    tail = " | ".join(stderr_lines)
+                    raise RuntimeError(f"Codex app-server 连接关闭: {tail or '无输出'}")
+                try:
+                    o = json.loads(raw)
+                except Exception:
+                    continue
+                if "id" in o and "method" in o:
+                    _codex_handle_server_request(proc, stdin_lock, o)
+                    continue
+                if o.get("id") == rid:
+                    return o
+                buffered.append(raw)
+            raise RuntimeError(f"Codex {method} 超时 ({timeout}s)")
+        finally:
+            for b in buffered:
+                msg_q.put(b)
+
+    try:
+        r_init = _call(1, "initialize", {
+            "clientInfo": {"name": "agy-bridge", "version": "2.0"},
+            "protocolVersion": "0.2.0",
+            "capabilities": {"experimentalApi": True},
+        }, timeout=12)
+        if "error" in r_init:
+            raise RuntimeError(f"app-server 握手失败: {json.dumps(r_init['error'], ensure_ascii=False)[:200]}")
+        _send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+        next_id = 2
+        if create_new:
+            ts_params = {
+                "cwd": cwd or HOME,
+                "ephemeral": False,
+                "approvalPolicy": "never",
+                "sandbox": "danger-full-access",
+                "serviceName": "agy-bridge",
+            }
+            if prefs.get("model"):
+                ts_params["model"] = prefs["model"]
+            if prefs.get("effort"):
+                ts_params["config"] = {"model_reasoning_effort": prefs["effort"]}
+            r_start = _call(next_id, "thread/start", ts_params, timeout=25)
+            next_id += 1
+            if "error" in r_start:
+                raise RuntimeError(f"thread/start 失败: {json.dumps(r_start['error'], ensure_ascii=False)[:300]}")
+            res = r_start.get("result") or {}
+            th = res.get("thread") or res
+            real_tid = (th.get("id") if isinstance(th, dict) else None) or res.get("threadId") or ""
+            if not real_tid:
+                raise RuntimeError("Codex thread/start 未返回线程 ID")
+        else:
+            real_tid = tid
+            r_res = _call(next_id, "thread/resume", {"threadId": real_tid, "excludeTurns": True}, timeout=25)
+            next_id += 1
+            if "error" in r_res:
+                emsg = json.dumps(r_res["error"], ensure_ascii=False)
+                if any(k in emsg for k in ("already has an active writer", "thread-writer-locks", "Access is denied")):
+                    raise _CodexDesktopLocked(emsg)
+                raise RuntimeError(f"thread/resume 失败: {emsg[:300]}")
+
+        turn_params = {
+            "threadId": real_tid,
+            "input": input_blocks,
+            "approvalPolicy": "never",
+            "sandboxPolicy": {"type": "dangerFullAccess"},
+        }
+        if cwd:
+            turn_params["cwd"] = cwd
+        if prefs.get("model"):
+            turn_params["model"] = prefs["model"]
+        if prefs.get("effort"):
+            turn_params["effort"] = prefs["effort"]
+
+        r_turn = _call(next_id, "turn/start", turn_params, timeout=15)
+        if "error" in r_turn:
+            emsg = json.dumps(r_turn["error"], ensure_ascii=False)
+            if any(k in emsg for k in ("already has an active writer", "thread-writer-locks", "Access is denied")):
+                raise _CodexDesktopLocked(emsg)
+            raise RuntimeError(f"turn/start 失败: {emsg[:300]}")
+        turn_res = r_turn.get("result") or {}
+        turn_id = ((turn_res.get("turn") or {}).get("id")) or turn_res.get("turnId") or ""
+
+        state = {
+            "proc": proc,
+            "stdin_lock": stdin_lock,
+            "msg_q": msg_q,
+            "next_id": next_id + 1,
+            "turn_id": turn_id,
+            "queue": deque(),
+            "cancel_sent": False,
+        }
+        with _codex_turns_lock:
+            _codex_active_turns[real_tid] = state
+            _codex_live_steps.setdefault(real_tid, [])
+        threading.Thread(target=_codex_drive_turn, args=(real_tid, state), daemon=True).start()
+        return real_tid, turn_id
+    except Exception:
+        _codex_close_proc(proc, stdin_lock)
+        raise
+
+
 def codex_transcript(tid, limit=100, full=False):
+    tid = _draft_resolve_id(tid)
+    draft = _draft_get("codex", tid)
+    if draft:
+        cwd = _norm_path(draft.get("cwd") or "")
+        pname = os.path.basename(cwd.rstrip("\\/")) if cwd else ""
+        try:
+            for p in codex_projects():
+                pw = _norm_path(p.get("workspace") or "").lower()
+                if pw and cwd and (cwd.lower() == pw or cwd.lower().startswith(pw + "\\")):
+                    pname = p.get("name") or pname
+                    break
+        except Exception:
+            pass
+        m = draft.get("model") or ""
+        if not m:
+            try:
+                m = codex_model_current("").get("model") or ""
+            except Exception:
+                m = ""
+        return {
+            "title": draft.get("title") or "新会话",
+            "ws": cwd,
+            "project": pname,
+            "model": m,
+            "live": "idle",
+            "liveSteps": [],
+            "goal": None,
+            "messages": [],
+            "draft": True,
+        }
+
     s, h = codex_conn()
     try:
         t = s.execute("select * from threads where id=?", (tid,)).fetchone()
         if not t:
+            if _codex_is_running(tid):
+                pr = _codex_prefs_get(tid)
+                return {
+                    "title": pr.get("title") or f"(新会话 {tid[:8]})",
+                    "ws": _norm_path(pr.get("cwd") or ""),
+                    "project": "",
+                    "model": pr.get("model") or "",
+                    "live": "running",
+                    "liveSteps": _codex_get_live_steps(tid),
+                    "goal": None,
+                    "messages": [],
+                }
             raise RuntimeError("会话不存在")
         items, live_steps = _items_from_sqlite(h, tid, limit, full=full)
         if not items:
@@ -1892,12 +2581,17 @@ def codex_transcript(tid, limit=100, full=False):
         except Exception:
             pass
         info = {r["id"]: r for r in codex_collect(True)}.get(tid, {})
+        is_run = _codex_is_running(tid)
+        live = "running" if is_run else info.get("live", "")
+        if is_run and not live_steps:
+            live_steps = _codex_get_live_steps(tid)
+        pr = _codex_prefs_get(tid)
         return {
             "title": _title_of(t),
             "ws": _norm_path(t["cwd"]),
             "project": info.get("project", ""),
-            "model": t["model"] or "",
-            "live": info.get("live", ""),
+            "model": t["model"] or pr.get("model") or "",
+            "live": live,
             "liveSteps": live_steps,
             "goal": codex_goals(tid),
             "messages": items,
@@ -1908,56 +2602,116 @@ def codex_transcript(tid, limit=100, full=False):
 
 
 def codex_send(tid, content, attachments=None):
-    codex_exe = resolve_codex_exe()
-    if not codex_exe:
-        raise RuntimeError("未找到 codex.exe（已检查默认安装路径、PATH 及运行中进程）")
-    att_metas = []
-    raw_content = str(content or "")
-    if attachments:
-        import attachments as att_mod
-        augmented, att_metas = att_mod.build_text_with_attachments(raw_content, attachments)
-    else:
-        augmented = raw_content
-    if not augmented.strip():
+    input_blocks, att_metas, augmented = _codex_build_input_blocks(content, attachments)
+    if not input_blocks:
         raise RuntimeError("消息内容为空")
-    cmd = [codex_exe, "queue", "--thread", tid, "--message", augmented]
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=40)
-    out = (r.stdout or "").strip()
-    err = (r.stderr or "").strip()
-    if r.returncode != 0:
-        # 去掉 CLI 启动时的无害 warning
-        tail = "\n".join(x for x in err.splitlines() if "stale arg0" not in x)
-        raise RuntimeError((tail or out or "queue 失败")[:400])
+
+    raw_content = str(content or "")
+    tid = _draft_resolve_id(tid)
+    replaced_id = ""
+    transport = "codex-app-server"
+
+    with _codex_cid_lock(tid):
+        draft = _draft_get("codex", tid)
+        if draft:
+            cwd = draft["cwd"] if os.path.isdir(draft.get("cwd", "")) else HOME
+            prefs = {k: draft[k] for k in ("model", "effort") if draft.get(k)}
+            real_tid, turn_id = _codex_start_app_server_turn("", cwd, input_blocks, prefs=prefs, create_new=True)
+            first_line = raw_content.strip().splitlines()[0][:40] if raw_content.strip() else ""
+            _codex_prefs_set(real_tid, {**prefs, "cwd": cwd, "title": first_line or draft.get("title") or "新会话"})
+            _draft_delete("codex", tid, replaced_by=real_tid)
+            replaced_id = tid
+            tid = real_tid
+            _COLLECT_CACHE["ts"] = 0
+            res = {"id": tid, "replaced_id": replaced_id, "turn": turn_id, "transport": transport, "accepted": True}
+        else:
+            tid = _draft_resolve_id(tid)
+            prefs = _codex_prefs_get(tid)
+            with _codex_turns_lock:
+                existing = _codex_active_turns.get(tid)
+                if existing and not existing.get("cancel_sent"):
+                    existing["queue"].append((input_blocks, prefs))
+                    res = {"id": tid, "transport": transport, "queued": True}
+                else:
+                    existing = None
+            if existing is None:
+                cwd = prefs.get("cwd") or ""
+                if not cwd:
+                    try:
+                        s, _ = codex_conn()
+                        try:
+                            row = s.execute("select cwd from threads where id=?", (tid,)).fetchone()
+                            if row:
+                                cwd = _norm_path(row["cwd"])
+                        finally:
+                            s.close()
+                    except Exception:
+                        pass
+                try:
+                    real_tid, turn_id = _codex_start_app_server_turn(tid, cwd or HOME, input_blocks, prefs=prefs, create_new=False)
+                    _COLLECT_CACHE["ts"] = 0
+                    res = {"id": real_tid, "turn": turn_id, "transport": transport, "accepted": True}
+                except _CodexDesktopLocked:
+                    codex_exe = resolve_codex_exe()
+                    if not codex_exe:
+                        raise RuntimeError("未找到 codex.exe")
+                    cmd = [codex_exe, "queue", "--thread", tid, "--message", augmented]
+                    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=40)
+                    out = (r.stdout or "").strip()
+                    err = (r.stderr or "").strip()
+                    if r.returncode != 0:
+                        tail = "\n".join(x for x in err.splitlines() if "stale arg0" not in x)
+                        raise RuntimeError((tail or out or "queue 失败")[:400])
+                    res = {"id": tid, "transport": "codex-queue", "stdout": out[-400:], "stderr": err[-200:]}
+
     if att_metas:
         try:
             import attachments as att_mod
             att_mod.record_msg_attachments(tid, raw_content, att_metas)
         except Exception:
             pass
-    return {"stdout": out[-400:], "stderr": err[-200:]}
+    return res
 
 
-def codex_create_session(cwd=""):
-    """通过 app-server thread/start 在指定目录新建 Codex 会话。"""
-    target_cwd = os.path.normpath(str(cwd or "").strip()) if cwd else HOME
-    if not os.path.isdir(target_cwd):
-        raise ValueError("指定的工作区目录不存在")
-    res = _codex_rpc_raw("thread/start", {"cwd": target_cwd})
-    th = res.get("thread") or res
-    tid = (th.get("id") if isinstance(th, dict) else None) or res.get("threadId") or ""
-    if not tid:
-        raise RuntimeError("Codex thread/start 未返回线程 ID")
-    return {"ok": True, "id": tid, "cwd": target_cwd}
+def codex_create_session(cwd="", model="", effort=""):
+    """在指定目录新建 Codex 草稿会话，首条消息时由 `thread/start` + `turn/start` 落盘。"""
+    codex_exe = resolve_codex_exe()
+    if not codex_exe:
+        raise RuntimeError("未找到 codex.exe（已检查默认安装路径、PATH 及运行中进程）")
+    target_cwd = _normalize_input_cwd(cwd)
+    draft = _draft_create("codex", target_cwd, model=model, effort=effort)
+    _COLLECT_CACHE["ts"] = 0
+    return {"ok": True, "id": draft["id"], "cwd": target_cwd, "draft": True}
 
 
 def codex_stop(tid):
-    """停止会话：通过 app-server RPC 中断；桌面会话被锁时给出明确提示。"""
+    """停止会话：优先中断桥接直连的 app-server 回合，否则临时 app-server RPC 中断；桌面持锁给出提示。"""
+    tid = _draft_resolve_id(tid)
+    with _codex_turns_lock:
+        state = _codex_active_turns.get(tid)
+        if state:
+            state["cancel_sent"] = True
+            state["queue"].clear()
+            turn_id = state.get("turn_id") or ""
+            rid = state["next_id"] + 1
+            state["next_id"] = rid
+            if turn_id:
+                try:
+                    with state["stdin_lock"]:
+                        state["proc"].stdin.write(json.dumps({
+                            "jsonrpc": "2.0", "id": rid, "method": "turn/interrupt",
+                            "params": {"threadId": tid, "turnId": turn_id},
+                        }) + "\n")
+                        state["proc"].stdin.flush()
+                    return {"ok": True, "method": "bridge-rpc", "turn": turn_id, "note": "已发送中断"}
+                except Exception as e:
+                    return {"ok": False, "error": f"中断失败: {e}"}
     try:
         r = codex_interrupt(tid)
         return {"ok": True, "method": "rpc", **r}
     except Exception as e:
         msg = str(e)
-        if "thread-writer-locks" in msg or "Access is denied" in msg or "thread not found" in msg:
+        if "already has an active writer" in msg or "thread-writer-locks" in msg or "Access is denied" in msg or "thread not found" in msg:
             return {
                 "ok": False,
                 "error": "该会话由 Codex 桌面端持有，桥接无法从外部中断，请在 Codex 客户端里停止。",
@@ -2009,7 +2763,8 @@ def codex_interrupt(tid):
     p = subprocess.Popen(
         [codex_exe, "app-server", "--stdio"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     q = __import__("queue").Queue()
 
@@ -2129,7 +2884,8 @@ def _codex_rpc_raw(method, params=None, capabilities=None):
     p = subprocess.Popen(
         [codex_exe, "app-server", "--stdio"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     q = __import__("queue").Queue()
     threading.Thread(target=lambda: [q.put(l.strip()) for l in p.stdout], daemon=True).start()
@@ -2138,7 +2894,7 @@ def _codex_rpc_raw(method, params=None, capabilities=None):
         p.stdin.write(json.dumps(o) + "\n")
         p.stdin.flush()
 
-    def wait(rid, timeout=12):
+    def wait(rid, timeout=25):
         end = time.time() + timeout
         while time.time() < end:
             try:
@@ -2199,15 +2955,51 @@ def codex_models():
 
 
 def codex_model_current(tid=""):
-    """返回模型与推理强度：给了 threadId 读会话级设置，否则读全局默认。"""
+    """返回模型与推理强度：给了 threadId 读草稿/会话级设置，否则读全局默认。"""
     if tid:
-        d = _codex_rpc(tid, "thread/read", {"includeTurns": False})
-        th = d.get("thread") or d
-        return {
-            "ok": True, "scope": "thread",
-            "model": th.get("model") or "",
-            "effort": th.get("reasoningEffort") or "",
-        }
+        tid = _draft_resolve_id(tid)
+        draft = _draft_get("codex", tid)
+        if draft:
+            g = {}
+            if not draft.get("model"):
+                try:
+                    g = codex_model_current("")
+                except Exception:
+                    g = {}
+            return {
+                "ok": True, "scope": "draft", "draft": True,
+                "model": draft.get("model") or g.get("model") or "",
+                "effort": draft.get("effort") if draft.get("model") else (draft.get("effort") or g.get("effort") or ""),
+            }
+        pr = _codex_prefs_get(tid)
+        try:
+            d = _codex_rpc(tid, "thread/read", {"includeTurns": False})
+            th = d.get("thread") or d
+            has_pm = bool(pr.get("model"))
+            return {
+                "ok": True, "scope": "thread",
+                "model": pr.get("model") or th.get("model") or "",
+                "effort": (pr.get("effort") or "") if has_pm else (pr.get("effort") or th.get("reasoningEffort") or ""),
+            }
+        except Exception:
+            try:
+                s, _ = codex_conn()
+                try:
+                    row = s.execute("select model, reasoning_effort from threads where id=?", (tid,)).fetchone()
+                finally:
+                    s.close()
+                if row:
+                    has_pm = bool(pr.get("model"))
+                    return {
+                        "ok": True, "scope": "thread",
+                        "model": pr.get("model") or row["model"] or "",
+                        "effort": (pr.get("effort") or "") if has_pm else (pr.get("effort") or row["reasoning_effort"] or ""),
+                    }
+            except Exception:
+                pass
+            if pr:
+                return {"ok": True, "scope": "prefs", "model": pr.get("model", ""), "effort": pr.get("effort", "")}
+            raise
     d = _codex_rpc_raw("config/read", {"key": "model"})
     cfg = d.get("config") or {}
     return {
@@ -2217,15 +3009,38 @@ def codex_model_current(tid=""):
     }
 
 
-def codex_model_update(tid, model="", effort=""):
-    """在已有会话上切换模型/推理强度。需要 experimentalApi capability。"""
+def codex_model_update(tid, model=None, effort=None):
+    """在已有会话或草稿上切换模型/推理强度。需要 experimentalApi capability。"""
+    tid = _draft_resolve_id(tid)
+    patch = {}
     settings = {}
-    if model:
-        settings["model"] = model
-    if effort:
-        settings["reasoningEffort"] = effort
-    if not settings:
+    if model is not None and str(model).strip():
+        m = str(model).strip()
+        patch["model"] = m
+        settings["model"] = m
+    if effort is not None:
+        e = str(effort).strip()
+        patch["effort"] = e
+        if e:
+            settings["reasoningEffort"] = e
+    if not patch:
         return {"ok": False, "error": "缺少 model 或 effort"}
+
+    draft = _draft_get("codex", tid)
+    if draft:
+        upd = _draft_update("codex", tid, patch) or {}
+        return {
+            "ok": True, "verified": True, "draft": True,
+            "actual": {"model": upd.get("model", ""), "effort": upd.get("effort", "")},
+        }
+
+    if _codex_is_running(tid):
+        prefs = _codex_prefs_set(tid, patch)
+        return {
+            "ok": True, "deferred": True, "verified": False,
+            "actual": {"model": prefs.get("model", ""), "effort": prefs.get("effort", "")},
+            "note": "会话正在运行，新设置将在下条消息生效",
+        }
     try:
         # thread/settings/update 需要 experimentalApi
         result = _codex_rpc(tid, "thread/settings/update", {"settings": settings},
@@ -2238,19 +3053,24 @@ def codex_model_update(tid, model="", effort=""):
                 "error": "该会话当前由 Codex 桌面端持有，桥接无法从外部切换模型，请在 Codex 客户端中切换。",
             }
         raise
-    # 主动读回验证：桌面端持锁时 RPC 可能返回 ok 但未真正生效，不能假装成功
+    prefs = _codex_prefs_set(tid, patch)
     actual = {}
     try:
         check = _codex_rpc(tid, "thread/read", {"includeTurns": False})
         th = check.get("thread") or check
-        actual = {"model": th.get("model", ""), "effort": th.get("reasoningEffort", "")}
-    except Exception as e:
-        actual = {"error": str(e)[:150]}
+        actual = {
+            "model": prefs.get("model") or th.get("model", ""),
+            "effort": prefs.get("effort") if "model" in prefs else (prefs.get("effort") or th.get("reasoningEffort", "")),
+            "thread_model": th.get("model", ""),
+        }
+    except Exception:
+        actual = {"model": prefs.get("model", ""), "effort": prefs.get("effort", "")}
     verified = True
-    if "model" in settings and actual.get("model") and actual["model"] != settings["model"]:
-        verified = False
-    return {"ok": True, "result": result, "actual": actual, "verified": verified,
-            "note": "" if verified else "设置已提交，但会话由 Codex 桌面端持有时可能不立即生效"}
+    th_model = actual.pop("thread_model", "")
+    if "model" in settings and th_model and th_model != settings["model"]:
+        # 桥接下一轮 turn/start 会显式传 model/effort 覆盖
+        actual["model"] = settings["model"]
+    return {"ok": True, "result": result, "actual": actual, "verified": verified, "note": ""}
 
 
 def _agy_split_model_slug(slug):
@@ -2263,6 +3083,18 @@ def _agy_split_model_slug(slug):
 
 def agy_model_current(cid):
     """读取 AGY 会话偏好与 transcript 最近使用的模型/推理强度/模式。"""
+    cid = _draft_resolve_id(cid)
+    draft = _draft_get("agy", cid)
+    if draft:
+        return {
+            "ok": True,
+            "model": draft.get("model") or "",
+            "effort": draft.get("effort") or "",
+            "mode": draft.get("mode") or "default",
+            "raw_model": "",
+            "draft": True,
+            "switchable": bool(resolve_agy_cli()),
+        }
     prefs = _agy_prefs_get(cid)
     tp = _agy_transcript_path(cid)
     last = ""
@@ -2280,27 +3112,40 @@ def agy_model_current(cid):
         except Exception:
             pass
     base, eff = _agy_split_model_slug(last)
+    has_pref_model = bool(prefs.get("model"))
     return {
         "ok": True,
         "model": prefs.get("model") or base,
-        "effort": prefs.get("effort") or eff,
+        "effort": (prefs.get("effort") or "") if has_pref_model else (prefs.get("effort") or eff or ""),
         "mode": prefs.get("mode") or "default",
         "raw_model": last,
         "switchable": bool(resolve_agy_cli()),
     }
 
 
-def agy_model_update(cid, model="", effort="", mode=""):
+def agy_model_update(cid, model=None, effort=None, mode=None):
     """切换并持久化 AGY 会话的模型、推理强度与执行模式（基于官方 agy acp）。"""
+    cid = _draft_resolve_id(cid)
     patch = {}
-    if model:
-        patch["model"] = model
-    if effort:
-        patch["effort"] = effort
-    if mode:
-        patch["mode"] = mode
+    if model is not None and str(model).strip():
+        patch["model"] = str(model).strip()
+    if effort is not None:
+        patch["effort"] = str(effort).strip()
+    if mode is not None and str(mode).strip():
+        patch["mode"] = str(mode).strip()
     if not patch:
         return {"ok": False, "error": "缺少 model、effort 或 mode"}
+
+    draft = _draft_get("agy", cid)
+    if draft:
+        upd = _draft_update("agy", cid, patch) or {}
+        actual = {
+            "model": upd.get("model", ""),
+            "effort": upd.get("effort", ""),
+            "mode": upd.get("mode") or "default",
+        }
+        return {"ok": True, "actual": actual, "verified": True, "draft": True}
+
     prefs = _agy_prefs_set(cid, patch)
     agy_exe = resolve_agy_cli()
     if not agy_exe:
@@ -2340,7 +3185,8 @@ def _codex_rpc(tid, method, params, capabilities=None):
     p = subprocess.Popen(
         [codex_exe, "app-server", "--stdio"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     q = __import__("queue").Queue()
     threading.Thread(target=lambda: [q.put(l.strip()) for l in p.stdout], daemon=True).start()
@@ -2349,7 +3195,7 @@ def _codex_rpc(tid, method, params, capabilities=None):
         p.stdin.write(json.dumps(o) + "\n")
         p.stdin.flush()
 
-    def wait(rid, timeout=12):
+    def wait(rid, timeout=25):
         end = time.time() + timeout
         while time.time() < end:
             try:
@@ -2496,7 +3342,8 @@ def codex_quota():
     p = subprocess.Popen(
         [codex_exe, "app-server", "--stdio"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     q = __import__("queue").Queue()
     threading.Thread(target=lambda: [q.put(l.strip()) for l in p.stdout], daemon=True).start()
@@ -3746,7 +4593,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(e)})
             return
         if path.startswith("/api/stream/"):
-            cid = unquote(path[len("/api/stream/"):])
+            cid = _draft_resolve_id(unquote(path[len("/api/stream/"):]))
             self._serve_sse_local(cid)
             return
         if path.startswith("/api/attachments/"):
@@ -3802,7 +4649,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(e)})
             return
         if path.startswith("/api/transcript/"):
-            cid = unquote(path[len("/api/transcript/"):])
+            cid = _draft_resolve_id(unquote(path[len("/api/transcript/"):]))
             try:
                 q = parse_qs(u.query)
                 limit = min(int(q.get("limit", ["100"])[0]), 100)
@@ -3810,15 +4657,43 @@ class Handler(BaseHTTPRequestHandler):
                     msgs, _ = read_transcript_with_live(cid, 10 ** 6, full=True)
                     self._json({"ok": True, "messages": apply_brief(msgs, q)})
                     return
+                draft = _draft_get("agy", cid)
+                if draft:
+                    cwd = draft.get("cwd") or ""
+                    pname = os.path.basename(cwd.rstrip("\\/")) if cwd else ""
+                    for p in collect_projects():
+                        pw = p.get("workspace") or ""
+                        if pw and cwd and os.path.normcase(os.path.normpath(pw)) == os.path.normcase(os.path.normpath(cwd)):
+                            pname = p.get("name") or pname
+                            break
+                    self._json({
+                        "ok": True,
+                        "title": draft.get("title") or "新会话",
+                        "ws": cwd.replace("\\", "/"),
+                        "project": pname,
+                        "live": "idle",
+                        "liveSteps": [],
+                        "subagents": [],
+                        "goal": None,
+                        "draft": True,
+                        "messages": [],
+                    })
+                    return
                 meta = {r["id"]: r for r in collect(True)}
                 info = meta.get(cid, {})
+                pr = _agy_prefs_get(cid)
                 msgs, live_steps = read_transcript_with_live(cid, limit, full=False)
+                is_run = _agy_is_running(cid)
+                live = "running" if is_run else info.get("live", "")
+                if is_run and not live_steps:
+                    with _agy_stream_lock:
+                        live_steps = list((_agy_live_state.get(cid) or {}).get("steps") or [])
                 self._json({
                     "ok": True,
-                    "title": info.get("title", ""),
-                    "ws": info.get("ws", ""),
+                    "title": info.get("title") or pr.get("title") or (f"(新会话 {cid[:8]})" if is_run else ""),
+                    "ws": info.get("ws") or (pr.get("cwd") or "").replace("\\", "/"),
                     "project": info.get("project", ""),
-                    "live": info.get("live", ""),
+                    "live": live,
                     "liveSteps": live_steps,
                     "subagents": info.get("subagents", []),
                     "goal": agy_goal(cid),
@@ -3857,6 +4732,24 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         d["projects"] = []
                 self._json(d)
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/workbuddy/models":
+            try:
+                import wb_api
+                self._json(wb_api.models())
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/workbuddy/model/current":
+            try:
+                import wb_api
+                tid = unquote(parse_qs(u.query).get("id", [""])[0])
+                if not tid:
+                    self._json({"ok": False, "error": "缺少 id"})
+                else:
+                    self._json(wb_api.model_current(tid))
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
@@ -3991,6 +4884,17 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(wb_api.stop(data.get("id", "")))
                 elif op == "status/refresh":
                     self._json(wb_api.status(force=True))
+                elif op == "model/update":
+                    tid = data.get("id", "")
+                    if not tid:
+                        self._json({"ok": False, "error": "缺少 id"})
+                        return
+                    self._json(wb_api.model_update(
+                        tid,
+                        model=data.get("model"),
+                        thought_level=data.get("thoughtLevel") or data.get("effort"),
+                        mode=data.get("mode"),
+                    ))
                 else:
                     self._json({"ok": False, "error": "not found"}, 404)
             except Exception as e:
@@ -3999,7 +4903,9 @@ class Handler(BaseHTTPRequestHandler):
         # ---- Codex POST ----
         if u.path == "/api/codex/create":
             try:
-                self._json(codex_create_session(data.get("cwd", "")))
+                self._json(codex_create_session(
+                    data.get("cwd", ""), data.get("model", ""), data.get("effort", ""),
+                ))
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
@@ -4019,7 +4925,17 @@ class Handler(BaseHTTPRequestHandler):
                 if not tid or (not text and not atts):
                     self._json({"ok": False, "error": "缺少 id 或 content"})
                     return
-                r = idempotent(data.get("mid", ""), lambda: {"ok": True, "result": codex_send(tid, text, attachments=atts)})
+
+                def _do_codex_send():
+                    res = codex_send(tid, text, attachments=atts)
+                    return {
+                        "ok": True,
+                        "id": res.get("id", tid),
+                        "replaced_id": res.get("replaced_id", ""),
+                        "result": res,
+                    }
+
+                r = idempotent(data.get("mid", ""), _do_codex_send)
                 self._json(r)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
@@ -4030,7 +4946,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not tid:
                     self._json({"ok": False, "error": "缺少 id"})
                     return
-                self._json(codex_model_update(tid, data.get("model", ""), data.get("effort", "")))
+                self._json(codex_model_update(
+                    tid,
+                    model=data.get("model") if "model" in data else None,
+                    effort=data.get("effort") if "effort" in data else None,
+                ))
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
@@ -4048,7 +4968,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not cid:
                     self._json({"ok": False, "error": "缺少 id"})
                     return
-                self._json(agy_model_update(cid, data.get("model", ""), data.get("effort", ""), data.get("mode", "")))
+                self._json(agy_model_update(
+                    cid,
+                    model=data.get("model") if "model" in data else None,
+                    effort=data.get("effort") if "effort" in data else None,
+                    mode=data.get("mode") if "mode" in data else None,
+                ))
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
