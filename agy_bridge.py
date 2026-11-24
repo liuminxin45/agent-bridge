@@ -8,19 +8,22 @@ Antigravity 中间代理 (agy_bridge)  v2
   meta <id>             查看会话元数据
   send <id> <内容>       发指令（默认直发；--dry-run 预览）
 
-连接参数（CSRF token + LS 地址）自动从 language_server.exe 发现，重启无需改配置。
+Antigravity 指令发送与会话控制通过官方 Antigravity CLI (`agy acp`) 实现，
+无需从 language_server.exe 命令行抓取 CSRF token；仅在未安装 `agy` 且显式提供
+ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN 环境变量时回退旧版 agentapi。
 
 数据源：
-  - 会话清单/状态：~/.gemini/antigravity/conversation_summaries.db
-  - 归档标记：~/.gemini/antigravity/annotations/<id>.pbtxt (archived:true)
-  - 对话内容：~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl
-  - 发指令：language_server.exe agentapi send-message
+  - 会话清单/状态：~/.gemini/{antigravity,antigravity-cli}/conversation_summaries.db
+  - 归档标记：~/.gemini/{antigravity,antigravity-cli}/annotations/<id>.pbtxt (archived:true)
+  - 对话内容：~/.gemini/{antigravity,antigravity-cli}/brain/<id>/.system_generated/logs/transcript.jsonl
+  - 发指令：官方 Antigravity CLI (agy acp JSON-RPC)
 
 边界：Antigravity 无实时运行状态接口，页面状态来自本地快照；网络断开无直接信号，
-仅由 LS 可达性间接反映。
+仅由节点可达性与官方 CLI 可用性间接反映。
 """
 
 import argparse
+from collections import deque
 import ctypes
 import ctypes.wintypes as wt
 import datetime as dt
@@ -28,6 +31,7 @@ import glob
 import html
 import json
 import os
+import queue
 import re
 import shutil
 import sqlite3
@@ -54,6 +58,12 @@ TZH8 = dt.timezone(dt.timedelta(hours=8))
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
 AGY = os.path.join(HOME, ".gemini", "antigravity")
+AGY_CLI_HOME = os.path.join(HOME, ".gemini", "antigravity-cli")
+AGY_CLI_EXE = (
+    os.path.join(os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe")
+    if os.name == "nt"
+    else os.path.join(HOME, ".local", "bin", "agy")
+)
 LS_EXE = os.path.join(
     os.environ.get("LOCALAPPDATA", ""),
     "Programs", "antigravity", "resources", "bin", "language_server.exe",
@@ -114,10 +124,10 @@ def _cmdline(pid):
         k32.CloseHandle(h)
 
 
-def _find_running_exe(exe_name):
-    """Windows 下通过 Toolhelp32 枚举运行中进程并返回首个存在的可执行文件路径。"""
+def _find_running_exes(exe_name):
+    """Windows 下通过 Toolhelp32 枚举运行中进程并返回去重后的可执行文件路径列表。"""
     if os.name != "nt":
-        return None
+        return []
     TH32CS_SNAPPROCESS = 0x00000002
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
@@ -146,12 +156,14 @@ def _find_running_exe(exe_name):
 
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snap or snap == ctypes.c_void_p(-1).value:
-        return None
+        return []
+    found = []
+    seen = set()
     try:
         pe = PROCESSENTRY32W()
         pe.dwSize = ctypes.sizeof(pe)
         if not k32.Process32FirstW(snap, ctypes.byref(pe)):
-            return None
+            return []
         target = exe_name.lower()
         while True:
             if pe.szExeFile.lower() == target:
@@ -163,14 +175,23 @@ def _find_running_exe(exe_name):
                         if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
                             path = buf.value
                             if path and os.path.exists(path):
-                                return path
+                                key = os.path.normcase(os.path.realpath(path))
+                                if key not in seen:
+                                    seen.add(key)
+                                    found.append(path)
                     finally:
                         k32.CloseHandle(h)
             if not k32.Process32NextW(snap, ctypes.byref(pe)):
                 break
     finally:
         k32.CloseHandle(snap)
-    return None
+    return found
+
+
+def _find_running_exe(exe_name):
+    """Windows 下通过 Toolhelp32 枚举运行中进程并返回首个存在的可执行文件路径。"""
+    exes = _find_running_exes(exe_name)
+    return exes[0] if exes else None
 
 
 def resolve_ls_exe():
@@ -180,16 +201,158 @@ def resolve_ls_exe():
     return LS_EXE
 
 
+_agy_cli_lock = threading.Lock()
+_agy_ver_cache = {}  # (exe_path, mtime) -> version str
+_agy_cli_cache = (None, 0.0)
+
+
+def _agy_cli_version(exe_path):
+    """读取 `agy --version` 并按路径+mtime 缓存。"""
+    try:
+        mtime = os.path.getmtime(exe_path)
+    except OSError:
+        return ""
+    cache_key = (os.path.normcase(os.path.realpath(exe_path)), mtime)
+    with _agy_cli_lock:
+        cached = _agy_ver_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    ver = ""
+    try:
+        r = subprocess.run(
+            [exe_path, "--version"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = (r.stdout or "").strip() or (r.stderr or "").strip()
+        if r.returncode == 0 and out:
+            ver = out.splitlines()[0].strip()
+    except Exception:
+        ver = ""
+    with _agy_cli_lock:
+        _agy_ver_cache[cache_key] = ver
+    return ver
+
+
+def resolve_agy_cli():
+    """查找官方 Antigravity CLI (agy.exe) 路径，带 60 秒缓存。"""
+    global _agy_cli_cache
+    for env_key in ("AGY_CLI_EXE", "ANTIGRAVITY_CLI_EXE"):
+        env_exe = os.environ.get(env_key, "").strip()
+        if env_exe and os.path.exists(env_exe):
+            return env_exe
+    now = time.time()
+    with _agy_cli_lock:
+        cached_path, cached_ts = _agy_cli_cache
+        if cached_path and os.path.exists(cached_path) and (now - cached_ts) < 60:
+            return cached_path
+
+    candidates = [
+        AGY_CLI_EXE,
+        shutil.which("agy.exe"),
+        shutil.which("agy"),
+        *_find_running_exes("agy.exe"),
+        os.path.join(HOME, ".local", "bin", "agy.exe"),
+        os.path.join(HOME, ".local", "bin", "agy"),
+    ]
+    found = None
+    for p in candidates:
+        if p and os.path.exists(p):
+            found = p
+            break
+    if found:
+        with _agy_cli_lock:
+            _agy_cli_cache = (found, time.time())
+    return found
+
+
+_codex_exe_lock = threading.Lock()
+_codex_ver_cache = {}  # (exe_path, mtime) -> version tuple
+_codex_exe_cache = (None, 0.0)
+
+
+def _codex_version_key(exe_path):
+    """解析 `codex.exe --version` 输出为可比较元组，正式版优先于同版本预发布版。"""
+    try:
+        mtime = os.path.getmtime(exe_path)
+    except OSError:
+        return (0, 0, 0, 0, 0)
+    cache_key = (os.path.normcase(os.path.realpath(exe_path)), mtime)
+    with _codex_exe_lock:
+        cached = _codex_ver_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    ver = (0, 0, 0, 0, 0)
+    try:
+        r = subprocess.run(
+            [exe_path, "--version"],
+            capture_output=True, text=True, timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = (r.stdout or "") + "\n" + (r.stderr or "")
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)(?:-([^\s]+))?", out)
+        if m:
+            pre = m.group(4) or ""
+            pre_num = 0
+            if pre:
+                pm = re.search(r"(\d+)", pre)
+                if pm:
+                    pre_num = int(pm.group(1))
+            ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if pre else 1, pre_num)
+    except Exception:
+        ver = (0, 0, 0, 0, 0)
+    with _codex_exe_lock:
+        _codex_ver_cache[cache_key] = ver
+    return ver
+
+
 def resolve_codex_exe():
+    global _codex_exe_cache
     env_exe = os.environ.get("CODEX_EXE", "").strip()
     if env_exe and os.path.exists(env_exe):
         return env_exe
-    if os.path.exists(CODEX_EXE):
-        return CODEX_EXE
-    which_exe = shutil.which("codex.exe") or shutil.which("codex")
-    if which_exe and os.path.exists(which_exe):
-        return which_exe
-    return _find_running_exe("codex.exe")
+    now = time.time()
+    with _codex_exe_lock:
+        cached_path, cached_ts = _codex_exe_cache
+        if cached_path and os.path.exists(cached_path) and (now - cached_ts) < 60:
+            return cached_path
+
+    candidates = []
+    seen = set()
+
+    def add_candidate(p):
+        if p and os.path.exists(p):
+            key = os.path.normcase(os.path.realpath(p))
+            if key not in seen:
+                seen.add(key)
+                candidates.append(p)
+
+    for p in _find_running_exes("codex.exe"):
+        add_candidate(p)
+    add_candidate(shutil.which("codex.exe"))
+
+    which_cmd = shutil.which("codex")
+    if which_cmd and os.path.exists(which_cmd):
+        low = which_cmd.lower()
+        if low.endswith(".exe"):
+            add_candidate(which_cmd)
+        elif low.endswith((".cmd", ".bat")):
+            rel_bin = os.path.join(
+                "node_modules", "@openai", "codex", "node_modules",
+                "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe",
+            )
+            for base_dir in (os.path.dirname(which_cmd), os.path.dirname(os.path.realpath(which_cmd))):
+                add_candidate(os.path.join(base_dir, rel_bin))
+
+    add_candidate(CODEX_EXE)
+
+    best = max(candidates, key=_codex_version_key) if candidates else None
+    if not best and which_cmd and os.path.exists(which_cmd):
+        best = which_cmd
+    if best:
+        with _codex_exe_lock:
+            _codex_exe_cache = (best, time.time())
+    return best
 
 
 def _ls_pids():
@@ -296,27 +459,579 @@ def agentapi(args, addr, token, timeout=20, extra_env=None):
         return {"raw": r.stdout or r.stderr}
 
 
+# ---------- 官方 Antigravity CLI (agy acp) 与双目录数据定位 ----------
+def _agy_summary_dbs():
+    return [
+        os.path.join(base, "conversation_summaries.db")
+        for base in (AGY, AGY_CLI_HOME)
+        if os.path.exists(os.path.join(base, "conversation_summaries.db"))
+    ]
+
+
+def _agy_dir_mtime(base, cid):
+    best = 0.0
+    for p in (
+        os.path.join(base, "conversations", f"{cid}.db"),
+        os.path.join(base, "brain", cid, ".system_generated", "logs", "transcript.jsonl"),
+        os.path.join(base, "brain", cid),
+    ):
+        try:
+            if os.path.exists(p):
+                best = max(best, os.path.getmtime(p))
+        except OSError:
+            pass
+    return best
+
+
+def _agy_app_data_dir(cid):
+    """判定会话所属的 app-data-dir（antigravity 桌面端 vs antigravity-cli）。"""
+    in_app = os.path.exists(os.path.join(AGY, "conversations", f"{cid}.db")) or os.path.exists(os.path.join(AGY, "brain", cid))
+    in_cli = os.path.exists(os.path.join(AGY_CLI_HOME, "conversations", f"{cid}.db")) or os.path.exists(os.path.join(AGY_CLI_HOME, "brain", cid))
+    if in_app and in_cli:
+        return "antigravity" if _agy_dir_mtime(AGY, cid) >= _agy_dir_mtime(AGY_CLI_HOME, cid) else "antigravity-cli"
+    if in_app:
+        return "antigravity"
+    if in_cli:
+        return "antigravity-cli"
+    return "antigravity-cli"
+
+
+def _agy_transcript_path(cid):
+    """在 ~/.gemini/antigravity 与 ~/.gemini/antigravity-cli 中定位最新 transcript.jsonl。"""
+    cands = []
+    for base in (AGY, AGY_CLI_HOME):
+        p = os.path.join(base, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+        if os.path.exists(p):
+            try:
+                cands.append((os.path.getmtime(p), p))
+            except OSError:
+                cands.append((0.0, p))
+    if cands:
+        cands.sort(reverse=True)
+        return cands[0][1]
+    return os.path.join(AGY, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+
+
+def _agy_decode_ws_uri(raw_ws):
+    """解析 conversation_summaries.workspace_uris，提取本地工作区目录。"""
+    if not raw_ws:
+        return ""
+    uris = []
+    try:
+        parsed = json.loads(raw_ws)
+        if isinstance(parsed, list):
+            uris = [str(x) for x in parsed if x]
+    except Exception:
+        pass
+    if not uris:
+        m = re.search(r"file:///?[^\"\]\s]+", str(raw_ws))
+        if m:
+            uris = [m.group(0)]
+    for u in uris:
+        if u.startswith("file://"):
+            p = unquote(u[len("file://"):])
+            p = re.sub(r"^/+([A-Za-z]:)", r"\1", p)
+            if os.name == "nt":
+                p = p.replace("/", "\\")
+            p = os.path.normpath(p)
+            if p:
+                return p
+    return ""
+
+
+def _agy_session_cwd(cid):
+    """从 summary DB 查找会话的工作区目录，不存在或不可用时回退 HOME。"""
+    best_ts, best_ws = "", ""
+    for db_path in _agy_summary_dbs():
+        try:
+            c = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
+            try:
+                row = c.execute(
+                    "select workspace_uris, last_modified_time from conversation_summaries where conversation_id=?",
+                    (cid,),
+                ).fetchone()
+            finally:
+                c.close()
+            if row and row[0]:
+                ts = row[1] or ""
+                if not best_ws or ts >= best_ts:
+                    best_ts, best_ws = ts, row[0]
+        except Exception:
+            continue
+    path = _agy_decode_ws_uri(best_ws)
+    return path if (path and os.path.isdir(path)) else HOME
+
+
+_agy_turns_lock = threading.Lock()
+_agy_active_turns = {}  # cid -> active ACP turn state
+_agy_cid_locks = {}     # cid -> Lock (serializes handshake/spawn per cid)
+_agy_health_lock = threading.Lock()
+_agy_health_cache = {"ts": 0.0, "val": None}
+
+
+def _agy_cid_lock(cid):
+    with _agy_turns_lock:
+        lk = _agy_cid_locks.get(cid)
+        if lk is None:
+            lk = threading.Lock()
+            _agy_cid_locks[cid] = lk
+        return lk
+
+
+def _agy_is_running(cid):
+    with _agy_turns_lock:
+        return cid in _agy_active_turns
+
+
+def _agy_acp_cmd(agy_exe, app_data_dir):
+    cmd = [agy_exe, "acp", "--app-data-dir", app_data_dir]
+    skip = os.environ.get("AGY_CLI_SKIP_PERMISSIONS", "1").strip().lower()
+    if skip not in ("0", "false", "no"):
+        cmd.append("--dangerously-skip-permissions")
+    return cmd
+
+
+def _agy_acp_send_json(proc, stdin_lock, obj):
+    payload = json.dumps(obj, ensure_ascii=False) + "\n"
+    with stdin_lock:
+        if not proc.stdin or proc.stdin.closed:
+            raise RuntimeError("ACP 标准输入已关闭")
+        proc.stdin.write(payload)
+        proc.stdin.flush()
+
+
+def _agy_acp_handle_server_request(proc, stdin_lock, msg):
+    rid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "session/request_permission":
+        options = (msg.get("params") or {}).get("options") or []
+        chosen = None
+        for opt in options:
+            kind = str(opt.get("kind") or "").lower()
+            oid = str(opt.get("optionId") or "").lower()
+            if kind.startswith("allow") or "allow" in oid:
+                chosen = opt
+                break
+        if chosen is None and options:
+            chosen = options[0]
+        if chosen and chosen.get("optionId"):
+            resp = {"jsonrpc": "2.0", "id": rid,
+                    "result": {"outcome": {"outcome": "selected", "optionId": chosen["optionId"]}}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"outcome": {"outcome": "cancelled"}}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid,
+                "error": {"code": -32601, "message": f"Method not supported: {method}"}}
+    try:
+        _agy_acp_send_json(proc, stdin_lock, resp)
+    except Exception:
+        pass
+
+
+def _agy_acp_close_proc(proc, stdin_lock=None, cid=None, close_id=None):
+    if cid and close_id and proc.poll() is None:
+        try:
+            _agy_acp_send_json(
+                proc, stdin_lock or threading.Lock(),
+                {"jsonrpc": "2.0", "id": close_id, "method": "session/close", "params": {"sessionId": cid}},
+            )
+        except Exception:
+            pass
+    try:
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=4)
+    except Exception:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def _agy_acp_err_text(resp, fallback="ACP 调用失败"):
+    if not resp:
+        return fallback
+    err = resp.get("error")
+    if isinstance(err, dict):
+        msg = err.get("message") or json.dumps(err, ensure_ascii=False)
+        data = err.get("data")
+        if data:
+            msg = f"{msg} ({data})"
+        return msg[:400]
+    return (str(err) if err else fallback)[:400]
+
+
+def _agy_acp_open_session(agy_exe, app_data_dir, cid, cwd, timeout=20):
+    """启动 agy acp 并完成 initialize + session/resume（失败回退 session/load）。"""
+    proc = subprocess.Popen(
+        _agy_acp_cmd(agy_exe, app_data_dir),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", bufsize=1, cwd=cwd,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    stdin_lock = threading.Lock()
+    msg_q = queue.Queue()
+    stderr_lines = deque(maxlen=20)
+
+    def _drain_stderr():
+        try:
+            for line in proc.stderr:
+                s = line.strip()
+                if s:
+                    stderr_lines.append(s)
+        except Exception:
+            pass
+
+    def _read_stdout():
+        try:
+            for line in proc.stdout:
+                s = line.strip()
+                if s:
+                    msg_q.put(s)
+        except Exception:
+            pass
+        finally:
+            msg_q.put(None)
+
+    threading.Thread(target=_drain_stderr, daemon=True).start()
+    threading.Thread(target=_read_stdout, daemon=True).start()
+
+    def _call(rid, method, params, call_timeout=15):
+        _agy_acp_send_json(proc, stdin_lock, {"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        end = time.time() + call_timeout
+        while time.time() < end:
+            rem = max(0.05, min(0.5, end - time.time()))
+            try:
+                line = msg_q.get(timeout=rem)
+            except queue.Empty:
+                if proc.poll() is not None and msg_q.empty():
+                    tail = " | ".join(stderr_lines)
+                    raise RuntimeError(f"ACP 进程退出 (code={proc.returncode}): {tail or '无输出'}")
+                continue
+            if line is None:
+                tail = " | ".join(stderr_lines)
+                raise RuntimeError(f"ACP 进程提前结束: {tail or '无输出'}")
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if "id" in o and "method" in o:
+                _agy_acp_handle_server_request(proc, stdin_lock, o)
+                continue
+            if o.get("id") == rid:
+                return o
+        raise RuntimeError(f"ACP {method} 超时 ({call_timeout}s)")
+
+    try:
+        r_init = _call(
+            1, "initialize",
+            {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "agy-bridge", "version": "2.0"}},
+            call_timeout=min(12, timeout),
+        )
+        if "error" in r_init:
+            raise RuntimeError(_agy_acp_err_text(r_init, "ACP initialize 失败"))
+
+        r_res = _call(2, "session/resume", {"sessionId": cid, "cwd": cwd, "mcpServers": []}, call_timeout=min(15, timeout))
+        next_id = 3
+        if "error" in r_res:
+            r_load = _call(3, "session/load", {"sessionId": cid, "cwd": cwd, "mcpServers": []}, call_timeout=min(15, timeout))
+            next_id = 4
+            if "error" in r_load:
+                tail = " | ".join(stderr_lines)
+                msg = _agy_acp_err_text(r_load, _agy_acp_err_text(r_res, "打开会话失败"))
+                raise RuntimeError(f"{msg}" + (f" [{tail}]" if tail else ""))
+            session_info = r_load.get("result") or {}
+        else:
+            session_info = r_res.get("result") or {}
+        return proc, stdin_lock, msg_q, stderr_lines, next_id, session_info
+    except Exception:
+        _agy_acp_close_proc(proc, stdin_lock)
+        raise
+
+
+def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepted_ev):
+    """后台线程：消费 ACP 输出、处理排队提示词，并在结束后清理进程。"""
+    proc = state["proc"]
+    stdin_lock = state["stdin_lock"]
+    msg_q = state["msg_q"]
+    stderr_lines = state["stderr_lines"]
+    try:
+        while True:
+            try:
+                line = msg_q.get(timeout=1.0)
+            except queue.Empty:
+                if proc.poll() is not None and msg_q.empty():
+                    if not cur_done_ev.is_set():
+                        tail = " | ".join(stderr_lines)
+                        cur_res.update({"ok": False, "error": f"ACP 进程意外退出 (code={proc.returncode}): {tail or '无输出'}"})
+                    break
+                continue
+            if line is None:
+                if not cur_done_ev.is_set():
+                    tail = " | ".join(stderr_lines)
+                    cur_res.update({"ok": False, "error": f"ACP 连接已关闭: {tail or '无输出'}"})
+                break
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if "id" in o and "method" in o:
+                accepted_ev.set()
+                _agy_acp_handle_server_request(proc, stdin_lock, o)
+                continue
+            if o.get("method") == "session/update":
+                accepted_ev.set()
+                continue
+            if o.get("id") == cur_prompt_id:
+                accepted_ev.set()
+                if "error" in o:
+                    cur_res.update({"ok": False, "error": _agy_acp_err_text(o, "session/prompt 失败")})
+                else:
+                    cur_res.update({"ok": True, "transport": "agy-acp", "result": o.get("result") or {}})
+                cur_done_ev.set()
+
+                next_item = None
+                with _agy_turns_lock:
+                    if state["queue"] and not state["cancel_sent"]:
+                        next_item = state["queue"].popleft()
+                    elif _agy_active_turns.get(cid) is state:
+                        _agy_active_turns.pop(cid, None)
+                if next_item is None:
+                    break
+                next_text, cur_done_ev, cur_res = next_item
+                cur_prompt_id = state["next_id"]
+                state["next_id"] += 1
+                try:
+                    _agy_acp_send_json(
+                        proc, stdin_lock,
+                        {"jsonrpc": "2.0", "id": cur_prompt_id, "method": "session/prompt",
+                         "params": {"sessionId": cid, "prompt": [{"type": "text", "text": next_text}]}},
+                    )
+                except Exception as e:
+                    cur_res.update({"ok": False, "error": f"发送排队消息失败: {e}"})
+                    cur_done_ev.set()
+                    break
+    finally:
+        leftover = []
+        with _agy_turns_lock:
+            if _agy_active_turns.get(cid) is state:
+                _agy_active_turns.pop(cid, None)
+            while state["queue"]:
+                leftover.append(state["queue"].popleft())
+        accepted_ev.set()
+        if not cur_done_ev.is_set():
+            if not cur_res:
+                cur_res.update({"ok": False, "error": "ACP 会话提前结束"})
+            cur_done_ev.set()
+        for _, q_ev, q_res in leftover:
+            q_res.update({"ok": False, "error": "会话已结束或被中断，排队消息未发送"})
+            q_ev.set()
+        close_id = state["next_id"]
+        state["next_id"] += 1
+        _agy_acp_close_proc(proc, stdin_lock, cid=cid, close_id=close_id)
+        try:
+            audit("agy_acp_done", id=cid, ok=bool(cur_res.get("ok")), app_data_dir=state["app_data_dir"])
+        except Exception:
+            pass
+
+
+def agy_send(cid, content, wait=False, timeout=300):
+    """通过官方 Antigravity CLI (`agy acp`) 向指定会话发送消息。"""
+    agy_exe = resolve_agy_cli()
+    if not agy_exe:
+        env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        if env_addr and env_token:
+            addr, token = resolve_conn(force=True)
+            j = agentapi(["send-message", cid, content], addr, token)
+            if "error" in j:
+                return {"ok": False, "error": j["error"]}
+            return {"ok": True, "transport": "agentapi", "result": j.get("response", j)}
+        raise RuntimeError("未找到官方 Antigravity CLI (agy.exe)，请先安装：irm https://antigravity.google/cli/install.ps1 | iex")
+
+    queued_ev = None
+    queued_res = None
+    with _agy_cid_lock(cid):
+        with _agy_turns_lock:
+            existing = _agy_active_turns.get(cid)
+            if existing and not existing.get("cancel_sent"):
+                queued_ev = threading.Event()
+                queued_res = {}
+                existing["queue"].append((content, queued_ev, queued_res))
+                app_dir = existing["app_data_dir"]
+        if queued_ev is None:
+            app_dir = _agy_app_data_dir(cid)
+            cwd = _agy_session_cwd(cid)
+            proc, stdin_lock, msg_q, stderr_lines, next_id, _ = _agy_acp_open_session(
+                agy_exe, app_dir, cid, cwd, timeout=20,
+            )
+            prompt_id = next_id
+            state = {
+                "proc": proc,
+                "stdin_lock": stdin_lock,
+                "msg_q": msg_q,
+                "stderr_lines": stderr_lines,
+                "app_data_dir": app_dir,
+                "next_id": next_id + 1,
+                "queue": deque(),
+                "cancel_sent": False,
+            }
+            first_done_ev = threading.Event()
+            first_res = {}
+            accepted_ev = threading.Event()
+            with _agy_turns_lock:
+                _agy_active_turns[cid] = state
+            try:
+                _agy_acp_send_json(
+                    proc, stdin_lock,
+                    {"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
+                     "params": {"sessionId": cid, "prompt": [{"type": "text", "text": content}]}},
+                )
+            except Exception:
+                with _agy_turns_lock:
+                    if _agy_active_turns.get(cid) is state:
+                        _agy_active_turns.pop(cid, None)
+                _agy_acp_close_proc(proc, stdin_lock)
+                raise
+            driver = threading.Thread(
+                target=_agy_drive_acp_turn,
+                args=(cid, state, prompt_id, first_done_ev, first_res, accepted_ev),
+                daemon=True,
+            )
+            driver.start()
+
+    if queued_ev is not None:
+        if not wait:
+            return {"ok": True, "transport": "agy-acp", "app_data_dir": app_dir, "queued": True}
+        if not queued_ev.wait(timeout):
+            raise RuntimeError(f"等待排队回复超时 ({timeout}s)")
+        return queued_res
+
+    if wait:
+        if not first_done_ev.wait(timeout):
+            agy_stop(cid)
+            driver.join(timeout=5)
+            raise RuntimeError(f"等待 ACP 回复超时 ({timeout}s)")
+        with _agy_turns_lock:
+            still_active = _agy_active_turns.get(cid) is state
+        if not still_active:
+            driver.join(timeout=5)
+        return first_res
+
+    accepted_ev.wait(2.5)
+    if first_done_ev.is_set() and not first_res.get("ok", True):
+        return {"ok": False, "error": first_res.get("error", "发送失败")}
+    return {"ok": True, "transport": "agy-acp", "app_data_dir": app_dir, "accepted": True}
+
+
+def agy_stop(cid):
+    """中断正在通过桥接 ACP 运行的 Antigravity 会话。"""
+    with _agy_turns_lock:
+        state = _agy_active_turns.get(cid)
+        if not state:
+            return {
+                "ok": False,
+                "error": "该会话没有通过桥接运行的任务（若正在 Antigravity 桌面端运行，请在桌面客户端中停止）",
+            }
+        state["cancel_sent"] = True
+        leftover = []
+        while state["queue"]:
+            leftover.append(state["queue"].popleft())
+    for _, q_ev, q_res in leftover:
+        q_res.update({"ok": False, "error": "会话已中断"})
+        q_ev.set()
+    try:
+        _agy_acp_send_json(
+            state["proc"], state["stdin_lock"],
+            {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": cid}},
+        )
+        return {"ok": True, "note": "已发送中断指令"}
+    except Exception as e:
+        return {"ok": False, "error": f"发送中断指令失败: {e}"}
+
+
+def agy_health(force=False):
+    """检查官方 Antigravity CLI 可用性（带 30 秒缓存）。"""
+    now = time.time()
+    with _agy_health_lock:
+        if not force and _agy_health_cache["val"] is not None and (now - _agy_health_cache["ts"]) < 30:
+            return _agy_health_cache["val"]
+
+    agy_exe = resolve_agy_cli()
+    if agy_exe:
+        ver = _agy_cli_version(agy_exe)
+        res = {
+            "ok": bool(ver),
+            "transport": "agy-cli",
+            "version": ver,
+            "exe": agy_exe,
+            "has_db": bool(_agy_summary_dbs()),
+            "error": "" if ver else "agy.exe 无法执行",
+        }
+    else:
+        env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        if env_addr and env_token:
+            try:
+                addr, token = resolve_conn(force=force)
+                res = {"ok": bool(addr and token), "transport": "agentapi", "addr": addr or "", "error": ""}
+            except Exception as e:
+                res = {"ok": False, "transport": "agentapi", "error": str(e)}
+        else:
+            res = {"ok": False, "transport": "agy-cli", "error": "未找到官方 Antigravity CLI (agy.exe)"}
+
+    with _agy_health_lock:
+        _agy_health_cache.update(ts=time.time(), val=res)
+    return res
+
+
+def agy_session_meta(cid):
+    """通过官方 agy acp 读取会话元数据（供 CLI `meta` 子命令使用）。"""
+    agy_exe = resolve_agy_cli()
+    if not agy_exe:
+        env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        if env_addr and env_token:
+            addr, token = resolve_conn()
+            return agentapi(["get-conversation-metadata", cid], addr, token)
+        raise RuntimeError("未找到官方 Antigravity CLI (agy.exe)")
+    app_dir = _agy_app_data_dir(cid)
+    cwd = _agy_session_cwd(cid)
+    proc, stdin_lock, _, _, next_id, session_info = _agy_acp_open_session(agy_exe, app_dir, cid, cwd, timeout=20)
+    _agy_acp_close_proc(proc, stdin_lock, cid=cid, close_id=next_id)
+    return {"ok": True, "transport": "agy-acp", "app_data_dir": app_dir, "cwd": cwd, "session": session_info}
+
+
 # ---------- 采集 ----------
 def collect_projects():
     """从会话元数据聚合项目列表：project_id -> 名称(取自工作区路径末段) + 工作区路径。"""
-    db_path = os.path.join(AGY, "conversation_summaries.db")
-    c = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
     projects = {}
-    for pid, ws, title in c.execute("select project_id,workspace_uris,title from conversation_summaries"):
-        if not pid or pid == "outside-of-project":
-            continue
-        if pid in projects:
-            continue
-        # 从 workspace_uris 取第一个路径末段作为项目名
-        name = pid[:8]
-        m = re.search(r"file:///?([^\[\]/]+(?:/[^\[\]\"]+)*)", ws or "")
-        if m:
-            raw = m.group(1).replace("%3A", ":").rstrip("/")
-            seg = [s for s in raw.split("/") if s]
-            if seg:
-                name = seg[-1]
-        projects[pid] = {"id": pid, "name": name, "workspace": ws or ""}
-    c.close()
+    for db_path in _agy_summary_dbs():
+        c = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
+        try:
+            for pid, ws, title in c.execute("select project_id,workspace_uris,title from conversation_summaries"):
+                if not pid or pid == "outside-of-project":
+                    continue
+                if pid in projects:
+                    continue
+                # 从 workspace_uris 取第一个路径末段作为项目名
+                name = pid[:8]
+                m = re.search(r"file:///?([^\[\]/]+(?:/[^\[\]\"]+)*)", ws or "")
+                if m:
+                    raw = unquote(m.group(1)).rstrip("/")
+                    seg = [s for s in raw.split("/") if s]
+                    if seg:
+                        name = seg[-1]
+                projects[pid] = {"id": pid, "name": name, "workspace": ws or ""}
+        finally:
+            c.close()
     return list(projects.values())
 
 
@@ -344,7 +1059,7 @@ def _iso_ms(s):
 
 def _agy_last_msg_ts(cid):
     """读会话 transcript 尾部，取最后一条有效模型回复的时间戳（毫秒）。"""
-    p = os.path.join(AGY, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    p = _agy_transcript_path(cid)
     if not os.path.exists(p):
         return 0
     last = 0
@@ -378,13 +1093,14 @@ def agy_pins():
         order = json.loads(v) if isinstance(v, str) else (v or [])
     except Exception:
         pass
-    try:
-        for f in glob.glob(os.path.join(AGY, "annotations", "*.pbtxt")):
-            cid = os.path.basename(f)[:-6]
-            if cid not in order and "pinned:true" in open(f, "r", encoding="utf-8", errors="replace").read().replace(" ", ""):
-                order.append(cid)
-    except Exception:
-        pass
+    for base in (AGY, AGY_CLI_HOME):
+        try:
+            for f in glob.glob(os.path.join(base, "annotations", "*.pbtxt")):
+                cid = os.path.basename(f)[:-6]
+                if cid not in order and "pinned:true" in open(f, "r", encoding="utf-8", errors="replace").read().replace(" ", ""):
+                    order.append(cid)
+        except Exception:
+            pass
     return order
 
 
@@ -412,20 +1128,31 @@ def codex_pins():
 
 def collect(visible_only=True):
     pins = agy_pins()
-    db_path = os.path.join(AGY, "conversation_summaries.db")
-    conv = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
-    cols = [r[1] for r in conv.execute("PRAGMA table_info(conversation_summaries)")]
     summaries = {}
-    for row in conv.execute("select * from conversation_summaries"):
-        d = dict(zip(cols, row))
-        summaries[d["conversation_id"]] = d
-    conv.close()
+    for db_path in _agy_summary_dbs():
+        conv = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
+        try:
+            cols = [r[1] for r in conv.execute("PRAGMA table_info(conversation_summaries)")]
+            for row in conv.execute("select * from conversation_summaries"):
+                d = dict(zip(cols, row))
+                cid = d.get("conversation_id")
+                if not cid:
+                    continue
+                prev = summaries.get(cid)
+                if not prev or (d.get("last_modified_time") or "") > (prev.get("last_modified_time") or ""):
+                    summaries[cid] = d
+        finally:
+            conv.close()
 
     archived = {}
-    for f in glob.glob(os.path.join(AGY, "annotations", "*.pbtxt")):
-        cid = os.path.basename(f)[:-6]
-        text = open(f, "r", encoding="utf-8", errors="replace").read().replace(" ", "")
-        archived[cid] = "archived:true" in text
+    for base in (AGY, AGY_CLI_HOME):
+        for f in glob.glob(os.path.join(base, "annotations", "*.pbtxt")):
+            cid = os.path.basename(f)[:-6]
+            text = open(f, "r", encoding="utf-8", errors="replace").read().replace(" ", "")
+            if "archived:true" in text:
+                archived[cid] = True
+            elif cid not in archived:
+                archived[cid] = False
 
     # 统计每个父会话下正在运行的子 agent（status RUNNING 或 not_fully_idle）
     active_children = {}
@@ -448,7 +1175,7 @@ def collect(visible_only=True):
         ws = (d.get("workspace_uris", "") or "").replace('["file://', "").replace('"]', "").replace('"', "").replace("\\", "/")
         st = d.get("status", "")
         nfi = d.get("not_fully_idle", 0)
-        if "RUNNING" in st or nfi:
+        if _agy_is_running(cid) or "RUNNING" in st or nfi:
             live = "running"
         elif killed:
             live = "killed"
@@ -531,7 +1258,7 @@ def read_transcript(cid, limit=100):
       - 系统消息 / 错误消息 / 检查点
     判断依据：只保留 USER_INPUT 和有 content 的 PLANNER_RESPONSE。
     """
-    p = os.path.join(AGY, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    p = _agy_transcript_path(cid)
     if not os.path.exists(p):
         return []
     out = []
@@ -838,13 +1565,7 @@ def codex_send(tid, content):
     codex_exe = resolve_codex_exe()
     if not codex_exe:
         raise RuntimeError("未找到 codex.exe（已检查默认安装路径、PATH 及运行中进程）")
-    with _codex_pending_model_lock:
-        pending = dict(_codex_pending_model.get(tid) or {})
     cmd = [codex_exe, "queue", "--thread", tid, "--message", content]
-    if pending.get("model"):
-        cmd += ["--model", pending["model"]]
-    if pending.get("effort"):
-        cmd += ["-c", f'model_reasoning_effort="{pending["effort"]}"']
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
     out = (r.stdout or "").strip()
     err = (r.stderr or "").strip()
@@ -852,10 +1573,6 @@ def codex_send(tid, content):
         # 去掉 CLI 启动时的无害 warning
         tail = "\n".join(x for x in err.splitlines() if "stale arg0" not in x)
         raise RuntimeError((tail or out or "queue 失败")[:400])
-    if pending:
-        with _codex_pending_model_lock:
-            if _codex_pending_model.get(tid) == pending:
-                _codex_pending_model.pop(tid, None)
     return {"stdout": out[-400:], "stderr": err[-200:]}
 
 
@@ -1086,10 +1803,6 @@ def _codex_rpc_raw(method, params=None, capabilities=None):
                 pass
 
 
-_codex_pending_model_lock = threading.Lock()
-_codex_pending_model = {}  # tid -> {"model": str, "effort": str}
-
-
 def codex_models():
     """返回 Codex 可用模型目录 + 每个模型支持的推理强度。"""
     d = _codex_rpc_raw("model/list", {})
@@ -1116,23 +1829,11 @@ def codex_model_current(tid=""):
     if tid:
         d = _codex_rpc(tid, "thread/read", {"includeTurns": False})
         th = d.get("thread") or d
-        model = th.get("model") or ""
-        effort = th.get("reasoningEffort") or ""
-        deferred = False
-        with _codex_pending_model_lock:
-            pending = _codex_pending_model.get(tid)
-            if pending:
-                model = pending.get("model") or model
-                effort = pending.get("effort") or effort
-                deferred = True
-        out = {
+        return {
             "ok": True, "scope": "thread",
-            "model": model,
-            "effort": effort,
+            "model": th.get("model") or "",
+            "effort": th.get("reasoningEffort") or "",
         }
-        if deferred:
-            out["deferred"] = True
-        return out
     d = _codex_rpc_raw("config/read", {"key": "model"})
     cfg = d.get("config") or {}
     return {
@@ -1156,24 +1857,13 @@ def codex_model_update(tid, model="", effort=""):
         result = _codex_rpc(tid, "thread/settings/update", {"settings": settings},
                             capabilities={"experimentalApi": True})
     except Exception as e:
-        if any(k in str(e) for k in ("already has an active writer", "thread-writer-locks", "Access is denied")):
-            with _codex_pending_model_lock:
-                pending = _codex_pending_model.setdefault(tid, {})
-                if model:
-                    pending["model"] = model
-                if effort:
-                    pending["effort"] = effort
-                snap = dict(pending)
+        msg = str(e)
+        if any(k in msg for k in ("already has an active writer", "thread-writer-locks", "Access is denied", "thread not found")):
             return {
-                "ok": True,
-                "deferred": True,
-                "verified": False,
-                "actual": {"model": snap.get("model", ""), "effort": snap.get("effort", "")},
-                "note": "该会话当前由 Codex 桌面端持有，已暂存新模型，将在通过本页发送下一条消息时生效",
+                "ok": False,
+                "error": "该会话当前由 Codex 桌面端持有，桥接无法从外部切换模型，请在 Codex 客户端中切换。",
             }
         raise
-    with _codex_pending_model_lock:
-        _codex_pending_model.pop(tid, None)
     # 主动读回验证：桌面端持锁时 RPC 可能返回 ok 但未真正生效，不能假装成功
     actual = {}
     try:
@@ -1191,7 +1881,7 @@ def codex_model_update(tid, model="", effort=""):
 
 def agy_model_current(cid):
     """从 AGY 本地 transcript 解析会话最近使用的模型（只读）。"""
-    tp = os.path.join(AGY, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    tp = _agy_transcript_path(cid)
     if not os.path.exists(tp):
         return {"ok": False, "error": "未找到会话 transcript"}
     last = ""
@@ -1208,7 +1898,7 @@ def agy_model_current(cid):
     except Exception as e:
         return {"ok": False, "error": str(e)[:200]}
     return {"ok": True, "model": last, "switchable": False,
-            "note": "Antigravity 模型在会话创建时确定，agentapi 不支持对已有会话切换"}
+            "note": "Antigravity 模型在会话创建时确定，桥接暂不支持对已有会话切换"}
 
 
 def _codex_rpc(tid, method, params, capabilities=None):
@@ -1320,7 +2010,7 @@ AGY_GOAL_NOTE = (
 def agy_goal(cid):
     """AGY 的 /goal 没有独立存储：从 transcript 找最后一条以 /goal 开头的用户输入，
     再看其后模型回复里的 GOAL_COMPLETE / GOAL_CANCELLED 标记判定状态。"""
-    p = os.path.join(AGY, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    p = _agy_transcript_path(cid)
     if not os.path.exists(p):
         return None
     goal = None
@@ -1334,7 +2024,8 @@ def agy_goal(cid):
                 typ, content = o.get("type", ""), o.get("content") or ""
                 if typ == "USER_INPUT" and o.get("source") == "USER_EXPLICIT":
                     m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
-                    txt = (m.group(1) if m else content).strip()
+                    txt = (m.group(1) if m else content)
+                    txt = re.sub(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT)>.*?</\1>", "", txt, flags=re.S).strip()
                     if txt.startswith("/goal"):
                         goal = {"objective": txt[5:].strip(), "status": "active", "updatedAt": _iso_ms(o.get("created_at"))}
                 elif typ == "SYSTEM_MESSAGE" and _is_bridge_msg(content) and "/goal" in content \
@@ -1358,19 +2049,12 @@ def agy_goal_set(cid, objective):
     objective = objective.strip()
     if not objective:
         return {"ok": False, "error": "目标内容为空"}
-    addr, token = resolve_conn(force=True)
     content = f"/goal {objective}\n\n<ADDITIONAL_METADATA>\n/goal is a [Slash Command]:\n{AGY_GOAL_NOTE}\n</ADDITIONAL_METADATA>"
-    j = agentapi(["send-message", cid, content], addr, token)
-    if "error" in j:
-        return {"ok": False, "error": j["error"]}
-    return {"ok": True}
+    return agy_send(cid, content)
 
 
 def agy_goal_cancel(cid):
-    addr, token = resolve_conn(force=True)
-    j = agentapi(["send-message", cid,
-                  "取消当前 /goal 目标，停止继续执行。请在回复中包含 <!-- GOAL_CANCELLED -->。"], addr, token)
-    return {"ok": False, "error": j["error"]} if "error" in j else {"ok": True}
+    return agy_send(cid, "取消当前 /goal 目标，停止继续执行。请在回复中包含 <!-- GOAL_CANCELLED -->。")
 
 
 def codex_quota():
@@ -1817,9 +2501,7 @@ def send_session(node, tab, sid, text, mid):
     if not node["url"]:
         if tab == "agy":
             def f():
-                addr, token = resolve_conn(force=True)
-                j = agentapi(["send-message", sid, text], addr, token)
-                return {"ok": False, "error": j["error"]} if "error" in j else {"ok": True}
+                return agy_send(sid, text)
         else:
             def f():
                 codex_send(sid, text)
@@ -2377,8 +3059,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/health":
             try:
-                addr, token = resolve_conn()
-                self._json({"ok": bool(addr and token), "addr": addr or ""})
+                self._json(agy_health())
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
@@ -2605,16 +3286,23 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
+        if u.path == "/api/stop":
+            try:
+                cid = data.get("id", "")
+                if not cid:
+                    self._json({"ok": False, "error": "缺少 id"})
+                    return
+                r = agy_stop(cid)
+                self._json({"ok": bool(r.get("ok")), "result": r, "error": r.get("error", "")})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
         if u.path != "/api/send":
             self._json({"ok": False, "error": "not found"}, 404)
             return
         try:
             def _do_send():
-                addr, token = resolve_conn(force=True)
-                j = agentapi(["send-message", cid, content], addr, token)
-                if "error" in j:
-                    return {"ok": False, "error": j["error"]}
-                return {"ok": True, "result": j.get("response", j)}
+                return agy_send(cid, content)
 
             cid, content = data.get("id", ""), data.get("content", "")
             if not cid or not content:
@@ -2724,16 +3412,14 @@ def cmd_status(args):
 
 
 def cmd_meta(args):
-    addr, token = resolve_conn()
-    print(json.dumps(agentapi(["get-conversation-metadata", args.id], addr, token), ensure_ascii=False, indent=2))
+    print(json.dumps(agy_session_meta(args.id), ensure_ascii=False, indent=2))
 
 
 def cmd_send(args):
     if args.dry_run:
         print(f"[DRY-RUN] send {args.id[:8]}: {args.content}")
         return
-    addr, token = resolve_conn(force=True)
-    print(json.dumps(agentapi(["send-message", args.id, args.content], addr, token), ensure_ascii=False, indent=2))
+    print(json.dumps(agy_send(args.id, args.content, wait=True), ensure_ascii=False, indent=2))
 
 
 def main():

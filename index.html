@@ -1479,6 +1479,7 @@
         health: '/api/health',
         transcript: id => '/api/transcript/' + encodeURIComponent(id) + '?brief=500&limit=' + fetchLimit,
         send: '/api/send',
+        stop: '/api/stop',
         goal: '/api/goal'
       },
       codex: {
@@ -1799,7 +1800,11 @@
                    unavailable: '本机接口暂不可用' }[j.state] || 'WorkBuddy 未就绪');
           } else {
             ok = !!j.ok;
-            title = ok ? (AGENTS[t].name + ' 服务可达') : (AGENTS[t].name + ' 服务不可达');
+            if (ok) {
+              title = AGENTS[t].name + (j.version ? ' CLI ' + j.version : ' 服务') + ' 已就绪';
+            } else {
+              title = AGENTS[t].name + (j.error ? '：' + j.error : ' 服务不可达');
+            }
           }
         } catch (e) { title = AGENTS[t].name + ' 服务不可达'; }
         dot.className = 'health-dot ' + (ok ? 'ok' : 'bad');
@@ -2015,7 +2020,7 @@
 
     function updateStopAndLiveUI() {
       const stopBtn = document.getElementById('stopBtn');
-      const showStop = !!(cur && (curTab === 'codex' || curTab === 'workbuddy') && curLive === 'running');
+      const showStop = !!(cur && apiBase().stop && curLive === 'running');
       stopBtn.classList.toggle('on', showStop);
 
       const badgeBox = document.getElementById('chatStatusBadges');
@@ -2089,6 +2094,7 @@
     async function applyModelUpdate() {
       if (modelBusy || !cur) return;
       modelBusy = true;
+      let revert = false;
       try {
         const model = document.getElementById('modelSel').value;
         const effort = document.getElementById('effortSel').value;
@@ -2105,9 +2111,15 @@
           toast(j.verified !== false && okM && okE ? '模型设置已更新' : ('已提交：' + (j.note || '桌面端会话可能不立即生效')));
         } else {
           toast('切换失败：' + (j.error || '未知错误'));
+          revert = true;
         }
-      } catch (e) { toast('切换失败：网络异常'); }
-      finally { modelBusy = false; }
+      } catch (e) {
+        toast('切换失败：网络异常');
+        revert = true;
+      } finally {
+        modelBusy = false;
+        if (revert) loadModelInfo();
+      }
     }
 
     function computeMsgSig(list) {
@@ -2748,7 +2760,7 @@
     }
 
     async function stopConv() {
-      if (!cur || (curTab !== 'codex' && curTab !== 'workbuddy')) return;
+      if (!cur || !apiBase().stop) return;
       if (!confirm('确定停止当前会话？未完成的任务会被中断。')) return;
       const btn = document.getElementById('stopBtn');
       btn.disabled = true;
