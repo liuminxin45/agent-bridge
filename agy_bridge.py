@@ -54,7 +54,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs, unquote, urlencode
 
 from bridge import (
     BridgeError,
@@ -201,9 +201,15 @@ def _cmdline(pid):
         k32.CloseHandle(h)
 
 
-def _find_running_exes(exe_name):
-    """Windows 下通过 Toolhelp32 枚举运行中进程并返回去重后的可执行文件路径列表。"""
+def _find_session_exes(exe_names):
+    """Windows 下通过 Toolhelp32 枚举当前交互会话中指定进程名的去重可执行文件路径列表。"""
     if os.name != "nt":
+        return []
+    if isinstance(exe_names, str):
+        targets = {exe_names.lower()}
+    else:
+        targets = {str(n).lower() for n in (exe_names or ()) if n}
+    if not targets:
         return []
     TH32CS_SNAPPROCESS = 0x00000002
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -228,8 +234,13 @@ def _find_running_exes(exe_name):
     k32.OpenProcess.restype = wt.HANDLE
     k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
     k32.QueryFullProcessImageNameW.restype = wt.BOOL
+    k32.ProcessIdToSessionId.argtypes = [wt.DWORD, ctypes.POINTER(wt.DWORD)]
+    k32.ProcessIdToSessionId.restype = wt.BOOL
     k32.CloseHandle.argtypes = [wt.HANDLE]
     k32.CloseHandle.restype = wt.BOOL
+
+    my_sid = wt.DWORD(0)
+    filter_sid = bool(k32.ProcessIdToSessionId(os.getpid(), ctypes.byref(my_sid)))
 
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snap or snap == ctypes.c_void_p(-1).value:
@@ -241,28 +252,38 @@ def _find_running_exes(exe_name):
         pe.dwSize = ctypes.sizeof(pe)
         if not k32.Process32FirstW(snap, ctypes.byref(pe)):
             return []
-        target = exe_name.lower()
         while True:
-            if pe.szExeFile.lower() == target:
-                h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pe.th32ProcessID)
-                if h:
-                    try:
-                        buf = ctypes.create_unicode_buffer(1024)
-                        sz = wt.DWORD(len(buf))
-                        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
-                            path = buf.value
-                            if path and os.path.exists(path):
-                                key = os.path.normcase(os.path.realpath(path))
-                                if key not in seen:
-                                    seen.add(key)
-                                    found.append(path)
-                    finally:
-                        k32.CloseHandle(h)
+            if pe.szExeFile.lower() in targets:
+                sid_ok = True
+                if filter_sid:
+                    proc_sid = wt.DWORD(0)
+                    if k32.ProcessIdToSessionId(pe.th32ProcessID, ctypes.byref(proc_sid)):
+                        sid_ok = (proc_sid.value == my_sid.value)
+                if sid_ok:
+                    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pe.th32ProcessID)
+                    if h:
+                        try:
+                            buf = ctypes.create_unicode_buffer(1024)
+                            sz = wt.DWORD(len(buf))
+                            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                                path = buf.value
+                                if path and os.path.exists(path):
+                                    key = os.path.normcase(os.path.realpath(path))
+                                    if key not in seen:
+                                        seen.add(key)
+                                        found.append(path)
+                        finally:
+                            k32.CloseHandle(h)
             if not k32.Process32NextW(snap, ctypes.byref(pe)):
                 break
     finally:
         k32.CloseHandle(snap)
     return found
+
+
+def _find_running_exes(exe_name):
+    """Windows 下通过 Toolhelp32 枚举运行中进程并返回去重后的可执行文件路径列表。"""
+    return _find_session_exes((exe_name,))
 
 
 def _find_running_exe(exe_name):
@@ -348,6 +369,71 @@ _codex_ver_cache = {}  # (exe_path, mtime) -> version tuple
 _codex_exe_cache = (None, 0.0)
 
 
+def _find_codex_msix_package():
+    """查找 Windows Store / MSIX 版 OpenAI Codex 桌面客户端信息，避免枚举受限的 WindowsApps 目录。"""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+        import xml.etree.ElementTree as ET
+    except Exception:
+        return None
+
+    reg_path = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+    best = None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as k:
+            i = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(k, i)
+                    i += 1
+                except OSError:
+                    break
+                if not sub.lower().startswith("openai.codex_"):
+                    continue
+                try:
+                    with winreg.OpenKey(k, sub) as sk:
+                        pkg_root, _ = winreg.QueryValueEx(sk, "PackageRootFolder")
+                except OSError:
+                    continue
+                if not pkg_root or not os.path.isdir(pkg_root):
+                    continue
+                parts = sub.split("_")
+                ver_parts = parts[1].split(".") if len(parts) > 1 else []
+                ver_key = tuple(int(x) for x in ver_parts if x.isdigit())
+                pub_id = sub.split("__", 1)[1] if "__" in sub else parts[-1]
+                pfn = f"{parts[0]}_{pub_id}" if pub_id else sub
+                if best is None or ver_key > best[0]:
+                    best = (ver_key, pfn, pkg_root)
+    except OSError:
+        return None
+
+    if not best:
+        return None
+    _, pfn, pkg_root = best
+    app_id, app_exe = "App", "ChatGPT.exe"
+    manifest = os.path.join(pkg_root, "AppxManifest.xml")
+    if os.path.isfile(manifest):
+        try:
+            root = ET.parse(manifest).getroot()
+            for el in root.iter():
+                if el.tag.endswith("Application") and el.attrib.get("Id") and el.attrib.get("Executable"):
+                    app_id = el.attrib["Id"]
+                    app_exe = el.attrib["Executable"]
+                    break
+        except Exception:
+            pass
+    cli_exe = os.path.join(pkg_root, "app", "resources", "codex.exe")
+    return {
+        "pfn": pfn,
+        "root": pkg_root,
+        "app_id": app_id,
+        "exe_name": os.path.basename(app_exe),
+        "cli_exe": cli_exe if os.path.exists(cli_exe) else "",
+    }
+
+
 def _codex_version_key(exe_path):
     """解析 `codex.exe --version` 输出为可比较元组，正式版优先于同版本预发布版。"""
     try:
@@ -422,6 +508,9 @@ def resolve_codex_exe():
                 add_candidate(os.path.join(base_dir, rel_bin))
 
     add_candidate(CODEX_EXE)
+    msix_info = _find_codex_msix_package()
+    if msix_info and msix_info.get("cli_exe"):
+        add_candidate(msix_info["cli_exe"])
 
     best = max(candidates, key=_codex_version_key) if candidates else None
     if not best and which_cmd and os.path.exists(which_cmd):
@@ -430,6 +519,391 @@ def resolve_codex_exe():
         with _codex_exe_lock:
             _codex_exe_cache = (best, time.time())
     return best
+
+
+def is_agy_installed():
+    """检测本机是否安装了 Antigravity（CLI / 桌面服务端 / 会话数据库 / 显式环境变量任一存在）。"""
+    return bool(
+        resolve_agy_cli()
+        or os.path.exists(resolve_ls_exe())
+        or _agy_summary_dbs()
+        or os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        or resolve_client_launch_target("agy")
+    )
+
+
+def is_codex_installed():
+    """检测本机是否安装了 Codex（codex.exe / MSIX 桌面端 / 本地状态数据库任一存在）。"""
+    return bool(resolve_codex_exe() or os.path.exists(CODEX_STATE) or resolve_client_launch_target("codex"))
+
+
+# ---------- 三端桌面客户端发现、存活探测与交互式拉起 ----------
+_CLIENT_LABELS = {
+    "agy": "Antigravity",
+    "codex": "Codex",
+    "workbuddy": "WorkBuddy",
+}
+_client_target_lock = threading.Lock()
+_client_target_cache = {}  # agent -> (spec_or_none, ts)
+_client_launch_lock = threading.Lock()
+_client_launch_ts = {}  # agent -> monotonic ts
+
+
+def _clean_reg_exe_path(raw_val):
+    s = str(raw_val or "").strip()
+    if not s:
+        return ""
+    if s.startswith('"') and '"' in s[1:]:
+        s = s[1:s.index('"', 1)]
+    elif "," in s:
+        s = s.split(",", 1)[0]
+    s = os.path.expandvars(s.strip().strip('"'))
+    if not s.lower().endswith(".exe") or "unins" in os.path.basename(s).lower():
+        return ""
+    return s if os.path.isfile(s) else ""
+
+
+def _find_uninstall_exe(keywords, preferred_names=()):
+    """从 Windows Uninstall 注册表搜索桌面端可执行文件（排除 CLI 目录）。"""
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+    except Exception:
+        return ""
+    kws = [k.lower() for k in keywords if k]
+    subkeys = (
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    )
+    bad_segments = ("\\bin\\", "\\resources\\", "\\node_modules\\")
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for sp in subkeys:
+            try:
+                with winreg.OpenKey(hive, sp) as root_k:
+                    i = 0
+                    while True:
+                        try:
+                            entry_name = winreg.EnumKey(root_k, i)
+                            i += 1
+                        except OSError:
+                            break
+                        try:
+                            with winreg.OpenKey(root_k, entry_name) as ek:
+                                try:
+                                    disp = str(winreg.QueryValueEx(ek, "DisplayName")[0] or "")
+                                except OSError:
+                                    disp = ""
+                                hay = f"{disp} {entry_name}".lower()
+                                if not any(k in hay for k in kws):
+                                    continue
+                                try:
+                                    inst = str(winreg.QueryValueEx(ek, "InstallLocation")[0] or "").strip().strip('"')
+                                except OSError:
+                                    inst = ""
+                                if inst and os.path.isdir(inst):
+                                    for pn in preferred_names:
+                                        cand = os.path.join(inst, pn)
+                                        if os.path.isfile(cand):
+                                            return cand
+                                try:
+                                    icon_val = winreg.QueryValueEx(ek, "DisplayIcon")[0]
+                                except OSError:
+                                    icon_val = ""
+                                exe = _clean_reg_exe_path(icon_val)
+                                if exe and not any(seg in exe.lower() for seg in bad_segments):
+                                    return exe
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    return ""
+
+
+def _resolve_client_launch_target_uncached(agent):
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    if agent == "workbuddy":
+        try:
+            import wb_bridge
+            wb_exe = wb_bridge.install_path()
+            if wb_exe and os.path.exists(wb_exe):
+                return {"kind": "exe", "target": str(wb_exe)}
+        except Exception:
+            pass
+        if sys.platform == "darwin":
+            for ap in ("/Applications/WorkBuddy.app", os.path.join(HOME, "Applications", "WorkBuddy.app")):
+                if os.path.exists(ap):
+                    return {"kind": "mac_app", "target": ap}
+        return None
+
+    if agent == "agy":
+        for env_key in ("ANTIGRAVITY_DESKTOP_EXE", "AGY_DESKTOP_EXE"):
+            p = os.environ.get(env_key, "").strip().strip('"')
+            if p and os.path.isfile(p):
+                return {"kind": "exe", "target": p}
+        if os.name == "nt":
+            cands = []
+            for p in _find_session_exes(("Antigravity.exe",)):
+                cands.append(p)
+            cands.extend([
+                os.path.join(local_app, "Programs", "antigravity", "Antigravity.exe"),
+                os.path.join(prog_files, "Antigravity", "Antigravity.exe"),
+                os.path.abspath(os.path.join(os.path.dirname(resolve_ls_exe()), "..", "..", "..", "..", "..", "Antigravity.exe")),
+            ])
+            for c in cands:
+                if c and os.path.isfile(c):
+                    return {"kind": "exe", "target": c}
+            reg_exe = _find_uninstall_exe(("antigravity",), ("Antigravity.exe",))
+            if reg_exe:
+                return {"kind": "exe", "target": reg_exe}
+        elif sys.platform == "darwin":
+            for ap in ("/Applications/Antigravity.app", os.path.join(HOME, "Applications", "Antigravity.app")):
+                if os.path.exists(ap):
+                    return {"kind": "mac_app", "target": ap}
+        else:
+            b = shutil.which("antigravity")
+            if b:
+                return {"kind": "exe", "target": b}
+        return None
+
+    if agent == "codex":
+        env_p = os.environ.get("CODEX_DESKTOP_EXE", "").strip().strip('"')
+        if env_p and os.path.isfile(env_p):
+            return {"kind": "exe", "target": env_p}
+        if os.name == "nt":
+            msix = _find_codex_msix_package()
+            if msix:
+                return {
+                    "kind": "shell_aumid",
+                    "target": f"shell:AppsFolder\\{msix['pfn']}!{msix['app_id']}",
+                    "root": msix["root"],
+                    "exe_name": msix["exe_name"],
+                }
+            for c in (
+                os.path.join(local_app, "Programs", "OpenAI", "Codex", "Codex.exe"),
+                os.path.join(local_app, "Programs", "codex", "Codex.exe"),
+                os.path.join(prog_files, "OpenAI", "Codex", "Codex.exe"),
+            ):
+                if os.path.isfile(c):
+                    return {"kind": "exe", "target": c}
+            reg_exe = _find_uninstall_exe(("codex",), ("Codex.exe", "ChatGPT.exe"))
+            if reg_exe:
+                return {"kind": "exe", "target": reg_exe}
+        elif sys.platform == "darwin":
+            for ap in ("/Applications/Codex.app", os.path.join(HOME, "Applications", "Codex.app")):
+                if os.path.exists(ap):
+                    return {"kind": "mac_app", "target": ap}
+        return None
+    return None
+
+
+def resolve_client_launch_target(agent, force=False):
+    """查找可交互拉起的桌面客户端目标（正结果缓存 60 秒）。"""
+    ag = str(agent or "").strip().lower()
+    if ag not in _CLIENT_LABELS:
+        return None
+    now = time.time()
+    with _client_target_lock:
+        ent = _client_target_cache.get(ag)
+        if not force and ent and ent[0] is not None and (now - ent[1]) < 60:
+            return dict(ent[0])
+    spec = _resolve_client_launch_target_uncached(ag)
+    if spec:
+        with _client_target_lock:
+            _client_target_cache[ag] = (dict(spec), time.time())
+    return spec
+
+
+def is_agent_client_running(agent):
+    """检测对应桌面端 GUI 客户端当前是否在交互会话中运行（不把 CLI 子进程误判为桌面端）。"""
+    ag = str(agent or "").strip().lower()
+    if ag == "workbuddy":
+        try:
+            import wb_bridge
+            return bool(wb_bridge.native_pid())
+        except Exception:
+            return False
+    if ag == "agy":
+        if os.name == "nt":
+            return bool(_find_session_exes(("Antigravity.exe",)))
+        try:
+            pat = r"Antigravity\.app/Contents/MacOS/Electron|antigravity"
+            return subprocess.run(["pgrep", "-f", pat], capture_output=True, timeout=3).returncode == 0
+        except Exception:
+            return False
+    if ag == "codex":
+        if os.name == "nt":
+            spec = resolve_client_launch_target("codex")
+            msix_root = os.path.normcase(os.path.realpath(spec["root"])) if (spec and spec.get("root") and os.path.exists(spec["root"])) else ""
+            bad_segments = ("\\bin\\", "\\resources\\", "\\node_modules\\")
+            for p in _find_session_exes(("ChatGPT.exe", "Codex.exe")):
+                norm = os.path.normcase(os.path.realpath(p))
+                base = os.path.basename(norm)
+                if base == "chatgpt.exe":
+                    if "openai.codex_" in norm or (msix_root and norm.startswith(msix_root + os.sep)):
+                        return True
+                elif base == "codex.exe":
+                    if not any(seg in norm for seg in bad_segments):
+                        return True
+            return False
+        try:
+            return subprocess.run(["pgrep", "-f", r"Codex\.app/Contents/MacOS"], capture_output=True, timeout=3).returncode == 0
+        except Exception:
+            return False
+    return False
+
+
+def _shell_launch_target(spec):
+    """通过系统 Shell 交互式拉起桌面客户端，完全脱离 agy_bridge 子进程组与 CREATE_NO_WINDOW 限制。"""
+    kind = spec.get("kind", "exe")
+    target = spec.get("target", "")
+    if not target:
+        raise RuntimeError("客户端启动路径为空")
+    if os.name == "nt":
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.ShellExecuteW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, ctypes.c_int]
+        shell32.ShellExecuteW.restype = ctypes.c_ssize_t
+        if kind == "shell_aumid":
+            ret = int(shell32.ShellExecuteW(None, "open", target, None, None, 1))
+            if ret <= 32:
+                ret = int(shell32.ShellExecuteW(None, "open", "explorer.exe", target, HOME, 1))
+        else:
+            work_dir = os.path.dirname(target) or HOME
+            ret = int(shell32.ShellExecuteW(None, "open", target, None, work_dir, 1))
+        if ret <= 32:
+            raise RuntimeError(f"桌面客户端拉起失败 (ShellExecute={ret})")
+        return True
+    if kind == "mac_app" or sys.platform == "darwin":
+        subprocess.Popen(["open", "-a", target], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    subprocess.Popen([target], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
+
+
+def _invalidate_agent_caches(agent):
+    if agent == "agy":
+        with _agy_health_lock:
+            _agy_health_cache.update(ts=0.0, val=None)
+        _invalidate_collect_cache()
+    elif agent == "codex":
+        _COLLECT_CACHE["ts"] = 0
+    elif agent == "workbuddy":
+        try:
+            import wb_api
+            wb_api.reset_status_cache()
+        except Exception:
+            pass
+
+
+def launch_agent_client(agent, wait_s=8.0):
+    """拉起未运行的本地桌面 Agent 客户端并等待进程/通信通道就绪（幂等 + 短冷却防重）。"""
+    ag = str(agent or "").strip().lower()
+    if ag not in _CLIENT_LABELS:
+        raise ValueError(f"不支持的客户端类型: {agent or '(空)'}")
+    label = _CLIENT_LABELS[ag]
+
+    def _probe_ready():
+        running = is_agent_client_running(ag)
+        if ag == "workbuddy":
+            try:
+                import wb_api
+                st = wb_api.status(force=True)
+                state_str = str(st.get("state") or ("ready" if st.get("running") else "not_running"))
+                return bool(running or st.get("running")), state_str == "ready", state_str, bool(st.get("authenticated"))
+            except Exception:
+                return running, False, ("starting" if running else "not_running"), False
+        if ag == "agy":
+            ok = bool(agy_health(force=True).get("ok"))
+            return running, bool(running and ok), ("ready" if running else "not_running"), True
+        ok = bool(resolve_codex_exe()) and os.path.exists(CODEX_STATE)
+        return running, bool(running and ok), ("ready" if running else "not_running"), True
+
+    if is_agent_client_running(ag):
+        running, ready, state_str, auth = _probe_ready()
+        _invalidate_agent_caches(ag)
+        return {
+            "ok": True,
+            "agent": ag,
+            "alreadyRunning": True,
+            "launched": False,
+            "clientRunning": running,
+            "ready": ready,
+            "state": state_str,
+            "authenticated": auth,
+        }
+
+    spec = resolve_client_launch_target(ag, force=True)
+    if not spec:
+        raise BridgeError(
+            "CLIENT_NOT_INSTALLED",
+            "client",
+            f"未找到可启动的 {label} 客户端",
+            "请确认目标电脑已安装桌面客户端。",
+            recoverable=False,
+        )
+
+    should_spawn = True
+    now_m = time.monotonic()
+    with _client_launch_lock:
+        last_m = _client_launch_ts.get(ag, 0.0)
+        if (now_m - last_m) < 3.5:
+            should_spawn = False
+        else:
+            _client_launch_ts[ag] = now_m
+
+    if should_spawn:
+        _shell_launch_target(spec)
+
+    deadline = time.monotonic() + max(0.0, min(float(wait_s if wait_s is not None else 8.0), 15.0))
+    running, ready, state_str, auth = False, False, "starting", ag != "workbuddy"
+    while True:
+        running = is_agent_client_running(ag)
+        if running:
+            if ag == "workbuddy":
+                try:
+                    import wb_api
+                    wb_api.reset_status_cache()
+                    wb_st = wb_api.status(force=True)
+                    state_str = str(wb_st.get("state") or "starting")
+                    auth = bool(wb_st.get("authenticated"))
+                    ready = (state_str == "ready")
+                    if state_str in ("ready", "needs_login"):
+                        break
+                except Exception:
+                    pass
+            else:
+                ready = bool(agy_health(force=True).get("ok")) if ag == "agy" else (bool(resolve_codex_exe()) and os.path.exists(CODEX_STATE))
+                state_str = "ready"
+                break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.4)
+
+    running, ready, state_str, auth = _probe_ready()
+    _invalidate_agent_caches(ag)
+    try:
+        audit("client_launched", agent=ag, already=False, running=running, ready=ready, state=state_str)
+    except Exception:
+        pass
+    _emit_bus_event(
+        "client.launched",
+        subject=f"client:{ag}",
+        agent=ag,
+        clientRunning=running,
+        ready=ready,
+        state=state_str,
+    )
+    return {
+        "ok": True,
+        "agent": ag,
+        "launched": True,
+        "alreadyRunning": False,
+        "clientRunning": running,
+        "ready": ready,
+        "state": state_str,
+        "authenticated": auth,
+    }
 
 
 def _ls_pids():
@@ -586,20 +1060,32 @@ def _agy_app_data_dir(cid):
     return "antigravity"
 
 
+_AGY_TP_LOCK = threading.Lock()
+_AGY_TP_CACHE = {}  # cid -> (monotonic_ts, path)
+
+
 def _agy_transcript_path(cid):
-    """在 ~/.gemini/antigravity 与 ~/.gemini/antigravity-cli 中定位最新 transcript.jsonl。"""
+    """在 ~/.gemini/antigravity 与 ~/.gemini/antigravity-cli 中定位最新 transcript.jsonl（非运行会话带 15s 缓存）。"""
+    if cid not in _agy_active_turns:
+        now = time.monotonic()
+        with _AGY_TP_LOCK:
+            hit = _AGY_TP_CACHE.get(cid)
+            if hit and (now - hit[0]) < 15.0:
+                return hit[1]
     cands = []
     for base in (AGY, AGY_CLI_HOME):
         p = os.path.join(base, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
-        if os.path.exists(p):
-            try:
-                cands.append((os.path.getmtime(p), p))
-            except OSError:
-                cands.append((0.0, p))
-    if cands:
-        cands.sort(reverse=True)
-        return cands[0][1]
-    return os.path.join(AGY, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+        try:
+            st = os.stat(p)
+            cands.append((st.st_mtime, p))
+        except OSError:
+            pass
+    best = sorted(cands, reverse=True)[0][1] if cands else os.path.join(AGY, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    with _AGY_TP_LOCK:
+        if len(_AGY_TP_CACHE) >= 2048:
+            _AGY_TP_CACHE.pop(next(iter(_AGY_TP_CACHE)), None)
+        _AGY_TP_CACHE[cid] = (time.monotonic(), best)
+    return best
 
 
 def _agy_decode_ws_uri(raw_ws):
@@ -1369,6 +1855,10 @@ def _agy_handle_session_update(cid, params):
         if txt:
             with _agy_stream_lock:
                 st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "seq": 0})
+                if st.get("msg_boundary"):
+                    if st["text"] and not st["text"].endswith("\n") and not txt.startswith("\n"):
+                        txt = "\n\n" + txt
+                    st["msg_boundary"] = False
                 st["text"] += txt
                 st["ts"] = now_ms
                 st["seq"] = int(st.get("seq") or 0) + 1
@@ -1447,6 +1937,8 @@ def _agy_handle_session_update(cid, params):
         auto_resolved_pr = None
         with _agy_stream_lock:
             st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "seq": 0})
+            if kind in ("tool_call", "toolCall") and st.get("text"):
+                st["msg_boundary"] = True
             if is_non_plan_tool and isinstance(st.get("planReview"), dict) and not st["planReview"].get("approved"):
                 st["planReview"] = {**st["planReview"], "status": "resolved", "approved": True}
                 auto_resolved_pr = dict(st["planReview"])
@@ -2042,38 +2534,51 @@ def agy_stop(cid):
 
 
 def agy_health(force=False):
-    """检查官方 Antigravity CLI 可用性（带 30 秒缓存）。"""
+    """检查官方 Antigravity CLI 可用性与桌面客户端运行状态（CLI 版本 30 秒缓存，进程状态实时检测）。"""
     now = time.time()
+    cached_res = None
     with _agy_health_lock:
         if not force and _agy_health_cache["val"] is not None and (now - _agy_health_cache["ts"]) < 30:
-            return _agy_health_cache["val"]
+            cached_res = dict(_agy_health_cache["val"])
 
-    agy_exe = resolve_agy_cli()
-    if agy_exe:
-        ver = _agy_cli_version(agy_exe)
-        res = {
-            "ok": bool(ver),
-            "transport": "agy-cli",
-            "version": ver,
-            "exe": agy_exe,
-            "has_db": bool(_agy_summary_dbs()),
-            "error": "" if ver else "agy.exe 无法执行",
-        }
-    else:
-        env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-        env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-        if env_addr and env_token:
-            try:
-                addr, token = resolve_conn(force=force)
-                res = {"ok": bool(addr and token), "transport": "agentapi", "addr": addr or "", "error": ""}
-            except Exception as e:
-                res = {"ok": False, "transport": "agentapi", "error": str(e)}
+    if cached_res is None:
+        agy_exe = resolve_agy_cli()
+        installed = is_agy_installed()
+        if agy_exe:
+            ver = _agy_cli_version(agy_exe)
+            res = {
+                "ok": bool(ver),
+                "installed": installed,
+                "transport": "agy-cli",
+                "version": ver,
+                "exe": agy_exe,
+                "has_db": bool(_agy_summary_dbs()),
+                "error": "" if ver else "agy.exe 无法执行",
+            }
         else:
-            res = {"ok": False, "transport": "agy-cli", "error": "未找到官方 Antigravity CLI (agy.exe)"}
+            env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+            env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+            if env_addr and env_token:
+                try:
+                    addr, token = resolve_conn(force=force)
+                    res = {"ok": bool(addr and token), "installed": True, "transport": "agentapi", "addr": addr or "", "error": ""}
+                except Exception as e:
+                    res = {"ok": False, "installed": installed, "transport": "agentapi", "error": str(e)}
+            else:
+                res = {
+                    "ok": False,
+                    "installed": installed,
+                    "transport": "agy-cli",
+                    "error": "未找到官方 Antigravity CLI (agy.exe)" if installed else "未安装 Antigravity",
+                }
 
-    with _agy_health_lock:
-        _agy_health_cache.update(ts=time.time(), val=res)
-    return res
+        with _agy_health_lock:
+            _agy_health_cache.update(ts=time.time(), val=res)
+        cached_res = dict(res)
+
+    cached_res["clientRunning"] = is_agent_client_running("agy")
+    cached_res["canLaunch"] = bool(resolve_client_launch_target("agy"))
+    return cached_res
 
 
 def agy_session_meta(cid):
@@ -2197,8 +2702,16 @@ def agy_create_session(cwd="", model="", effort="", mode=""):
 
 
 # ---------- 采集 ----------
+_AGY_PROJECTS_LOCK = threading.Lock()
+_AGY_PROJECTS_CACHE = {"ts": 0.0, "val": None}
+
+
 def collect_projects():
-    """从会话元数据聚合项目列表：project_id -> 名称(取自工作区路径末段) + 已解码工作区路径。"""
+    """从会话元数据聚合项目列表：project_id -> 名称(取自工作区路径末段) + 已解码工作区路径（带 5s 缓存）。"""
+    now = time.monotonic()
+    with _AGY_PROJECTS_LOCK:
+        if _AGY_PROJECTS_CACHE["val"] is not None and (now - _AGY_PROJECTS_CACHE["ts"]) < 5.0:
+            return copy.deepcopy(_AGY_PROJECTS_CACHE["val"])
     projects = {}
     for db_path in _agy_summary_dbs():
         c = _sqlite_ro(db_path)
@@ -2213,7 +2726,10 @@ def collect_projects():
                 projects[pid] = {"id": pid, "name": name or pid[:8], "workspace": ws_clean}
         finally:
             c.close()
-    return list(projects.values())
+    res = list(projects.values())
+    with _AGY_PROJECTS_LOCK:
+        _AGY_PROJECTS_CACHE.update(ts=time.monotonic(), val=res)
+        return copy.deepcopy(res)
 
 
 def fmt_lm(s):
@@ -2240,27 +2756,67 @@ def _iso_ms(s):
 
 _AGY_LAST_MSG_TS_LOCK = threading.Lock()
 _AGY_LAST_MSG_TS_CACHE = {}  # norm_path -> (st_mtime_ns, st_size, last_ts)
+_AGY_FULL_STAT_LOCK = threading.Lock()
+_AGY_FULL_STAT_CACHE = {}  # cid -> (sum_lm, steps, sub_steps, file_mtime_ms, file_size, last_msg_ts, mono_ts)
+_AGY_ANNOT_LOCK = threading.Lock()
+_AGY_ANNOT_CACHE = {}  # fpath -> (mtime_ns, size, pinned, archived)
 
 
-def _agy_last_msg_ts(cid):
-    """读会话 transcript 尾部，取最后一条有效模型回复的时间戳（毫秒，带文件 stat 增量缓存）。"""
-    p = _agy_transcript_path(cid)
-    try:
-        st = os.stat(p)
-    except OSError:
-        return 0
-    cache_key = os.path.normcase(os.path.realpath(p))
-    sig = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), int(st.st_size))
-    with _AGY_LAST_MSG_TS_LOCK:
-        hit = _AGY_LAST_MSG_TS_CACHE.get(cache_key)
-        if hit and hit[0] == sig[0] and hit[1] == sig[1]:
-            return hit[2]
+def _agy_scan_annotations():
+    """按文件 stat 增量缓存扫描 annotations/*.pbtxt，返回 (pinned_ids_set, archived_dict)。"""
+    pinned_ids = set()
+    archived = {}
+    for base in (AGY, AGY_CLI_HOME):
+        ann_dir = os.path.join(base, "annotations")
+        try:
+            it = os.scandir(ann_dir)
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".pbtxt"):
+                    continue
+                cid = name[:-6]
+                try:
+                    st = entry.stat()
+                    sig = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), int(st.st_size))
+                except OSError:
+                    continue
+                fpath = entry.path
+                cached = None
+                with _AGY_ANNOT_LOCK:
+                    hit = _AGY_ANNOT_CACHE.get(fpath)
+                    if hit and hit[0] == sig[0] and hit[1] == sig[1]:
+                        cached = (hit[2], hit[3])
+                if cached is None:
+                    try:
+                        with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                            comp = f.read().replace(" ", "")
+                        is_pin = "pinned:true" in comp
+                        is_arch = "archived:true" in comp
+                    except OSError:
+                        continue
+                    with _AGY_ANNOT_LOCK:
+                        if len(_AGY_ANNOT_CACHE) >= 4096:
+                            _AGY_ANNOT_CACHE.pop(next(iter(_AGY_ANNOT_CACHE)), None)
+                        _AGY_ANNOT_CACHE[fpath] = (sig[0], sig[1], is_pin, is_arch)
+                else:
+                    is_pin, is_arch = cached
+                if is_pin:
+                    pinned_ids.add(cid)
+                if is_arch:
+                    archived[cid] = True
+                elif cid not in archived:
+                    archived[cid] = False
+    return pinned_ids, archived
+
+
+def _agy_read_last_planner_ts(p, size, tail_bytes):
     last = 0
     try:
         with open(p, "rb") as f:
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - 200000))
+            f.seek(max(0, size - tail_bytes))
             for line in f:
                 try:
                     o = json.loads(line)
@@ -2272,6 +2828,28 @@ def _agy_last_msg_ts(cid):
                         last = ts
     except Exception:
         pass
+    return last
+
+
+def _agy_last_msg_ts(cid, tp=None, st_obj=None):
+    """读会话 transcript 尾部，取最后一条有效模型回复的时间戳（毫秒，带文件 stat 增量缓存）。"""
+    p = tp or _agy_transcript_path(cid)
+    st = st_obj
+    if st is None:
+        try:
+            st = os.stat(p)
+        except OSError:
+            return 0
+    cache_key = os.path.normcase(os.path.abspath(p))
+    sig = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), int(st.st_size))
+    with _AGY_LAST_MSG_TS_LOCK:
+        hit = _AGY_LAST_MSG_TS_CACHE.get(cache_key)
+        if hit and hit[0] == sig[0] and hit[1] == sig[1]:
+            return hit[2]
+    size = sig[1]
+    last = _agy_read_last_planner_ts(p, size, 65536)
+    if last == 0 and size > 65536:
+        last = _agy_read_last_planner_ts(p, size, 262144)
     with _AGY_LAST_MSG_TS_LOCK:
         if len(_AGY_LAST_MSG_TS_CACHE) >= 1024:
             _AGY_LAST_MSG_TS_CACHE.pop(next(iter(_AGY_LAST_MSG_TS_CACHE)), None)
@@ -2279,7 +2857,7 @@ def _agy_last_msg_ts(cid):
     return last
 
 
-def _agy_progress_info(cid, summary_dict=None, kids=None, last_msg_ts=0):
+def _agy_progress_info(cid, summary_dict=None, kids=None, last_msg_ts=0, tp=None, tp_stat=None):
     """汇总思考/工具/transcript 的最近进度时间戳与变化签名，用于判断会话是否卡住。"""
     with _agy_stream_lock:
         live = _agy_live_state.get(cid) or {}
@@ -2290,12 +2868,13 @@ def _agy_progress_info(cid, summary_dict=None, kids=None, last_msg_ts=0):
 
     file_mtime_ms = 0
     file_size = 0
-    tp = _agy_transcript_path(cid)
+    tp = tp or _agy_transcript_path(cid)
     tdir = os.path.dirname(tp)
-    for cand in (tp, os.path.join(tdir, "transcript_full.jsonl")):
+    full_p = os.path.join(tdir, "transcript_full.jsonl")
+    for idx, cand in enumerate((tp, full_p)):
         try:
-            if cand and os.path.exists(cand):
-                st = os.stat(cand)
+            st = tp_stat if (idx == 0 and tp_stat is not None) else (os.stat(cand) if cand else None)
+            if st is not None:
                 file_size += int(st.st_size)
                 mt = int(st.st_mtime * 1000)
                 if mt > file_mtime_ms:
@@ -2323,14 +2902,12 @@ def agy_pins():
         order = json.loads(v) if isinstance(v, str) else (v or [])
     except Exception:
         pass
-    for base in (AGY, AGY_CLI_HOME):
-        try:
-            for f in glob.glob(os.path.join(base, "annotations", "*.pbtxt")):
-                cid = os.path.basename(f)[:-6]
-                if cid not in order and "pinned:true" in open(f, "r", encoding="utf-8", errors="replace").read().replace(" ", ""):
-                    order.append(cid)
-        except Exception:
-            pass
+    pinned_ann, _ = _agy_scan_annotations()
+    seen = set(order)
+    for cid in sorted(pinned_ann):
+        if cid not in seen:
+            seen.add(cid)
+            order.append(cid)
     return order
 
 
@@ -2560,6 +3137,10 @@ _AGY_COLLECT_CACHE = {"ts": 0.0, "key": None, "val": None}
 def _invalidate_collect_cache():
     with _AGY_COLLECT_LOCK:
         _AGY_COLLECT_CACHE.update(ts=0.0, key=None, val=None)
+    with _AGY_PROJECTS_LOCK:
+        _AGY_PROJECTS_CACHE.update(ts=0.0, val=None)
+    with _AGY_FULL_STAT_LOCK:
+        _AGY_FULL_STAT_CACHE.clear()
 
 
 def collect(visible_only=True, archived_only=False):
@@ -2695,6 +3276,7 @@ def _agy_single_session_meta(cid):
 
 def _collect_uncached(visible_only=True, archived_only=False):
     pins = agy_pins()
+    pin_rank = {x: i for i, x in enumerate(pins)}
     summaries = {}
     for db_path in _agy_summary_dbs():
         conv = _sqlite_ro(db_path)
@@ -2711,15 +3293,7 @@ def _collect_uncached(visible_only=True, archived_only=False):
         finally:
             conv.close()
 
-    archived = {}
-    for base in (AGY, AGY_CLI_HOME):
-        for f in glob.glob(os.path.join(base, "annotations", "*.pbtxt")):
-            cid = os.path.basename(f)[:-6]
-            text = open(f, "r", encoding="utf-8", errors="replace").read().replace(" ", "")
-            if "archived:true" in text:
-                archived[cid] = True
-            elif cid not in archived:
-                archived[cid] = False
+    _, archived = _agy_scan_annotations()
 
     # 统计每个父会话下正在运行的子 agent（status RUNNING 或 not_fully_idle）
     active_children = {}
@@ -2732,6 +3306,12 @@ def _collect_uncached(visible_only=True, archived_only=False):
                 (d.get("agent_name") or "子agent", d.get("step_count", 0))
             )
 
+    with _agy_stream_lock:
+        live_stream_ids = set(_agy_live_state.keys())
+    with _agy_turns_lock:
+        active_turn_ids = set(_agy_active_turns.keys())
+
+    now_mono = time.monotonic()
     rows = []
     for cid, d in summaries.items():
         a = archived.get(cid, False)
@@ -2752,8 +3332,45 @@ def _collect_uncached(visible_only=True, archived_only=False):
         if pid and pid != "outside-of-project":
             seg = [s for s in ws.split("/") if s and not s.startswith("file:")]
             pname = seg[-1] if seg else pid[:8]
-        lm_ts = _agy_last_msg_ts(cid)
-        prog_ts, prog_sig = _agy_progress_info(cid, d, kids, lm_ts)
+        sum_lm = d.get("last_modified_time", "") or ""
+        steps = int(d.get("step_count") or 0)
+        sub_steps = sum(int(s or 0) for _, s in kids)
+        is_active = (cid in active_turn_ids) or (cid in live_stream_ids) or ("RUNNING" in st) or bool(nfi) or bool(killed)
+
+        stat_hit = None
+        if not is_active:
+            with _AGY_FULL_STAT_LOCK:
+                cand_hit = _AGY_FULL_STAT_CACHE.get(cid)
+                if cand_hit and cand_hit[0] == sum_lm and cand_hit[1] == steps and cand_hit[2] == sub_steps and (now_mono - cand_hit[6]) < 15.0:
+                    stat_hit = cand_hit
+        if stat_hit is not None:
+            file_mtime_ms, file_size, lm_ts = stat_hit[3], stat_hit[4], stat_hit[5]
+            prog_ts = max(file_mtime_ms, _iso_ms(sum_lm), int(lm_ts or 0))
+            prog_sig = f"agy:{steps}:{sub_steps}:{file_size}:0:0:0"
+        else:
+            tp = _agy_transcript_path(cid)
+            try:
+                tp_stat = os.stat(tp)
+            except OSError:
+                tp_stat = None
+            lm_ts = _agy_last_msg_ts(cid, tp=tp, st_obj=tp_stat)
+            prog_ts, prog_sig = _agy_progress_info(cid, d, kids, lm_ts, tp=tp, tp_stat=tp_stat)
+            if not is_active:
+                f_mt, f_sz = 0, 0
+                for fp_cand in (tp, os.path.join(os.path.dirname(tp), "transcript_full.jsonl")):
+                    try:
+                        fst = tp_stat if (fp_cand == tp and tp_stat is not None) else os.stat(fp_cand)
+                        f_sz += int(fst.st_size)
+                        mt = int(fst.st_mtime * 1000)
+                        if mt > f_mt:
+                            f_mt = mt
+                    except OSError:
+                        pass
+                with _AGY_FULL_STAT_LOCK:
+                    if len(_AGY_FULL_STAT_CACHE) >= 2048:
+                        _AGY_FULL_STAT_CACHE.pop(next(iter(_AGY_FULL_STAT_CACHE)), None)
+                    _AGY_FULL_STAT_CACHE[cid] = (sum_lm, steps, sub_steps, f_mt, f_sz, lm_ts, now_mono)
+
         inter_info = None
         if _agy_is_running(cid) or "RUNNING" in st or nfi:
             live = "running"
@@ -2775,7 +3392,7 @@ def _collect_uncached(visible_only=True, archived_only=False):
             "live": live,
             "project_id": pid if pid != "outside-of-project" else "",
             "project": pname,
-            "pinned": cid in pins,
+            "pinned": cid in pin_rank,
             "archived": a,
             "subagents": [{"name": n, "steps": s} for n, s in kids],
         }
@@ -2857,7 +3474,7 @@ def _collect_uncached(visible_only=True, archived_only=False):
     # running 置顶，其次草稿、置顶会话（按置顶顺序），其余按时间倒序
     running = [r for r in rows if r["live"] == "running"]
     others = sorted((r for r in rows if r["live"] != "running"), key=lambda r: r["lm"], reverse=True)
-    others.sort(key=lambda r: pins.index(r["id"]) if r["pinned"] else len(pins))
+    others.sort(key=lambda r: pin_rank.get(r["id"], len(pins)))
     return running + draft_rows + others
 
 
@@ -2974,11 +3591,27 @@ def read_transcript_bundle(cid, limit=100, full=False):
                     }
     out = []
     pending_steps = []
-    latest_plan_steps = []
+    turn_plan_steps = []
+    turn_start_out_idx = 0
     pending_q = None     # {"id": str, "questions": list, "ts": int}
     pending_plan = None  # {"id": str, "plan": str, "ts": int, "auto_executed": bool}
     active_static_ids = set()
     cap = 200000 if full else 4000
+
+    def _finalize_turn_plan():
+        nonlocal turn_plan_steps, turn_start_out_idx
+        if turn_plan_steps:
+            for idx_back in range(len(out) - 1, turn_start_out_idx - 1, -1):
+                if out[idx_back].get("role") == "model" and out[idx_back].get("type") != "interaction":
+                    out[idx_back]["planSteps"] = list(turn_plan_steps)
+                    break
+            else:
+                for idx_back in range(len(out) - 1, turn_start_out_idx - 1, -1):
+                    if out[idx_back].get("role") == "model":
+                        out[idx_back]["planSteps"] = list(turn_plan_steps)
+                        break
+            turn_plan_steps = []
+        turn_start_out_idx = len(out)
 
     def _materialize_q(pq, is_done):
         if is_done:
@@ -3059,7 +3692,7 @@ def read_transcript_bundle(cid, limit=100, full=False):
                         if tname == "update_steps":
                             ps = normalize_agy_steps(targs)
                             if ps:
-                                latest_plan_steps = ps
+                                turn_plan_steps = ps
                         elif tname == "ask_question":
                             qs = normalize_agy_ask_question(targs, ts)
                             if qs:
@@ -3079,16 +3712,31 @@ def read_transcript_bundle(cid, limit=100, full=False):
                 if not (is_user or is_final or is_bridge):
                     continue
 
-                if is_user or is_bridge:
-                    # Any card preceding user input has already been answered in-session
-                    _flush_pending_card(answered=True, model_name=last_model)
-
                 if is_bridge:
                     m = re.search(r"content=([\s\S]*?)\s*</SYSTEM_MESSAGE>", content)
                     if not m:
                         continue
                     content = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", m.group(1), flags=re.S).strip()
+                    if not content or content.startswith("[plan review]"):
+                        continue
+                    if re.match(r"^\[Notice\]\s*", content, re.I):
+                        if out and out[-1].get("type") == "notice" and out[-1].get("text") == content:
+                            continue
+                        out.append({
+                            "role": "system",
+                            "type": "notice",
+                            "time": (o.get("created_at") or "")[11:16],
+                            "ts": ts,
+                            "model": "",
+                            "text": content,
+                        })
+                        continue
+                    _flush_pending_card(answered=True, model_name=last_model)
+                    _finalize_turn_plan()
                 elif is_user:
+                    # Any card preceding user input has already been answered in-session
+                    _flush_pending_card(answered=True, model_name=last_model)
+                    _finalize_turn_plan()
                     m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
                     if m:
                         content = m.group(1)
@@ -3112,8 +3760,6 @@ def read_transcript_bundle(cid, limit=100, full=False):
                     if pending_steps:
                         msg["steps"] = list(pending_steps)
                         pending_steps = []
-                    if latest_plan_steps:
-                        msg["planSteps"] = list(latest_plan_steps)
                     if pending_q:
                         msg["questionCard"] = _materialize_q(pending_q, False)
                         pending_q = None
@@ -3128,15 +3774,25 @@ def read_transcript_bundle(cid, limit=100, full=False):
 
     with _agy_stream_lock:
         live = dict(_agy_live_state.get(cid) or {})
-    if live.get("planSteps"):
-        latest_plan_steps = list(live["planSteps"])
-    if not _agy_is_running(cid):
+    last_turn_user_ts = next(
+        (int(m.get("ts") or 0) for m in reversed(out[turn_start_out_idx:]) if m.get("role") == "user"),
+        0,
+    )
+    if live.get("planSteps") and (is_run or int(live.get("ts") or 0) >= last_turn_user_ts):
+        turn_plan_steps = list(live["planSteps"])
+    live_plan_steps_out = []
+    if is_run:
+        live_plan_steps_out = list(turn_plan_steps)
+    else:
         prog_ts, _ = _agy_progress_info(cid)
         inter = _turn_interrupted_info("agy", cid, prog_ts)
-        if inter and (inter.get("partialText") or inter.get("partialSteps")):
+        if inter and inter.get("partialPlanSteps") and not turn_plan_steps and int(inter.get("interrupted_ms") or 0) >= last_turn_user_ts:
+            turn_plan_steps = list(inter["partialPlanSteps"])
+        if inter and (inter.get("partialText") or inter.get("partialSteps") or (inter.get("partialPlanSteps") and not any(m.get("role") == "model" for m in out[turn_start_out_idx:]))):
             p_text = str(inter.get("partialText") or "").strip()
             last_model_txt = next((m.get("text") or "" for m in reversed(out) if m.get("role") == "model"), "")
-            if p_text and p_text[:120] not in last_model_txt:
+            has_turn_model = any(m.get("role") == "model" for m in out[turn_start_out_idx:])
+            if (p_text and p_text[:120] not in last_model_txt) or (not p_text and not has_turn_model):
                 out.append({
                     "role": "model",
                     "type": "interrupted_partial",
@@ -3147,8 +3803,7 @@ def read_transcript_bundle(cid, limit=100, full=False):
                     "steps": list(inter.get("partialSteps") or []),
                     "interruptedPartial": True,
                 })
-        if inter and inter.get("partialPlanSteps") and not latest_plan_steps:
-            latest_plan_steps = list(inter["partialPlanSteps"])
+        _finalize_turn_plan()
 
     # 严格尾消息约束：非会话末尾消息的交互卡一律标记为 resolved，防止上一轮卡片重复触发确认
     last_out_idx = len(out) - 1
@@ -3177,7 +3832,7 @@ def read_transcript_bundle(cid, limit=100, full=False):
         "messages": indexed[-limit:],
         "allMessages": indexed,
         "liveSteps": pending_steps[-20:],
-        "livePlanSteps": latest_plan_steps,
+        "livePlanSteps": live_plan_steps_out,
         "pendingInteractions": pending_ix,
     }
     if cache_key is not None and not _agy_is_running(cid):
@@ -3240,6 +3895,8 @@ class _CodexLastMsg:
 
 
 _COLLECT_CACHE = {"ts": 0, "key": None, "val": None}
+_CODEX_ROLLOUT_LOCK = threading.Lock()
+_CODEX_ROLLOUT_CACHE = {}  # tid -> (upd, rp, roll_mtime_s, roll_mtime_ms, roll_size)
 
 
 def codex_collect(visible_only=True, archived_only=False):
@@ -3334,19 +3991,28 @@ def _codex_single_session_meta(tid, t_row, s_conn, h_conn):
 
 def _codex_collect(visible_only=True, archived_only=False):
     cpins = codex_pins()
+    cpin_rank = {x: i for i, x in enumerate(cpins)}
     """Codex 会话列表：归档/子agent 过滤；inProgress + 近期更新 = running。"""
     s, h = codex_conn()
     try:
         # 子 agent 线程（spawn edge 的 child）不显示
         child_ids = {r[0] for r in s.execute("select child_thread_id from thread_spawn_edges")}
-        # 每个线程最新 turn 状态
+        # 每个线程最新 turn 状态（利用 thread_id, rollout_ordinal 索引聚合最大序号）
         latest = {}
-        for r in h.execute(
-            "select thread_id,status,rollout_ordinal from thread_turns "
-            "order by thread_id,rollout_ordinal desc"
-        ):
-            if r["thread_id"] not in latest:
-                latest[r["thread_id"]] = r["status"]
+        try:
+            for r in h.execute(
+                "select t.thread_id, t.status from thread_turns t "
+                "join (select thread_id, max(rollout_ordinal) as mx from thread_turns group by thread_id) m "
+                "on t.thread_id=m.thread_id and t.rollout_ordinal=m.mx"
+            ):
+                latest[r[0]] = r[1]
+        except Exception:
+            for r in h.execute(
+                "select thread_id,status,rollout_ordinal from thread_turns "
+                "order by thread_id,rollout_ordinal desc"
+            ):
+                if r["thread_id"] not in latest:
+                    latest[r["thread_id"]] = r["status"]
         # 每个线程最后一条模型回复时间（未读判定用）
         last_msg = _CodexLastMsg(h)
         # Codex 的 threads.project_id 全为空，项目归属靠 cwd 反查 project_roots（最长路径优先）
@@ -3357,6 +4023,7 @@ def _codex_collect(visible_only=True, archived_only=False):
                 "join projects p on p.id=pr.project_id order by length(pr.path) desc"
             )
         ]
+        proj_by_id = {r[0]: (r[1] or "") for r in s.execute("select id, name from projects")}
 
         def project_of(cwd):
             c = _norm_path(cwd).lower().rstrip("\\/")
@@ -3374,6 +4041,8 @@ def _codex_collect(visible_only=True, archived_only=False):
             pinned_sec_ids = set()
         now_ms = int(time.time() * 1000)
         now_s = time.time()
+        with _codex_turns_lock:
+            codex_live_tid_set = set(_codex_live_ts.keys())
         rows = []
         seen_ids = set()
         for t in s.execute("select * from threads"):
@@ -3395,20 +4064,31 @@ def _codex_collect(visible_only=True, archived_only=False):
             roll_age = 1e9
             roll_mtime_ms = 0
             roll_size = 0
-            if rp and os.path.exists(rp):
+            cached_rc = None
+            if st != "inProgress" and tid not in codex_live_tid_set and not _codex_is_running(tid):
+                with _CODEX_ROLLOUT_LOCK:
+                    hit_rc = _CODEX_ROLLOUT_CACHE.get(tid)
+                    if hit_rc and hit_rc[0] == upd and hit_rc[1] == rp and (now_s - hit_rc[2]) > 120:
+                        cached_rc = hit_rc
+            if cached_rc is not None:
+                roll_mtime_ms, roll_size = cached_rc[3], cached_rc[4]
+                roll_age = now_s - cached_rc[2]
+            elif rp:
                 try:
                     rst = os.stat(rp)
                     roll_age = now_s - rst.st_mtime
                     roll_mtime_ms = int(rst.st_mtime * 1000)
                     roll_size = int(rst.st_size)
+                    with _CODEX_ROLLOUT_LOCK:
+                        if len(_CODEX_ROLLOUT_CACHE) >= 2048:
+                            _CODEX_ROLLOUT_CACHE.pop(next(iter(_CODEX_ROLLOUT_CACHE)), None)
+                        _CODEX_ROLLOUT_CACHE[tid] = (upd, rp, rst.st_mtime, roll_mtime_ms, roll_size)
                 except OSError:
                     pass
             fresh = roll_age <= 120  # 2 分钟内有写入才算活跃
             pid, pname = project_of(t["cwd"])
-            if t["project_id"]:
-                pr = s.execute("select name from projects where id=?", (t["project_id"],)).fetchone()
-                if pr:
-                    pid, pname = t["project_id"], pr["name"]
+            if t["project_id"] and t["project_id"] in proj_by_id:
+                pid, pname = t["project_id"], proj_by_id[t["project_id"]]
             with _codex_turns_lock:
                 live_meta = dict(_codex_live_ts.get(tid) or {})
                 live_steps_n = len(_codex_live_steps.get(tid) or ())
@@ -3439,7 +4119,7 @@ def _codex_collect(visible_only=True, archived_only=False):
                 "source": t["source"] or "",
                 "originator": t["originator"] or "",
                 "goal": (goals.get(tid) or {}).get("status", ""),
-                "pinned": bool(t["is_pinned"]) or is_sec_pinned or (tid in cpins),
+                "pinned": bool(t["is_pinned"]) or is_sec_pinned or (tid in cpin_rank),
                 "archived": bool(t["archived"]),
                 "subagents": [],
             }
@@ -3508,7 +4188,7 @@ def _codex_collect(visible_only=True, archived_only=False):
 
         running = [r for r in rows if r["live"] == "running"]
         others = sorted((r for r in rows if r["live"] != "running"), key=lambda r: r["lm"], reverse=True)
-        others.sort(key=lambda r: cpins.index(r["id"]) if r["id"] in cpins else len(cpins))
+        others.sort(key=lambda r: cpin_rank.get(r["id"], len(cpins)))
         return running + draft_rows + others
     finally:
         s.close()
@@ -3818,6 +4498,10 @@ def _codex_record_notification_step(tid, method, params):
         if delta:
             with _codex_stream_lock:
                 st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+                if st.get("msg_boundary"):
+                    if st["text"] and not st["text"].endswith("\n") and not delta.startswith("\n"):
+                        delta = "\n\n" + delta
+                    st["msg_boundary"] = False
                 st["text"] += delta
                 st["ts"] = now_ms
                 st["seq"] = int(st.get("seq") or 0) + 1
@@ -3853,7 +4537,14 @@ def _codex_record_notification_step(tid, method, params):
 
     if method == "item/completed":
         it = (params or {}).get("item") or {}
-        if str(it.get("type") or "") == "plan":
+        it_type = str(it.get("type") or "")
+        if it_type == "agentMessage":
+            with _codex_stream_lock:
+                st = _codex_live_state.get(tid)
+                if st and st.get("text"):
+                    st["msg_boundary"] = True
+            return
+        if it_type == "plan":
             ptxt = str(it.get("text") or "").strip()
             if ptxt and str(_codex_prefs_get(tid).get("mode") or "default").strip() == "plan":
                 rec = _ix_mgr().upsert_static(f"codex_p_{tid}_{now_ms}", "codex", tid, "plan_review", [], plan=ptxt, created_ms=now_ms)
@@ -4305,15 +4996,26 @@ def codex_transcript(tid, limit=100, full=False):
         live = "running" if is_run else info.get("live", "")
         with _codex_stream_lock:
             live_st = dict(_codex_live_state.get(tid) or {})
-        live_plan_steps = list(live_st.get("planSteps") or [])
-        if is_run and not live_steps:
-            live_steps = _codex_get_live_steps(tid)
-        if not is_run:
+        last_user_ts = next((int(m.get("ts") or 0) for m in reversed(all_items) if m.get("role") == "user"), 0)
+        last_user_idx = -1
+        for idx_i, m in enumerate(all_items):
+            if m.get("role") == "user":
+                last_user_idx = idx_i
+        if is_run:
+            live_plan_steps = list(live_st.get("planSteps") or [])
+            if not live_steps:
+                live_steps = _codex_get_live_steps(tid)
+        else:
+            live_plan_steps = []
+            cand_plan = list(live_st.get("planSteps") or []) if int(live_st.get("ts") or 0) >= last_user_ts else []
             inter = _turn_interrupted_info("codex", tid, info.get("lastProgressTs", 0))
-            if inter and (inter.get("partialText") or inter.get("partialSteps")):
+            if inter and inter.get("partialPlanSteps") and not cand_plan and int(inter.get("interrupted_ms") or 0) >= last_user_ts:
+                cand_plan = list(inter["partialPlanSteps"])
+            if inter and (inter.get("partialText") or inter.get("partialSteps") or (cand_plan and not any(m.get("role") == "model" for m in all_items[last_user_idx + 1:]))):
                 p_text = str(inter.get("partialText") or "").strip()
                 last_model_txt = next((m.get("text") or "" for m in reversed(all_items) if m.get("role") == "model"), "")
-                if p_text and p_text[:120] not in last_model_txt:
+                has_turn_model = any(m.get("role") == "model" for m in all_items[last_user_idx + 1:])
+                if (p_text and p_text[:120] not in last_model_txt) or (not p_text and not has_turn_model):
                     all_items.append({
                         "role": "model",
                         "type": "interrupted_partial",
@@ -4324,9 +5026,12 @@ def codex_transcript(tid, limit=100, full=False):
                         "steps": list(inter.get("partialSteps") or []),
                         "interruptedPartial": True,
                     })
-                    all_items = _with_idx(all_items)
-            if inter and inter.get("partialPlanSteps") and not live_plan_steps:
-                live_plan_steps = list(inter["partialPlanSteps"])
+            if cand_plan:
+                for idx_back in range(len(all_items) - 1, last_user_idx, -1):
+                    if all_items[idx_back].get("role") == "model":
+                        all_items[idx_back]["planSteps"] = list(cand_plan)
+                        break
+            all_items = _with_idx(all_items)
         try:
             import attachments as att_mod
             att_mod.attach_sidecar_to_msgs(tid, all_items)
@@ -5488,47 +6193,89 @@ def build_overview():
     def _collect_node(idx, n):
         nid, name, url = n["id"], n["name"], n["url"]
         info = {"id": nid, "name": name, "remote": bool(url),
+                "online": True if not url else bool((qual.get(nid) or {}).get("online", True)),
                 "quality": (qual.get(nid) or {}).get("quality", "unknown"),
-                "health": {}, "sessions": {"agy": [], "codex": [], "workbuddy": []}}
+                "health": {}, "installed": {"agy": True, "codex": True, "workbuddy": True},
+                "clientRunning": {"agy": None, "codex": None, "workbuddy": None},
+                "canLaunch": {"agy": False, "codex": False, "workbuddy": False},
+                "probeFailed": {"agy": False, "codex": False, "workbuddy": False},
+                "sessions": {"agy": [], "codex": [], "workbuddy": []}}
         if not url:
             try:
-                info["health"]["agy"] = bool(agy_health().get("ok"))
+                ag_h = agy_health()
+                info["installed"]["agy"] = bool(ag_h.get("installed", is_agy_installed()))
+                info["health"]["agy"] = bool(ag_h.get("ok"))
+                info["clientRunning"]["agy"] = bool(ag_h.get("clientRunning"))
+                info["canLaunch"]["agy"] = bool(ag_h.get("canLaunch"))
             except Exception:
+                info["installed"]["agy"] = is_agy_installed()
                 info["health"]["agy"] = False
+                info["probeFailed"]["agy"] = True
             try:
+                info["installed"]["codex"] = is_codex_installed()
                 info["health"]["codex"] = bool(resolve_codex_exe()) and os.path.exists(CODEX_STATE)
+                info["clientRunning"]["codex"] = is_agent_client_running("codex")
+                info["canLaunch"]["codex"] = bool(resolve_client_launch_target("codex"))
             except Exception:
+                info["installed"]["codex"] = False
                 info["health"]["codex"] = False
+                info["probeFailed"]["codex"] = True
             try:
                 import wb_api
-                info["health"]["workbuddy"] = wb_api.status().get("state") == "ready"
+                wb_st = wb_api.status()
+                info["installed"]["workbuddy"] = bool(wb_st.get("installed", wb_st.get("state") != "not_installed"))
+                info["health"]["workbuddy"] = wb_st.get("state") == "ready"
+                info["clientRunning"]["workbuddy"] = bool(wb_st.get("clientRunning", wb_st.get("running")))
+                info["canLaunch"]["workbuddy"] = bool(wb_st.get("canLaunch", info["installed"]["workbuddy"]))
             except Exception:
+                info["installed"]["workbuddy"] = False
                 info["health"]["workbuddy"] = False
-            try:
-                info["sessions"]["agy"] = collect(True)
-            except Exception:
-                pass
-            try:
-                info["sessions"]["codex"] = codex_collect(True)
-            except Exception:
-                pass
-            try:
-                import wb_api
-                d = wb_api.sessions()
-                info["sessions"]["workbuddy"] = d.get("sessions") or [] if d.get("ok") else []
-            except Exception:
-                pass
+                info["probeFailed"]["workbuddy"] = True
+            if info["installed"]["agy"]:
+                try:
+                    info["sessions"]["agy"] = collect(True)
+                except Exception:
+                    pass
+            if info["installed"]["codex"]:
+                try:
+                    info["sessions"]["codex"] = codex_collect(True)
+                except Exception:
+                    pass
+            if info["installed"]["workbuddy"]:
+                try:
+                    import wb_api
+                    d = wb_api.sessions()
+                    info["sessions"]["workbuddy"] = d.get("sessions") or [] if d.get("ok") else []
+                except Exception:
+                    pass
             per_node[idx] = info
             return
 
+        fail_cnt = 0
         for tab, hpath in (("agy", "/api/health"), ("codex", "/api/codex/health"), ("workbuddy", "/api/workbuddy/health")):
             try:
                 st, raw, _ = _http(url + hpath, timeout=5)
                 j = json.loads(raw.decode("utf-8", "replace"))
                 info["health"][tab] = (j.get("state") == "ready") if tab == "workbuddy" else bool(j.get("ok"))
+                if isinstance(j.get("installed"), bool):
+                    info["installed"][tab] = j["installed"]
+                elif tab == "workbuddy":
+                    info["installed"][tab] = j.get("state") != "not_installed"
+                if isinstance(j.get("clientRunning"), bool):
+                    info["clientRunning"][tab] = j["clientRunning"]
+                elif tab == "workbuddy":
+                    info["clientRunning"][tab] = bool(j.get("running"))
+                if isinstance(j.get("canLaunch"), bool):
+                    info["canLaunch"][tab] = j["canLaunch"]
             except Exception:
+                fail_cnt += 1
                 info["health"][tab] = False
+                info["probeFailed"][tab] = True
+        if fail_cnt == 3:
+            info["online"] = False
         for tab, spath in (("agy", "/api/sessions"), ("codex", "/api/codex/sessions"), ("workbuddy", "/api/workbuddy/sessions")):
+            if not info["installed"].get(tab, True):
+                continue
             mir = _mirror_serve(nid, url, spath)
             if mir and mir.get("ok"):
                 info["sessions"][tab] = mir.get("sessions") or []
@@ -5555,7 +6302,10 @@ def build_overview():
             continue
         node_summaries.append({
             "id": info["id"], "name": info["name"], "remote": info["remote"],
-            "quality": info["quality"], "health": info["health"],
+            "online": info["online"],
+            "quality": info["quality"], "health": info["health"], "installed": info["installed"],
+            "clientRunning": info["clientRunning"], "canLaunch": info["canLaunch"],
+            "probeFailed": info["probeFailed"],
             "counts": {t: len(info["sessions"][t]) for t in ("agy", "codex", "workbuddy")},
         })
         for tab in ("agy", "codex", "workbuddy"):
@@ -5864,7 +6614,7 @@ class Handler(BaseHTTPRequestHandler):
         with open(abs_path, "r", encoding="utf-8") as f:
             txt = f.read()
         ver = self._asset_version_tag()
-        txt = re.sub(r"(/static/app/[A-Za-z0-9_.-]+\.(?:css|js)\?v=)[0-9A-Za-z._-]+", rf"\g<1>{ver}", txt)
+        txt = re.sub(r"(/static/(?:app|brands)/[A-Za-z0-9_.-]+\.(?:css|js|svg|png)\?v=)[0-9A-Za-z._-]+", rf"\g<1>{ver}", txt)
         txt = re.sub(r"(agent-bridge-shell-v)[0-9A-Za-z._-]+", rf"\g<1>{ver}", txt)
         self._serve_bytes(txt.encode("utf-8"), mime, cache_ctrl=cache_ctrl)
 
@@ -6060,24 +6810,41 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and (rest.startswith("/api/stream/") or rest == "/api/events/stream"):
             self._proxy_sse_remote(node["url"] + key)
             return True
-        # ---- 镜像（C1）：远端只读无参列表命中缓存则秒回，后台低频刷新 ----
-        q = parse_qs(u.query)
-        mirror_hit = method == "GET" and rest in MIRROR_ROUTES and "ver" not in q and q.get("archived", ["0"])[0] not in ("1", "true")
+        # ---- 镜像（C1）：远端只读无参列表命中缓存则秒回，支持 ?fresh=1 绕过缓存实时直连 ----
+        q = parse_qs(u.query, keep_blank_values=True)
+        is_fresh = q.get("fresh", ["0"])[0] in ("1", "true")
+        if is_fresh and u.query:
+            clean_pairs = [(k, v) for k, v in parse_qs(u.query, keep_blank_values=True).items() if k != "fresh"]
+            clean_q = urlencode([(k, x) for k, vals in clean_pairs for x in vals])
+            forward_key = rest + ("?" + clean_q if clean_q else "")
+        else:
+            forward_key = key
+        cache_eligible = method == "GET" and rest in MIRROR_ROUTES and "ver" not in q and q.get("archived", ["0"])[0] not in ("1", "true")
+        mirror_hit = cache_eligible and not is_fresh
         if mirror_hit:
-            mirrored = _mirror_serve(node["id"], node["url"], key)
+            mirrored = _mirror_serve(node["id"], node["url"], forward_key)
             if mirrored is not None:
                 self._json(mirrored)
                 return True
         try:
-            to = 60 if (method == "POST" and rest == "/api/attachments") else (45 if method in ("POST", "PATCH") else 20)
+            if method == "POST" and rest == "/api/attachments":
+                to = 60
+            elif method in ("POST", "PATCH"):
+                to = 45
+            elif method == "GET" and rest.endswith("/health"):
+                to = 6
+            elif method == "GET" and rest.endswith(("/sessions", "/models", "/model/current", "/quota", "/projects")):
+                to = 10
+            else:
+                to = 20
             req_ct = self.headers.get("Content-Type") or "application/json"
-            st, data, ct = _http(node["url"] + key, method, body, timeout=to, content_type=req_ct)
-            if mirror_hit and st == 200:
+            st, data, ct = _http(node["url"] + forward_key, method, body, timeout=to, content_type=req_ct)
+            if cache_eligible and st == 200:
                 try:
-                    _mirror_save(node["id"], key, json.loads(data.decode("utf-8", "replace")))
+                    _mirror_save(node["id"], forward_key, json.loads(data.decode("utf-8", "replace")))
                 except Exception:
                     pass
-            if method == "POST" and st == 200 and any(rest.endswith(suf) for suf in ("/pin", "/archive", "/create", "/recover")):
+            if method == "POST" and st == 200 and any(rest.endswith(suf) for suf in ("/pin", "/archive", "/create", "/recover", "/client/launch")):
                 try:
                     _mirror_invalidate(node["id"])
                 except Exception:
@@ -6369,7 +7136,10 @@ class Handler(BaseHTTPRequestHandler):
                 import wb_api
                 self._json(wb_api.status())
             except Exception as e:
-                self._json({"state": "unavailable", "installed": False, "running": False,
+                import wb_bridge
+                inst = bool(wb_bridge.install_path())
+                self._json({"state": "unavailable", "installed": inst, "running": False,
+                            "clientRunning": False, "canLaunch": inst,
                             "authenticated": False, "version": "", "capabilities": [], "detail": str(e)})
             return
         if path == "/api/workbuddy/projects":
@@ -6437,8 +7207,18 @@ class Handler(BaseHTTPRequestHandler):
         # ---- Codex API ----
         if path == "/api/codex/health":
             try:
-                ok = bool(resolve_codex_exe()) and os.path.exists(CODEX_STATE)
-                self._json({"ok": ok, "error": "" if ok else "未发现 Codex CLI 或数据文件"})
+                has_exe = bool(resolve_codex_exe())
+                has_db = os.path.exists(CODEX_STATE)
+                target = resolve_client_launch_target("codex")
+                installed = has_exe or has_db or bool(target)
+                ok = has_exe and has_db
+                self._json({
+                    "ok": ok,
+                    "installed": installed,
+                    "clientRunning": is_agent_client_running("codex"),
+                    "canLaunch": bool(target),
+                    "error": "" if ok else ("未安装 Codex" if not installed else "未发现 Codex CLI 或数据文件"),
+                })
             except Exception as e:
                 self._err_json(e, agent="codex")
             return
@@ -6730,6 +7510,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(session_recover(data.get("agent", "agy"), data.get("id", ""), data.get("action", "continue"), data.get("prompt", "")))
             except Exception as e:
                 self._err_json(e, agent=str(data.get("agent", "")))
+            return
+
+        if u.path == "/api/client/launch":
+            ag = str(data.get("agent") or "").strip().lower()
+            try:
+                wait_s = float(data.get("wait_s") if data.get("wait_s") is not None else 8.0)
+                self._json(launch_agent_client(ag, wait_s=wait_s))
+            except Exception as e:
+                self._err_json(e, agent=ag)
             return
 
         if u.path == "/api/admin/restart":

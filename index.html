@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover,interactive-widget=resizes-content">
   <meta id="metaThemeColor" name="theme-color" content="#f0f4f9">
   <title>Agent Bridge</title>
   <link rel="manifest" href="/static/manifest.json">
@@ -21,7 +21,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/theme.css?v=3.9">
+  <link rel="stylesheet" href="/static/app/theme.css?v=4.6">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -67,33 +67,20 @@
 
     <div class="agent-tabs" role="tablist" aria-label="选择客户端">
       <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
-        <span id="dot-agy" class="health-dot"></span>
-        <span class="tab-logo"><svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><path d="M12 2C12 7.52 16.48 12 22 12C16.48 12 12 16.48 12 22C12 16.48 7.52 12 2 12C7.52 12 12 7.52 12 2Z"/></svg></span>
-        <span id="tunread-agy" class="tab-unread"></span>
+        <span class="tab-logo"><img class="brand-logo" src="/static/brands/antigravity.svg?v=4.6" alt="" draggable="false"><span id="dot-agy" class="tab-status" aria-hidden="true"></span></span>
       </button>
       <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
-        <span id="dot-codex" class="health-dot"></span>
-        <span class="tab-logo"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(12,12)"><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(0)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(60)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(120)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(180)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(240)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(300)"/></g></svg></span>
-        <span id="tunread-codex" class="tab-unread"></span>
+        <span class="tab-logo"><img class="brand-logo" src="/static/brands/codex.png?v=4.6" alt="" draggable="false"><span id="dot-codex" class="tab-status" aria-hidden="true"></span></span>
       </button>
       <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
-        <span id="dot-workbuddy" class="health-dot"></span>
-        <span class="tab-logo"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="4"/><polyline points="8 10 10.5 12.5 8 15"/><line x1="13" y1="15" x2="16.5" y2="15"/></svg></span>
-        <span id="tunread-workbuddy" class="tab-unread"></span>
+        <span class="tab-logo"><img class="brand-logo" src="/static/brands/workbuddy.svg?v=4.6" alt="" draggable="false"><span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span></span>
       </button>
     </div>
 
-    <div class="side-search">
-      <div class="search-box">
-        <svg class="s-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input id="searchInput" type="search" placeholder="搜索会话标题或项目…" aria-label="搜索会话" oninput="onSearchInput()">
-        <kbd id="searchKbd" class="search-kbd">/</kbd>
-        <button id="searchClear" type="button" class="search-clear" title="清除搜索" aria-label="清除搜索" onclick="clearSearch()">
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        </button>
-      </div>
-      <button id="archToggleBtn" type="button" class="arch-toggle-btn" title="显示已归档会话" aria-label="显示已归档会话" onclick="toggleArchivedFilter()">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5" rx="1"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
+    <div id="archBar" class="side-pill-bar arch-bar" onclick="toggleArchivedFilter()">
+      <span class="dd-opt-row"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5" rx="1"/><line x1="10" y1="12" x2="14" y2="12"/></svg><span>已归档会话</span></span>
+      <button type="button" class="icon-btn sm" title="返回常规会话列表" aria-label="退出已归档视图" onclick="event.stopPropagation();toggleArchivedFilter()">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
       </button>
     </div>
 
@@ -102,6 +89,12 @@
       <span class="dd-opt-row"><strong id="queueCnt">0</strong><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
     </div>
     <div id="mirrorBadge" class="side-pill-bar mirror-bar"></div>
+    <div id="clientLaunchBar" class="side-pill-bar client-launch-bar" onclick="launchAgentClient()">
+      <span class="dd-opt-row"><span id="clientLaunchLogo" class="client-launch-logo"></span><span id="clientLaunchText">未启动</span></span>
+      <button id="clientLaunchBtn" type="button" class="icon-btn sm primary" title="启动客户端" aria-label="启动客户端" onclick="event.stopPropagation();launchAgentClient()">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+      </button>
+    </div>
     <div id="quotaBox" class="quota-box"></div>
     <div id="sideList" class="side-list"></div>
     <div id="sideResize" class="side-resize desktop-only"></div>
@@ -574,11 +567,11 @@
 <div id="toast" class="toast"></div>
 
 <script src="/static/marked.min.js"></script>
-<script src="/static/app/idb.js?v=3.9"></script>
-<script src="/static/app/cards.js?v=3.9"></script>
-<script src="/static/app/webhooks.js?v=3.9"></script>
-<script src="/static/app/mounts.js?v=3.9"></script>
-<script src="/static/app/updater.js?v=3.9"></script>
-<script src="/static/app/main.js?v=3.9"></script>
+<script src="/static/app/idb.js?v=4.6"></script>
+<script src="/static/app/cards.js?v=4.6"></script>
+<script src="/static/app/webhooks.js?v=4.6"></script>
+<script src="/static/app/mounts.js?v=4.6"></script>
+<script src="/static/app/updater.js?v=4.6"></script>
+<script src="/static/app/main.js?v=4.6"></script>
 </body>
 </html>

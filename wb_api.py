@@ -37,16 +37,21 @@ def _text(message):
 
 
 def status(force=False):
-    """带缓存的客户端状态（默认 10s 缓存，避免每次请求都触发 SDK 调用）。"""
+    """带缓存的客户端状态（ready 缓存 10s，未就绪缩短至 2.5s 以便拉起客户端后及时识别）。"""
     now = time.time()
     with _status_lock:
-        if not force and _status['value'] is not None and now - _status['ts'] < 10:
-            return _status['value']
+        cached = _status['value']
+        ttl = 10 if (isinstance(cached, dict) and cached.get('state') == 'ready') else 2.5
+        if not force and cached is not None and now - _status['ts'] < ttl:
+            return cached
     try:
-        value = client().probe()
+        value = dict(client().probe() or {})
     except Exception as e:
         value = {'state': 'unavailable', 'installed': bool(install_path()), 'running': False,
                  'authenticated': False, 'version': '', 'capabilities': [], 'detail': str(e)[:120]}
+    value.setdefault('installed', bool(install_path()))
+    value['clientRunning'] = bool(value.get('running'))
+    value['canLaunch'] = bool(value.get('installed') or install_path())
     with _status_lock:
         _status['ts'] = now
         _status['value'] = value
@@ -64,8 +69,9 @@ def require_ready():
     if s.get('state') != 'ready':
         s = status(force=True)
     if s.get('state') != 'ready':
-        raise WBError('not_running' if s.get('state') in ('not_running', 'not_installed') else 'unavailable',
-                      s.get('detail', ''))
+        st_code = s.get('state') or 'unavailable'
+        err_code = st_code if st_code in ('not_installed', 'not_running', 'needs_login') else 'unavailable'
+        raise WBError(err_code, s.get('detail', ''))
     return s
 
 

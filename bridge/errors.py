@@ -73,9 +73,12 @@ def classify_exception(exc, *, agent="", node_name="", context=""):
                 code="CLIENT_NOT_RUNNING",
                 category="client",
                 title="WorkBuddy 未运行",
-                detail="请在目标电脑桌面端启动 WorkBuddy 后刷新状态。",
+                detail="可直接点击启动在目标电脑拉起 WorkBuddy 客户端。",
                 recoverable=True,
-                actions=[{"id": "refresh_wb", "label": "重连 WorkBuddy"}, {"id": "retry", "label": "重试"}],
+                actions=[
+                    {"id": "launch_client", "agent": agent or "workbuddy", "label": "启动 WorkBuddy"},
+                    {"id": "retry", "label": "重试"},
+                ],
             )
         if wb_code == "needs_login" or "登录账号" in low:
             return BridgeError(

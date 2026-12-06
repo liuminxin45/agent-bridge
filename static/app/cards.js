@@ -18,8 +18,13 @@
   const ICO_CLOSE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
   const ICO_EDIT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
 
-  function runAction(actId, retryFn) {
+  function runAction(act, retryFn, btn) {
     const a = app();
+    const actId = typeof act === 'string' ? act : ((act && act.id) || '');
+    if (actId === 'launch_client' && a.launchAgentClient) {
+      const targetTab = (act && act.agent) || (a.getCurTab && a.getCurTab()) || '';
+      return a.launchAgentClient(targetTab, { onReady: retryFn, btn });
+    }
     if (actId === 'retry' && typeof retryFn === 'function') return retryFn();
     if (actId === 'switch_local' && a.switchNode) return a.switchNode('local');
     if (actId === 'reload_conv' && a.reloadCurrent) return a.reloadCurrent();
@@ -59,12 +64,29 @@
     const actions = Array.isArray(err.actions) && err.actions.length
       ? err.actions
       : (retryFn ? [{ id: 'retry', label: '立即重试' }] : []);
+    const actIconMap = {
+      launch_client: ICO_PLAY,
+      retry: ICO_RETRY,
+      recheck_health: ICO_RETRY,
+      refresh_wb: ICO_RETRY,
+      reload_conv: ICO_RETRY,
+      reload_list: ICO_RETRY,
+    };
+    const useIconOnly = actions.length > 0 && actions.every((act) => !!(act && actIconMap[act.id]));
     actions.forEach((act, idx) => {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'ab-btn' + (idx === 0 ? ' primary' : '');
-      btn.textContent = act.label || act.id;
-      btn.onclick = () => runAction(act.id, retryFn);
+      const label = (act && act.label) || (act && act.id) || '';
+      if (useIconOnly && actIconMap[act.id]) {
+        btn.className = 'icon-btn' + (idx === 0 ? ' primary' : '');
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
+        btn.innerHTML = actIconMap[act.id];
+      } else {
+        btn.className = 'ab-btn' + (idx === 0 ? ' primary' : '');
+        btn.textContent = label;
+      }
+      btn.onclick = () => runAction(act, retryFn, btn);
       actsEl.appendChild(btn);
     });
     return card;
@@ -110,22 +132,32 @@
     return card;
   }
 
-  function renderPlanStepsCard(planSteps, explanation) {
+  function renderPlanStepsCard(planSteps, optOrExpl) {
     if (!Array.isArray(planSteps) || !planSteps.length) return null;
+    const opt = (optOrExpl && typeof optOrExpl === 'object')
+      ? optOrExpl
+      : { explanation: typeof optOrExpl === 'string' ? optOrExpl : '' };
+    const explanation = opt.explanation || '';
+    const isLive = opt.live !== false;
     const total = planSteps.length;
     const done = planSteps.filter((s) => s.status === 'completed').length;
     const pct = Math.round((done / Math.max(1, total)) * 100);
+    const collapsible = !isLive;
+    const startCollapsed = Boolean(collapsible && done === total);
     const ico = { completed: ICO_DONE, in_progress: ICO_RUN, pending: ICO_WAIT, skipped: ICO_SKIP, failed: ICO_FAIL };
+    const chev = collapsible
+      ? '<span class="ab-steps-chev"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></span>'
+      : '';
 
     const card = document.createElement('div');
-    card.className = 'ab-card ab-steps-card';
+    card.className = 'ab-card ab-steps-card' + (collapsible ? ' collapsible' : '') + (startCollapsed ? ' collapsed' : '');
     card.innerHTML =
       `<div class="ab-card-head">` +
       `<span class="dd-opt-row">${ICO_LIST}<span>计划进度</span></span>` +
-      `<span class="tag plan">${done}/${total} (${pct}%)</span>` +
+      `<span class="dd-opt-row"><span class="tag plan">${done}/${total} (${pct}%)</span>${chev}</span>` +
       `</div>` +
       `<div class="ab-progress-track"><div class="ab-progress-fill" style="width:${pct}%"></div></div>` +
-      (explanation ? `<div style="font-size:12.5px;color:var(--ink-secondary)">${esc(explanation)}</div>` : '') +
+      (explanation ? `<div class="ab-pstep-expl">${esc(explanation)}</div>` : '') +
       `<div class="ab-pstep-list">` +
       planSteps.map((s) => (
         `<div class="ab-pstep ${esc(s.status || 'pending')}">` +
@@ -134,6 +166,10 @@
         `</div>`
       )).join('') +
       `</div>`;
+    if (collapsible) {
+      const head = card.querySelector('.ab-card-head');
+      if (head) head.onclick = () => card.classList.toggle('collapsed');
+    }
     return card;
   }
 

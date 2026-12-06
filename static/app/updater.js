@@ -4,6 +4,7 @@
   let allData = null;
   let busy = false;
   let pollTimer = null;
+  let loadSeq = 0;
 
   const ICO_APPLY = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
   const ICO_PUSH = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
@@ -185,9 +186,11 @@
   }
 
   async function loadAll(silent = false) {
+    const seq = ++loadSeq;
     if (!silent) render();
     try {
       const j = await fetch('/api/admin/update/all').then((r) => r.json());
+      if (seq !== loadSeq) return;
       if (j && j.ok) {
         allData = j;
         const anyAlert = (j.nodes || []).some((n) => n.online && n.supported && (n.updateAvailable || n.state === 'waiting_idle'));
@@ -195,7 +198,7 @@
         render();
       }
     } catch (e) {
-      if (!silent) toast('读取更新状态失败');
+      if (seq === loadSeq && !silent) toast('读取更新状态失败');
     }
   }
 
