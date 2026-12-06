@@ -2,6 +2,8 @@ name: Build and Release Agent Bridge
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
@@ -106,6 +108,44 @@ jobs:
               version = tag[1:]
               if parsed[3]:
                   is_prerelease = True
+          elif event_name == 'push' and ref == 'refs/heads/main':
+              commit_msg = subprocess.check_output(['git', 'log', '-1', '--pretty=%B'], text=True)
+              if '[skip release]' in commit_msg or '[skip ci]' in commit_msg:
+                  print('Skipping release because commit message contains skip directive.')
+                  skip = True
+              else:
+                  head_tags = [
+                      t.strip() for t in subprocess.check_output(
+                          ['git', 'tag', '--points-at', 'HEAD', 'v*'], text=True
+                      ).splitlines() if parse_semver(t)
+                  ]
+                  if head_tags:
+                      print(f'Skipping branch release: HEAD already tagged with {head_tags[0]}.')
+                      skip = True
+                  else:
+                      file_ver = ''
+                      if os.path.isfile('VERSION'):
+                          with open('VERSION', encoding='utf-8') as f:
+                              vtxt = f.read().strip()
+                              if parse_semver(vtxt):
+                                  file_ver = vtxt.lstrip('vV')
+                      tags_out = subprocess.check_output(['git', 'tag', '-l', 'v*'], text=True)
+                      tag_vers = [t.strip() for t in tags_out.splitlines() if parse_semver(t)]
+                      highest_tag = max(tag_vers, key=semver_sort_key) if tag_vers else None
+
+                      if file_ver and (highest_tag is None or semver_sort_key(file_ver) > semver_sort_key(highest_tag)):
+                          version = file_ver
+                      else:
+                          base = highest_tag or file_ver or '0.4.0'
+                          maj, min_, pat, _ = parse_semver(base)
+                          version = f'{maj}.{min_}.{pat + 1}'
+
+                      maj, min_, pat, _ = parse_semver(version)
+                      tag = f'v{version}'
+                      while remote_tag_exists(tag):
+                          pat += 1
+                          version = f'{maj}.{min_}.{pat}'
+                          tag = f'v{version}'
           else:
               bump = (os.environ.get('INPUT_BUMP') or 'patch').strip().lower()
               custom = (os.environ.get('INPUT_CUSTOM_VERSION') or '').strip()

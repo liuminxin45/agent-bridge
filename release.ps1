@@ -1,9 +1,10 @@
 ﻿<#
 .SYNOPSIS
     Agent Bridge 官方 GitHub Release 发版与验收脚本。
-    普通 git commit / git push origin main 不会触发发版；仅在主动调用本脚本时，
-    才会执行语法预检、递增 VERSION、打 Tag 推送，并实时追踪 GitHub Actions 构建
-    直到确认 Release 及 3 个制品文件全部生成成功。
+    普通 git commit / git push origin main 会由 release.yml 自动递增 patch 版本并触发 Release 构建
+    （提交信息包含 [skip release] 或 [skip ci] 时跳过）。
+    若需显式指定 minor/major/custom 版本号、预发布或校验已有 Release 制品，可调用本脚本；
+    本脚本提交 VERSION 时会自动附加 [skip release]，避免与后续推送的 v* Tag 重复触发构建。
 .EXAMPLE
     .\release.ps1                              # patch 自动递增并等待验证 Release 成功
     .\release.ps1 -Bump minor                  # minor 递增并触发 Release
@@ -236,7 +237,7 @@ Write-Host "[3/6] 更新 VERSION 并创建 Git Tag ($tag)..."
 git add VERSION
 if ($LASTEXITCODE -ne 0) { throw "git add VERSION 失败" }
 
-git commit -m "chore: release $tag"
+git commit -m "chore: release $tag [skip release]"
 if ($LASTEXITCODE -ne 0) { throw "git commit 失败" }
 
 $tagMsg = if ($Notes.Trim()) { "Release $tag`n`n$($Notes.Trim())" } else { "Release $tag" }

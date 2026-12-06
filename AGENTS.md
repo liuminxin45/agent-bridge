@@ -27,14 +27,14 @@
 
 ## GitHub Release 发版规范
 
-- **常规提交禁止自动发版**：普通的 `git commit` 与 `git push origin main` 只会运行 `CI` 预检，**不得**自动触发 GitHub Release（`.github/workflows/release.yml` 仅监听 `v*` Tag 与手动 `workflow_dispatch`，严禁再添加 `branches: [main]`）。
-- **主动发版调用方式**：仅当用户明确要求发布 GitHub Release 时，在仓库根目录执行：
+- **推送 `main` 自动触发发版**：每次 `git commit` 并 `git push origin main` 后，会自动同时运行 `CI` 预检与 `.github/workflows/release.yml` 自动构建，按当前最高 `v*` Tag 自动递增 patch 版本号（如 `v0.4.0` -> `v0.4.1`）并打包发布 `agent-bridge-vX.Y.Z.zip`、`SHA256SUMS.txt`、`release-manifest.json`（仅当提交信息包含 `[skip release]` 或 `[skip ci]` 时跳过自动发版）。
+- **手动指定版本与校验**：需要显式升级 `minor`/`major`、指定版本号或校验已有制品时，可在仓库根目录执行：
 
 ```powershell
-.\release.ps1                 # 默认递增 patch (如 0.4.0 -> 0.4.1)
+.\release.ps1                 # 默认递增 patch (如 0.4.0 -> 0.4.1) 并跟踪验收
 .\release.ps1 -Bump minor     # 递增 minor
 .\release.ps1 -Version 0.5.0  # 指定版本号
 ```
 
-- **脚本自动完成的验收闭环**：`.\release.ps1` 会依次执行 `scripts/build_release.py --check-only` 预检、更新 `VERSION` 并推送 `v*` Tag、实时跟踪 `release.yml` Actions 执行状态（失败时自动拉取失败日志），并在构建完成后通过 `gh release view` 验证 `agent-bridge-vX.Y.Z.zip`、`SHA256SUMS.txt`、`release-manifest.json` 三个制品均已非空正式发布。
+- **防重复触发与验收闭环**：`.\release.ps1` 会先运行 `scripts/build_release.py --check-only` 预检，提交 `VERSION` 时自动附加 `[skip release]` 避免分支与 `v*` Tag 重复触发，再实时跟踪 `release.yml` 执行状态并通过 `gh release view` 校验 3 个 Release 制品非空发布。
 - **辅助参数**：`.\release.ps1 -DryRun` 仅做预检与版本号预览；`.\release.ps1 -VerifyOnly -Version 0.4.0` 仅校验指定 Release 制品是否完整。
