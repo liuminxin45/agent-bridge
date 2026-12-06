@@ -55,11 +55,11 @@ DEFAULT_RUNTIME_PRESERVE = {
 
 DEFAULT_CONFIG = {
     "repo": "liuminxin45/agent-bridge",
-    "autoUpdate": False,
-    "checkEnabled": False,
-    "autoInstall": False,
+    "autoUpdate": True,
+    "checkEnabled": True,
+    "autoInstall": True,
     "scheduleTime": "04:00",
-    "checkIntervalMin": 1440,
+    "checkIntervalMin": 60,
     "idleGraceS": 15,
     "includeWorkbuddyIdleCheck": True,
     "includePrerelease": False,
@@ -217,6 +217,47 @@ def backup_live_code(root_dir, label="backup", keep=5):
     return snap_dir
 
 
+def _sync_dir_in_place(src_dir, dst_dir):
+    """Atomically sync src_dir into dst_dir in place without deleting active directory handles."""
+    os.makedirs(dst_dir, exist_ok=True)
+    expected_files = set()
+    expected_dirs = set()
+
+    for cur_root, dirs, names in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        rel_root = os.path.relpath(cur_root, src_dir)
+        if rel_root != ".":
+            expected_dirs.add(rel_root)
+            os.makedirs(os.path.join(dst_dir, rel_root), exist_ok=True)
+        for fn in names:
+            if fn.endswith((".pyc", ".pyo")):
+                continue
+            rel_p = fn if rel_root == "." else os.path.join(rel_root, fn)
+            expected_files.add(rel_p)
+            _atomic_copy_file(os.path.join(cur_root, fn), os.path.join(dst_dir, rel_p))
+
+    for cur_root, dirs, names in os.walk(dst_dir, topdown=False):
+        if os.path.basename(cur_root) == "__pycache__":
+            shutil.rmtree(cur_root, ignore_errors=True)
+            continue
+        rel_root = os.path.relpath(cur_root, dst_dir)
+        for fn in names:
+            if fn.endswith((".pyc", ".pyo")):
+                continue
+            rel_p = fn if rel_root == "." else os.path.join(rel_root, fn)
+            if rel_p not in expected_files:
+                try:
+                    os.remove(os.path.join(cur_root, fn))
+                except OSError:
+                    pass
+        if rel_root != "." and rel_root not in expected_dirs:
+            try:
+                if not os.listdir(cur_root):
+                    os.rmdir(cur_root)
+            except OSError:
+                pass
+
+
 def restore_code_from_dir(src_dir, dst_dir):
     """Copy ONLY whitelisted code files and dirs from src_dir to dst_dir, preserving runtime data."""
     extra_files = set(DEFAULT_CODE_FILES)
@@ -240,7 +281,7 @@ def restore_code_from_dir(src_dir, dst_dir):
         src_d = os.path.join(src_dir, dname)
         dst_d = os.path.join(dst_dir, dname)
         if os.path.isdir(src_d):
-            _copy_clean_dir(src_d, dst_d)
+            _sync_dir_in_place(src_d, dst_d)
 
 
 def run_preflight_checks(staged_dir):
@@ -352,8 +393,9 @@ class _StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
         if old_host != new_host:
             for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
                 for key in list(hdr_map.keys()):
-                    if key.lower() == "authorization":
+                    if key.lower() in ("authorization", "x-github-api-version", "accept"):
                         hdr_map.pop(key, None)
+            new_req.add_unredirected_header("Accept", "*/*")
         return new_req
 
 

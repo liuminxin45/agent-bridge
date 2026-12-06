@@ -74,7 +74,7 @@ Write-Host "[3/4] 更新 VERSION 并创建 Git Tag ($tag)..."
 git add VERSION
 if ($LASTEXITCODE -ne 0) { throw "git add VERSION 失败" }
 
-git commit -m "chore: release $tag"
+git commit -m "chore: release $tag [skip release]"
 if ($LASTEXITCODE -ne 0) { throw "git commit 失败" }
 
 git tag -a $tag -m "Release $tag"
