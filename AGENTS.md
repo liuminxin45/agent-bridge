@@ -24,3 +24,17 @@
 2. 备份当前运行版本到 `D:\Services\AgentBridge\_releases\`（支持 `.\deploy.ps1 -Rollback` 一键回滚）；
 3. 仅同步代码文件到 `D:\Services\AgentBridge`（保留 `nodes.json`、`a2a_*.json*`、`data/` 等运行期数据）；
 4. 调用 `POST http://127.0.0.1:8765/api/admin/restart` 预约**优雅排空重启**——立即返回成功，等你输出完整回复且所有活跃会话都结束后，由 `bridge_supervisor.py` 在 0.25 秒内自动拉起新版本。
+
+## GitHub Release 发版规范
+
+- **常规提交禁止自动发版**：普通的 `git commit` 与 `git push origin main` 只会运行 `CI` 预检，**不得**自动触发 GitHub Release（`.github/workflows/release.yml` 仅监听 `v*` Tag 与手动 `workflow_dispatch`，严禁再添加 `branches: [main]`）。
+- **主动发版调用方式**：仅当用户明确要求发布 GitHub Release 时，在仓库根目录执行：
+
+```powershell
+.\release.ps1                 # 默认递增 patch (如 0.4.0 -> 0.4.1)
+.\release.ps1 -Bump minor     # 递增 minor
+.\release.ps1 -Version 0.5.0  # 指定版本号
+```
+
+- **脚本自动完成的验收闭环**：`.\release.ps1` 会依次执行 `scripts/build_release.py --check-only` 预检、更新 `VERSION` 并推送 `v*` Tag、实时跟踪 `release.yml` Actions 执行状态（失败时自动拉取失败日志），并在构建完成后通过 `gh release view` 验证 `agent-bridge-vX.Y.Z.zip`、`SHA256SUMS.txt`、`release-manifest.json` 三个制品均已非空正式发布。
+- **辅助参数**：`.\release.ps1 -DryRun` 仅做预检与版本号预览；`.\release.ps1 -VerifyOnly -Version 0.4.0` 仅校验指定 Release 制品是否完整。
