@@ -7,7 +7,6 @@
 
   const ICO_APPLY = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
   const ICO_PUSH = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
-  const ICO_ROLLBACK = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/></svg>';
   const ICO_CANCEL = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>';
   const ICO_GH = '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.31.1-2.72 0 0 .84-.28 2.75 1.05A9.38 9.38 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.46.1 2.72.64.72 1.03 1.64 1.03 2.76 0 3.94-2.34 4.81-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.81 0 .27.18.59.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg>';
   const ICO_TRASH = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
@@ -40,7 +39,6 @@
     if (st === 'checking') return { cls: 'accent', text: '检查中' };
     if (st === 'downloading') return { cls: 'accent', text: '下载中' };
     if (st === 'verifying' || st === 'applying') return { cls: 'accent', text: '安装中' };
-    if (st === 'rolled_back') return { cls: 'bad', text: '已回滚' };
     if (n.updateAvailable) return { cls: 'accent', text: `新版 v${(n.latest && n.latest.version) || ''}` };
     if (st === 'verified') return { cls: 'ok', text: '已更新' };
     if (st === 'error') return { cls: 'bad', text: '失败' };
@@ -97,7 +95,6 @@
       const badge = stateLabel(n);
       const curV = n.currentVersion ? `v${n.currentVersion}` : '未知';
       const latV = n.latest && n.latest.version ? `v${n.latest.version}` : '—';
-      const snaps = n.snapshots || [];
       const isGit = !!n.isGitCheckout;
       const st = n.state || 'idle';
 
@@ -110,9 +107,6 @@
         }
         if (n.remote && (n.updateAvailable || !n.latest) && !isActiveState(st)) {
           acts += `<button type="button" class="icon-btn accent" title="经本机拉取并推送至此节点" aria-label="推送更新" onclick="BridgeUpdater.pushNode('${esc(n.id)}')">${ICO_PUSH}</button>`;
-        }
-        if (!isGit && snaps.length && !isActiveState(st)) {
-          acts += `<button type="button" class="icon-btn" title="回滚至 ${esc(snaps[0].version || snaps[0].name)}" aria-label="回滚版本" onclick="BridgeUpdater.rollbackNode('${esc(n.id)}','${esc(snaps[0].name)}')">${ICO_ROLLBACK}</button>`;
         }
       }
 
@@ -295,25 +289,6 @@
     }
   }
 
-  async function rollbackNode(nodeId, snapshotName) {
-    if (!window.confirm(`确定将节点回滚到快照「${snapshotName}」并在空闲后热重启吗？`)) return;
-    try {
-      const j = await fetch(`${nodeApiPrefix(nodeId)}/admin/update/rollback`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ snapshot: snapshotName }),
-      }).then((r) => r.json());
-      if (!j || !j.ok) {
-        toast('回滚失败：' + ((j && j.error) || ''));
-        return;
-      }
-      toast('已调度回滚并在空闲后热重启');
-      await loadAll(true);
-    } catch (e) {
-      toast('回滚请求异常');
-    }
-  }
-
   function collectFormPayload(clearToken) {
     const repo = ((document.getElementById('updRepo') || {}).value || '').trim();
     const scheduleTime = ((document.getElementById('updSchedTime') || {}).value || '04:00').trim();
@@ -416,7 +391,6 @@
     applyNode,
     cancelNode,
     pushNode,
-    rollbackNode,
     saveConfig,
     onAutoToggle,
     syncDot,

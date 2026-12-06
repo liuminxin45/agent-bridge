@@ -1,4 +1,4 @@
-"""Self-contained stdlib-only GitHub Release auto-updater with task-avoidance and rollback."""
+"""Self-contained stdlib-only GitHub Release auto-updater with task-avoidance."""
 
 import copy
 import datetime as dt
@@ -49,7 +49,6 @@ DEFAULT_RUNTIME_PRESERVE = {
     "a2a_links.json",
     "a2a_events.jsonl",
     "a2a_audit.jsonl",
-    "_releases",
     "_staging",
 }
 
@@ -69,6 +68,15 @@ DEFAULT_CONFIG = {
 _SEMVER_RE = re.compile(
     r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
 )
+_COMMIT_HEX_RE = re.compile(r"^[0-9a-fA-F]{8,40}$")
+
+
+def _same_commit(a, b):
+    sa = str(a or "").strip().lower()
+    sb = str(b or "").strip().lower()
+    if not (_COMMIT_HEX_RE.match(sa) and _COMMIT_HEX_RE.match(sb)):
+        return False
+    return sa.startswith(sb) or sb.startswith(sa)
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 _GH_TOKEN_CACHE = {"token": "", "ts": 0.0}
 _GH_TOKEN_LOCK = threading.Lock()
@@ -134,6 +142,9 @@ def get_version_info(root_dir):
     commit = str(build_info.get("commit") or "").strip()
     short_commit = str(build_info.get("short_commit") or (commit[:8] if commit else "")).strip()
     is_git = os.path.isdir(os.path.join(root_dir, ".git"))
+    bi_ver_raw = str(build_info.get("version") or "").strip()
+    if (not is_git) and bi_ver_raw and parse_semver(bi_ver_raw) and is_newer_version(bi_ver_raw, ver):
+        ver = normalize_version(bi_ver_raw)
     if not commit and is_git:
         try:
             r = subprocess.run(
@@ -184,37 +195,6 @@ def _atomic_copy_file(src, dst):
     tmp = f"{dst}.upd.{threading.get_ident()}"
     shutil.copy2(src, tmp)
     os.replace(tmp, dst)
-
-
-def backup_live_code(root_dir, label="backup", keep=5):
-    """Backup only whitelisted code files and dirs into _releases/."""
-    rel_root = os.path.join(root_dir, "_releases")
-    os.makedirs(rel_root, exist_ok=True)
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    safe_lbl = re.sub(r"[^0-9A-Za-z._-]", "_", str(label or "backup"))[:40]
-    snap_name = f"{stamp}_{safe_lbl}" if safe_lbl else stamp
-    snap_dir = os.path.join(rel_root, snap_name)
-    os.makedirs(snap_dir, exist_ok=True)
-
-    for fname in DEFAULT_CODE_FILES:
-        src = os.path.join(root_dir, fname)
-        if os.path.isfile(src):
-            shutil.copy2(src, os.path.join(snap_dir, fname))
-    for dname in DEFAULT_CODE_DIRS:
-        src_d = os.path.join(root_dir, dname)
-        if os.path.isdir(src_d):
-            _copy_clean_dir(src_d, os.path.join(snap_dir, dname))
-
-    try:
-        snaps = sorted(
-            [d for d in os.listdir(rel_root) if os.path.isdir(os.path.join(rel_root, d))],
-            reverse=True,
-        )
-        for old in snaps[max(1, int(keep)):]:
-            shutil.rmtree(os.path.join(rel_root, old), ignore_errors=True)
-    except OSError:
-        pass
-    return snap_dir
 
 
 def _sync_dir_in_place(src_dir, dst_dir):
@@ -451,7 +431,7 @@ def _sha256_file(path):
 
 
 class UpdateManager:
-    """Manages GitHub Release discovery, verification, task-avoidance swap, peer push, and rollback."""
+    """Manages GitHub Release discovery, verification, task-avoidance swap, and peer push."""
 
     def __init__(
         self,
@@ -469,9 +449,7 @@ class UpdateManager:
         self.state_path = os.path.join(self.data_dir, "updater_state.json")
         self.token_path = os.path.join(self.private_dir, "updater_token")
         self.pending_verify_path = os.path.join(self.data_dir, "update_pending_verify.json")
-        self.rollback_notice_path = os.path.join(self.data_dir, "update_rollback_notice.json")
         self.staging_root = os.path.join(self.root_dir, "_staging")
-        self.releases_root = os.path.join(self.root_dir, "_releases")
 
         self._schedule_restart_fn = schedule_restart_fn or (lambda **_kw: None)
         self._emit_event = emit_event_fn or (lambda *a, **kw: None)
@@ -548,7 +526,6 @@ class UpdateManager:
             "lastUpdateMs": 0,
             "lastError": "",
             "targetVersion": "",
-            "skippedVersion": "",
             "waitingTurns": [],
             "idleSinceMs": 0,
             "history": [],
@@ -557,6 +534,7 @@ class UpdateManager:
         if not isinstance(saved, dict):
             saved = {}
         st = {**default_st, **saved}
+        st.pop("skippedVersion", None)
         if st.get("state") in ("checking", "downloading", "verifying", "waiting_idle", "applying"):
             st["state"] = "idle"
             st["waitingTurns"] = []
@@ -565,8 +543,10 @@ class UpdateManager:
             st["history"] = []
         lat = st.get("latest")
         if isinstance(lat, dict) and lat.get("version"):
-            if st["state"] in ("idle", "up_to_date", "available"):
+            if st["state"] in ("idle", "up_to_date", "available", "rolled_back"):
                 st["state"] = "available" if is_newer_version(lat["version"], ver) else "up_to_date"
+        elif st.get("state") == "rolled_back":
+            st["state"] = "idle"
         return st
 
     def _save_state_unlocked(self):
@@ -671,45 +651,54 @@ class UpdateManager:
             shutil.copyfileobj(resp, out_f, length=65536)
         os.replace(tmp, dst_path)
 
+    def _sync_local_version_if_same_commit(self, ver_info, rel):
+        """If runtime build commit already matches rel targetCommitish, promote VERSION instead of false update prompt."""
+        if not isinstance(rel, dict) or not rel.get("version"):
+            return ver_info["version"]
+        rel_ver = normalize_version(rel["version"])
+        if not is_newer_version(rel_ver, ver_info["version"]):
+            return ver_info["version"]
+        if not _same_commit(ver_info.get("commit", ""), rel.get("targetCommitish", "")):
+            return ver_info["version"]
+        if not ver_info.get("is_git_repo"):
+            try:
+                ver_path = os.path.join(self.root_dir, "VERSION")
+                tmp_v = f"{ver_path}.tmp.{threading.get_ident()}"
+                with open(tmp_v, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(rel_ver + "\n")
+                os.replace(tmp_v, ver_path)
+            except OSError:
+                pass
+            try:
+                bi_path = os.path.join(self.root_dir, "build_info.json")
+                if os.path.isfile(bi_path):
+                    bi = safe_json_load(bi_path, {}) or {}
+                    if isinstance(bi, dict):
+                        bi["version"] = rel_ver
+                        bi["tag"] = f"v{rel_ver}"
+                        atomic_json_save(bi_path, bi)
+            except OSError:
+                pass
+        ver_info["version"] = rel_ver
+        ver_info["tag"] = f"v{rel_ver}"
+        return rel_ver
+
     def confirm_startup_healthy(self):
-        """Run on bridge boot: confirm pending update success or record supervisor crash rollback."""
+        """Run on bridge boot: confirm pending update success and remove legacy rollback artifacts."""
+        legacy_releases = os.path.join(self.root_dir, "_releases")
+        if os.path.isdir(legacy_releases):
+            shutil.rmtree(legacy_releases, ignore_errors=True)
+        legacy_notice = os.path.join(self.data_dir, "update_rollback_notice.json")
+        if os.path.isfile(legacy_notice):
+            try:
+                os.remove(legacy_notice)
+            except OSError:
+                pass
+
         cur_ver = self.current_version
         now_ms = int(time.time() * 1000)
 
         with self._lock:
-            if os.path.isfile(self.rollback_notice_path):
-                notice = safe_json_load(self.rollback_notice_path, {}) or {}
-                bad_ver = str(notice.get("bad_version") or "")
-                from_ver = str(notice.get("from_version") or cur_ver)
-                reason = str(notice.get("reason") or "新版本启动自检失败，已自动回滚")
-                self._state["state"] = "rolled_back"
-                self._state["skippedVersion"] = bad_ver
-                self._state["lastError"] = reason
-                self._state["waitingTurns"] = []
-                self._state["idleSinceMs"] = 0
-                self._append_history_unlocked({
-                    "ts": now_ms,
-                    "action": "rollback",
-                    "fromVersion": bad_ver,
-                    "toVersion": from_ver,
-                    "status": "rolled_back",
-                    "note": reason,
-                })
-                self._save_state_unlocked()
-                try:
-                    os.remove(self.rollback_notice_path)
-                except OSError:
-                    pass
-                self._audit("bridge_update_rolled_back", bad_version=bad_ver, restored_version=from_ver, reason=reason)
-                self._emit_event(
-                    "bridge.update.rolled_back",
-                    subject="bridge:local",
-                    badVersion=bad_ver,
-                    restoredVersion=from_ver,
-                    reason=reason,
-                )
-                return
-
             if os.path.isfile(self.pending_verify_path):
                 pv = safe_json_load(self.pending_verify_path, {}) or {}
                 from_ver = str(pv.get("from_version") or "")
@@ -742,31 +731,9 @@ class UpdateManager:
                 )
                 return
 
-            if self._state.get("state") == "pending_restart":
+            if self._state.get("state") in ("pending_restart", "rolled_back"):
                 self._state["state"] = "up_to_date"
             self._save_state_unlocked()
-
-    def list_backups(self):
-        if not os.path.isdir(self.releases_root):
-            return []
-        items = []
-        for name in sorted(os.listdir(self.releases_root), reverse=True):
-            full = os.path.join(self.releases_root, name)
-            if not os.path.isdir(full) or not os.path.isfile(os.path.join(full, "agy_bridge.py")):
-                continue
-            ver = ""
-            vp = os.path.join(full, "VERSION")
-            if os.path.isfile(vp):
-                try:
-                    ver = normalize_version(open(vp, "r", encoding="utf-8", errors="replace").read())
-                except OSError:
-                    pass
-            try:
-                mtime_ms = int(os.path.getmtime(full) * 1000)
-            except OSError:
-                mtime_ms = 0
-            items.append({"name": name, "version": ver, "mtimeMs": mtime_ms})
-        return items
 
     def _is_update_available_unlocked(self, cur_ver):
         lat = self._state.get("latest")
@@ -776,10 +743,14 @@ class UpdateManager:
         cur_ver = self.current_version
         with self._lock:
             lat = self._state.get("latest") or {}
+            upd_avail = self._is_update_available_unlocked(cur_ver)
+            st_name = self._state.get("state", "idle")
+            if (not upd_avail) and st_name in ("available", "rolled_back"):
+                st_name = "up_to_date"
             return {
                 "currentVersion": cur_ver,
-                "state": self._state.get("state", "idle"),
-                "updateAvailable": self._is_update_available_unlocked(cur_ver),
+                "state": st_name,
+                "updateAvailable": upd_avail,
                 "latestVersion": str(lat.get("version") or ""),
                 "targetVersion": str(self._state.get("targetVersion") or ""),
                 "waitingCount": len(self._state.get("waitingTurns") or []),
@@ -790,17 +761,22 @@ class UpdateManager:
 
     def get_status(self):
         ver_info = get_version_info(self.root_dir)
-        cur_ver = ver_info["version"]
         tok, tok_src = self._resolve_token()
-        snaps = self.list_backups()
         with self._lock:
+            cur_ver = self._sync_local_version_if_same_commit(ver_info, self._state.get("latest"))
+            upd_avail = bool(
+                isinstance(self._state.get("latest"), dict)
+                and self._state["latest"].get("version")
+                and is_newer_version(self._state["latest"]["version"], cur_ver)
+            )
+            if (not upd_avail) and self._state.get("state") in ("available", "rolled_back"):
+                self._state["state"] = "up_to_date"
+                self._save_state_unlocked()
+            elif upd_avail and self._state.get("state") == "up_to_date":
+                self._state["state"] = "available"
+                self._save_state_unlocked()
             st = copy.deepcopy(self._state)
             cfg = copy.deepcopy(self._config)
-        upd_avail = bool(
-            isinstance(st.get("latest"), dict)
-            and st["latest"].get("version")
-            and is_newer_version(st["latest"]["version"], cur_ver)
-        )
         cfg_view = {
             **cfg,
             "hasToken": bool(tok),
@@ -820,10 +796,8 @@ class UpdateManager:
             "lastUpdateMs": int(st.get("lastUpdateMs") or 0),
             "lastError": str(st.get("lastError") or ""),
             "targetVersion": str(st.get("targetVersion") or ""),
-            "skippedVersion": str(st.get("skippedVersion") or ""),
             "waitingTurns": st.get("waitingTurns") or [],
             "idleSinceMs": int(st.get("idleSinceMs") or 0),
-            "snapshots": snaps,
             "history": st.get("history") or [],
             "config": cfg_view,
         }
@@ -961,6 +935,7 @@ class UpdateManager:
             "version": ver,
             "name": str(rel.get("name") or tag),
             "publishedAt": str(rel.get("published_at") or ""),
+            "targetCommitish": str(rel.get("target_commitish") or "").strip(),
             "body": str(rel.get("body") or "")[:4000],
             "htmlUrl": str(rel.get("html_url") or ""),
             "prerelease": bool(rel.get("prerelease")),
@@ -976,7 +951,8 @@ class UpdateManager:
         }
 
     def check_now(self, force=False):
-        cur_ver = self.current_version
+        ver_info = get_version_info(self.root_dir)
+        cur_ver = ver_info["version"]
         now_ms = int(time.time() * 1000)
         with self._lock:
             if self._state.get("state") in ("downloading", "verifying", "applying", "pending_restart"):
@@ -986,8 +962,6 @@ class UpdateManager:
             if self._state.get("state") != "waiting_idle":
                 self._state["state"] = "checking"
             self._state["lastError"] = ""
-            if force:
-                self._state["skippedVersion"] = ""
             self._save_state_unlocked()
 
         try:
@@ -1010,7 +984,7 @@ class UpdateManager:
             self._state["lastError"] = ""
             if rel is None:
                 self._state["latest"] = None
-                if self._state.get("state") == "checking":
+                if self._state.get("state") not in ("waiting_idle", "downloading", "verifying", "applying", "pending_restart"):
                     self._state["state"] = "up_to_date"
                 self._recompute_next_check_unlocked()
                 self._save_state_unlocked()
@@ -1018,9 +992,10 @@ class UpdateManager:
                 st["note"] = "仓库尚无已发布的 GitHub Release"
                 return st
 
+            cur_ver = self._sync_local_version_if_same_commit(ver_info, rel)
             has_upd = is_newer_version(rel["version"], cur_ver)
             self._state["latest"] = rel
-            if self._state.get("state") == "checking":
+            if self._state.get("state") not in ("waiting_idle", "downloading", "verifying", "applying", "pending_restart"):
                 self._state["state"] = "available" if has_upd else "up_to_date"
             self._recompute_next_check_unlocked()
             self._save_state_unlocked()
@@ -1122,7 +1097,7 @@ class UpdateManager:
     ):
         with self._lock:
             if self._worker_thread and self._worker_thread.is_alive():
-                raise RuntimeError("已有待应用的更新/回滚任务正在等待，请先取消后再试")
+                raise RuntimeError("已有待应用的更新任务正在等待，请先取消后再试")
             self._cancel_ev.clear()
             self._state["state"] = "waiting_idle"
             self._state["targetVersion"] = str(target_version or tag)
@@ -1200,10 +1175,6 @@ class UpdateManager:
                             self._save_state_unlocked()
 
                         cur_ver = self.current_version
-                        backup_dir = ""
-                        if action != "rollback":
-                            backup_dir = backup_live_code(self.root_dir, label=cur_ver)
-
                         if write_pending_verify:
                             atomic_json_save(
                                 self.pending_verify_path,
@@ -1211,7 +1182,6 @@ class UpdateManager:
                                     "from_version": cur_ver,
                                     "to_version": str(target_version),
                                     "tag": str(tag),
-                                    "backup_dir": backup_dir,
                                     "applied_ms": int(time.time() * 1000),
                                     "crash_count": 0,
                                 },
@@ -1244,7 +1214,6 @@ class UpdateManager:
                         action=action,
                         from_version=cur_ver,
                         to_version=str(target_version),
-                        backup_dir=backup_dir,
                     )
                     self._emit_event(
                         "bridge.update.applied",
@@ -1299,17 +1268,13 @@ class UpdateManager:
                 raise RuntimeError("仓库尚无已发布的 GitHub Release")
             with self._lock:
                 self._state["latest"] = rel
+                cur_ver = self._sync_local_version_if_same_commit(ver_info, rel)
                 self._save_state_unlocked()
-            if (not force_reinstall) and (not is_newer_version(rel["version"], ver_info["version"])):
+            if (not force_reinstall) and (not is_newer_version(rel["version"], cur_ver)):
                 with self._lock:
                     self._state["state"] = "up_to_date"
                     self._save_state_unlocked()
                 return {**self.get_status(), "alreadyUpToDate": True, "appliedTag": ""}
-            if auto and rel["version"] == self._state.get("skippedVersion"):
-                with self._lock:
-                    self._state["state"] = "available"
-                    self._save_state_unlocked()
-                return {**self.get_status(), "alreadyUpToDate": False, "appliedTag": "", "note": f"已跳过曾回滚版本 {rel['version']}"}
 
             zip_path, sha256_hex, tag = self.download_release_bundle(rel)
             dl_dir = os.path.dirname(zip_path)
@@ -1403,40 +1368,6 @@ class UpdateManager:
             self._save_state_unlocked()
         return self.get_status()
 
-    def rollback_latest(self, snapshot_name="", force_git_dir=False, force_restart=False):
-        ver_info = get_version_info(self.root_dir)
-        with self._lock:
-            cfg = copy.deepcopy(self._config)
-            if ver_info["is_git_repo"] and not (force_git_dir or cfg.get("allowInGitRepo")):
-                raise RuntimeError("源码目录禁止自动回滚覆盖，请使用 git 操作")
-            if self._state.get("state") in ("downloading", "verifying", "waiting_idle", "applying", "pending_restart"):
-                raise RuntimeError("当前有更新任务正在进行，请先取消后再回滚")
-
-        snaps = self.list_backups()
-        if not snaps:
-            raise RuntimeError("没有可用的历史快照可回滚")
-        clean_name = os.path.basename(str(snapshot_name or "").strip())
-        target = next((b for b in snaps if b["name"] == clean_name), None) if clean_name else snaps[0]
-        if not target:
-            raise RuntimeError(f"未找到指定快照: {clean_name}")
-
-        snap_dir = os.path.join(self.releases_root, target["name"])
-        run_preflight_checks(snap_dir)
-        initially_idle = not self._get_active_turns(include_workbuddy=bool(cfg.get("includeWorkbuddyIdleCheck", True)))
-        grace = 0.2 if force_restart else (1.0 if initially_idle else float(cfg.get("idleGraceS", 15)))
-        self._begin_idle_swap(
-            source_dir=snap_dir,
-            target_version=target["version"] or target["name"],
-            tag=f"rollback-{target['name']}",
-            reason=f"rollback:{target['name']}",
-            action="rollback",
-            grace_s=grace,
-            force_restart=bool(force_restart),
-            cleanup_dirs=(),
-            write_pending_verify=False,
-        )
-        return self.get_status()
-
     def start_background_loop(self):
         self.confirm_startup_healthy()
         with self._lock:
@@ -1453,7 +1384,6 @@ class UpdateManager:
                         auto_inst = bool(self._config.get("autoInstall") or self._config.get("autoUpdate"))
                         next_ms = int(self._state.get("nextCheckMs") or 0)
                         st_name = self._state.get("state", "idle")
-                        skipped = str(self._state.get("skippedVersion") or "")
                         is_git = os.path.isdir(os.path.join(self.root_dir, ".git"))
                         allow_git = bool(self._config.get("allowInGitRepo"))
 
@@ -1469,7 +1399,6 @@ class UpdateManager:
                             and res.get("ok")
                             and res.get("updateAvailable")
                             and lat_ver
-                            and lat_ver != skipped
                             and (not is_git or allow_git)
                         ):
                             self.apply_update(auto=True)

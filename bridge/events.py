@@ -40,7 +40,6 @@ SUPPORTED_EVENT_TYPES = [
     {"type": "bridge.update.applied", "desc": "新版本更新包已就绪并触发热重启"},
     {"type": "bridge.update.succeeded", "desc": "更新后健康自检通过"},
     {"type": "bridge.update.failed", "desc": "自动更新检查或预检失败"},
-    {"type": "bridge.update.rolled_back", "desc": "新版本异常已自动回滚至上一版本"},
     {"type": "webhook.test", "desc": "Webhook 回调连通性测试事件"},
 ]
 

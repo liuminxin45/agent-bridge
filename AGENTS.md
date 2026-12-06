@@ -21,9 +21,8 @@
 
 该脚本会自动完成：
 1. Python 编译检查与 `index.html` JS 语法校验；
-2. 备份当前运行版本到 `D:\Services\AgentBridge\_releases\`（支持 `.\deploy.ps1 -Rollback` 一键回滚）；
-3. 仅同步代码文件到 `D:\Services\AgentBridge`（保留 `nodes.json`、`a2a_*.json*`、`data/` 等运行期数据）；
-4. 调用 `POST http://127.0.0.1:8765/api/admin/restart` 预约**优雅排空重启**——立即返回成功，等你输出完整回复且所有活跃会话都结束后，由 `bridge_supervisor.py` 在 0.25 秒内自动拉起新版本。
+2. 仅同步代码文件到 `D:\Services\AgentBridge`，自动写入最新版本号与 `build_info.json`（保留 `nodes.json`、`a2a_*.json*`、`data/` 等运行期数据）；
+3. 调用 `POST http://127.0.0.1:8765/api/admin/restart` 预约**优雅排空重启**——立即返回成功，等你输出完整回复且所有活跃会话都结束后，由 `bridge_supervisor.py` 在 0.25 秒内自动拉起新版本。
 
 ## GitHub Release 发版规范
 

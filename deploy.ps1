@@ -9,8 +9,7 @@ param(
     [int]$Port = 8765,
     [string]$HostAddr = "0.0.0.0",
     [switch]$SkipRestart,
-    [switch]$ForceRestart,
-    [switch]$Rollback
+    [switch]$ForceRestart
 )
 
 $ErrorActionPreference = "Stop"
@@ -99,91 +98,128 @@ function Copy-CleanCodeDir([string]$Src, [string]$Dst) {
     }
 }
 
-function Invoke-Rollback([string]$DeployDir) {
-    $relRoot = Join-Path $DeployDir "_releases"
-    if (-not (Test-Path $relRoot)) { throw "未找到回滚目录: $relRoot" }
-    $latest = Get-ChildItem $relRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
-    if (-not $latest) { throw "没有可用的历史快照可回滚" }
-    Write-Host "正在从快照回滚: $($latest.FullName) -> $DeployDir"
-    foreach ($f in $CodeFiles) {
-        $src = Join-Path $latest.FullName $f
-        if (Test-Path $src) {
-            Copy-Item -LiteralPath $src -Destination (Join-Path $DeployDir $f) -Force
+function Parse-SemVerStr([string]$Raw) {
+    $s = ($Raw -replace "^[vV]", "").Trim()
+    if ($s -match "^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$") {
+        return @{
+            Major = [int]$Matches[1]
+            Minor = [int]$Matches[2]
+            Patch = [int]$Matches[3]
+            IsStable = if ([string]::IsNullOrEmpty($Matches[4])) { 1 } else { 0 }
+            Pre = [string]$Matches[4]
+            Clean = $s
         }
     }
-    foreach ($d in $CodeDirs) {
-        $dirSrc = Join-Path $latest.FullName $d
-        $dirDst = Join-Path $DeployDir $d
-        if (Test-Path $dirSrc) {
-            Copy-CleanCodeDir $dirSrc $dirDst
-        } elseif ($d -eq "bridge" -and (Test-Path $dirDst)) {
-            Remove-Item -LiteralPath $dirDst -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
+    return $null
 }
 
-if ($Rollback) {
-    Invoke-Rollback $TargetDir
-} else {
-    Test-CodePreflight $SourceDir
+function Compare-SemVerStr([string]$A, [string]$B) {
+    $pa = Parse-SemVerStr $A
+    $pb = Parse-SemVerStr $B
+    if (-not $pa -and -not $pb) { return 0 }
+    if (-not $pa) { return -1 }
+    if (-not $pb) { return 1 }
+    foreach ($k in @("Major", "Minor", "Patch", "IsStable")) {
+        if ($pa[$k] -ne $pb[$k]) { return $pa[$k].CompareTo($pb[$k]) }
+    }
+    return [string]::Compare($pa.Pre, $pb.Pre, [System.StringComparison]::Ordinal)
+}
 
-    Write-Host "[2/4] 准备运行目录与快照备份: $TargetDir"
-    New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
-
-    # 首次初始化：如果运行目录尚未有配置/运行数据，从源码目录迁移（后续发版绝不覆盖）
-    foreach ($rf in $RuntimeFiles) {
-        $src = Join-Path $SourceDir $rf
-        $dst = Join-Path $TargetDir $rf
-        if ((Test-Path $src) -and -not (Test-Path $dst)) {
-            Copy-Item -LiteralPath $src -Destination $dst -Force
-            Write-Host "  初始化迁移运行文件: $rf"
+function Resolve-EffectiveVersion([string]$SrcDir, [string]$DstDir) {
+    $candidates = @()
+    foreach ($vp in @((Join-Path $SrcDir "VERSION"), (Join-Path $DstDir "VERSION"))) {
+        if (Test-Path $vp) {
+            $txt = ([System.IO.File]::ReadAllText($vp)).Trim()
+            $p = Parse-SemVerStr $txt
+            if ($p) { $candidates += $p.Clean }
         }
     }
-    $srcData = Join-Path $SourceDir "data"
-    $dstData = Join-Path $TargetDir "data"
-    if ((Test-Path $srcData) -and -not (Test-Path $dstData)) {
-        Copy-Item -LiteralPath $srcData -Destination $dstData -Recurse -Force
-        Write-Host "  初始化迁移运行目录: data\"
-    } elseif (-not (Test-Path $dstData)) {
-        New-Item -ItemType Directory -Path $dstData -Force | Out-Null
-    }
-
-    # 备份当前已部署代码（保留最近 5 份用于回滚）
-    $existingBridge = Join-Path $TargetDir "agy_bridge.py"
-    if (Test-Path $existingBridge) {
-        $relRoot = Join-Path $TargetDir "_releases"
-        $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-        $snapDir = Join-Path $relRoot $stamp
-        New-Item -ItemType Directory -Path $snapDir -Force | Out-Null
-        foreach ($f in $CodeFiles) {
-            $cur = Join-Path $TargetDir $f
-            if (Test-Path $cur) { Copy-Item -LiteralPath $cur -Destination (Join-Path $snapDir $f) -Force }
-        }
-        foreach ($d in $CodeDirs) {
-            $curDir = Join-Path $TargetDir $d
-            if (Test-Path $curDir) {
-                Copy-CleanCodeDir $curDir (Join-Path $snapDir $d)
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        try {
+            $tags = git -C $SrcDir tag -l "v*" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $tags) {
+                foreach ($t in @($tags)) {
+                    $p = Parse-SemVerStr ([string]$t)
+                    if ($p) { $candidates += $p.Clean }
+                }
             }
-        }
-        $oldSnaps = Get-ChildItem $relRoot -Directory | Sort-Object Name -Descending | Select-Object -Skip 5
-        foreach ($old in $oldSnaps) { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction SilentlyContinue }
-        Write-Host "  已保存回滚快照: $snapDir"
+        } catch {}
     }
+    $best = "0.4.0"
+    foreach ($c in $candidates) {
+        if ((Compare-SemVerStr $c $best) -gt 0) { $best = $c }
+    }
+    return $best
+}
 
-    Write-Host "[3/4] 同步代码文件到 $TargetDir"
-    foreach ($f in $CodeFiles) {
-        $src = Join-Path $SourceDir $f
-        if (Test-Path $src) {
-            Copy-Item -LiteralPath $src -Destination (Join-Path $TargetDir $f) -Force
-        }
-    }
-    foreach ($d in $CodeDirs) {
-        $srcDir = Join-Path $SourceDir $d
-        if (Test-Path $srcDir) {
-            Copy-CleanCodeDir $srcDir (Join-Path $TargetDir $d)
-        }
+Test-CodePreflight $SourceDir
+
+Write-Host "[2/4] 准备运行目录与版本解析: $TargetDir"
+New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+
+# 首次初始化：如果运行目录尚未有配置/运行数据，从源码目录迁移（后续发版绝不覆盖）
+foreach ($rf in $RuntimeFiles) {
+    $src = Join-Path $SourceDir $rf
+    $dst = Join-Path $TargetDir $rf
+    if ((Test-Path $src) -and -not (Test-Path $dst)) {
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+        Write-Host "  初始化迁移运行文件: $rf"
     }
 }
+$srcData = Join-Path $SourceDir "data"
+$dstData = Join-Path $TargetDir "data"
+if ((Test-Path $srcData) -and -not (Test-Path $dstData)) {
+    Copy-Item -LiteralPath $srcData -Destination $dstData -Recurse -Force
+    Write-Host "  初始化迁移运行目录: data\"
+} elseif (-not (Test-Path $dstData)) {
+    New-Item -ItemType Directory -Path $dstData -Force | Out-Null
+}
+
+# 清理历史遗留回滚快照与回滚通知文件
+$legacyRel = Join-Path $TargetDir "_releases"
+if (Test-Path $legacyRel) {
+    Remove-Item -LiteralPath $legacyRel -Recurse -Force -ErrorAction SilentlyContinue
+}
+$legacyNotice = Join-Path $dstData "update_rollback_notice.json"
+if (Test-Path $legacyNotice) {
+    Remove-Item -LiteralPath $legacyNotice -Force -ErrorAction SilentlyContinue
+}
+
+$effVer = Resolve-EffectiveVersion $SourceDir $TargetDir
+
+Write-Host "[3/4] 同步代码文件到 $TargetDir (v$effVer)"
+foreach ($f in $CodeFiles) {
+    $src = Join-Path $SourceDir $f
+    if (Test-Path $src) {
+        Copy-Item -LiteralPath $src -Destination (Join-Path $TargetDir $f) -Force
+    }
+}
+foreach ($d in $CodeDirs) {
+    $srcDir = Join-Path $SourceDir $d
+    if (Test-Path $srcDir) {
+        Copy-CleanCodeDir $srcDir (Join-Path $TargetDir $d)
+    }
+}
+
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText((Join-Path $TargetDir "VERSION"), ($effVer + "`n"), $utf8NoBom)
+$gitCommit = ""
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    try {
+        $shaOut = git -C $SourceDir rev-parse HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and $shaOut) { $gitCommit = ([string]$shaOut).Trim() }
+    } catch {}
+}
+$shortCommit = if ($gitCommit.Length -ge 8) { $gitCommit.Substring(0, 8) } else { $gitCommit }
+$buildInfoObj = [ordered]@{
+    version = $effVer
+    tag = "v$effVer"
+    commit = $gitCommit
+    short_commit = $shortCommit
+    built_at = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+}
+$buildInfoJson = ($buildInfoObj | ConvertTo-Json) + "`n"
+[System.IO.File]::WriteAllText((Join-Path $TargetDir "build_info.json"), $buildInfoJson, $utf8NoBom)
 
 if ($SkipRestart) {
     Write-Host "[4/4] 已跳过服务重启 (-SkipRestart)。"
@@ -194,7 +230,7 @@ Write-Host "[4/4] 请求运行中服务优雅排空重启 (http://127.0.0.1:$Por
 $statusUrl = "http://127.0.0.1:$Port/api/admin/status"
 $restartUrl = "http://127.0.0.1:$Port/api/admin/restart"
 $body = @{
-    reason = $(if ($Rollback) { "rollback" } else { "deploy" })
+    reason = "deploy"
     force = [bool]$ForceRestart
     grace_s = 2.0
 } | ConvertTo-Json -Compress

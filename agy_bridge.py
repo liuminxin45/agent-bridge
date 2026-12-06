@@ -6786,16 +6786,6 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._err_json(e)
             return
-        if u.path == "/api/admin/update/rollback":
-            try:
-                self._json(_updater().rollback_latest(
-                    snapshot_name=str(data.get("snapshot") or ""),
-                    force_git_dir=bool(data.get("forceGitDir")),
-                    force_restart=bool(data.get("forceRestart")),
-                ))
-            except Exception as e:
-                self._err_json(e)
-            return
         if u.path == "/api/admin/update/cancel":
             try:
                 self._json(_updater().cancel_pending())
