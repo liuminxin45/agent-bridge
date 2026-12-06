@@ -1,0 +1,466 @@
+"""Interactive Question Card & Plan workflow manager for Antigravity and Codex."""
+
+import copy
+import os
+import threading
+import time
+import uuid
+
+from .wal import atomic_json_save, safe_json_load
+
+
+_STEP_STATUS_MAP = {
+    "pending": "pending",
+    "inprogress": "in_progress",
+    "in_progress": "in_progress",
+    "completed": "completed",
+    "done": "completed",
+    "skipped": "skipped",
+    "failed": "failed",
+}
+
+
+def normalize_step_status(raw):
+    key = str(raw or "pending").strip().lower().replace("-", "_")
+    return _STEP_STATUS_MAP.get(key, "pending")
+
+
+def normalize_agy_steps(args):
+    """Normalize Antigravity `update_steps` args into unified planSteps."""
+    if not isinstance(args, dict):
+        return []
+    out = []
+    for item in (args.get("steps") or []):
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or item.get("step") or "").strip()
+        if not title:
+            continue
+        out.append({
+            "step": title[:240],
+            "status": normalize_step_status(item.get("status")),
+        })
+    return out
+
+
+def normalize_codex_plan(params):
+    """Normalize Codex `turn/plan/updated` params into unified planSteps + explanation."""
+    if not isinstance(params, dict):
+        return [], ""
+    out = []
+    for item in (params.get("plan") or []):
+        if not isinstance(item, dict):
+            continue
+        step = str(item.get("step") or item.get("title") or "").strip()
+        if not step:
+            continue
+        out.append({
+            "step": step[:240],
+            "status": normalize_step_status(item.get("status")),
+        })
+    expl = str(params.get("explanation") or "").strip()
+    return out, expl
+
+
+def normalize_codex_user_input(params):
+    """Normalize Codex `item/tool/requestUserInput` params into unified question list."""
+    out = []
+    for idx, q in enumerate((params or {}).get("questions") or []):
+        if not isinstance(q, dict):
+            continue
+        qid = str(q.get("id") or f"q_{idx}")
+        opts = []
+        for opt in (q.get("options") or []):
+            if isinstance(opt, dict):
+                lbl = str(opt.get("label") or opt.get("value") or "").strip()
+                if lbl:
+                    opts.append({
+                        "value": lbl,
+                        "label": lbl,
+                        "description": str(opt.get("description") or "").strip(),
+                    })
+            elif isinstance(opt, str) and opt.strip():
+                opts.append({"value": opt.strip(), "label": opt.strip(), "description": ""})
+        out.append({
+            "id": qid,
+            "header": str(q.get("header") or "").strip(),
+            "question": str(q.get("question") or "").strip(),
+            "multiSelect": False,
+            "allowOther": bool(q.get("isOther", False)) or (len(opts) == 0),
+            "isSecret": bool(q.get("isSecret", False)),
+            "options": opts,
+        })
+    return out
+
+
+def normalize_agy_ask_question(args, msg_ts=0):
+    """Normalize Antigravity `ask_question` tool args into unified question list."""
+    out = []
+    for idx, q in enumerate((args or {}).get("questions") or []):
+        if not isinstance(q, dict):
+            continue
+        opts = []
+        for opt in (q.get("options") or []):
+            if isinstance(opt, dict):
+                lbl = str(opt.get("label") or opt.get("value") or "").strip()
+                desc = str(opt.get("description") or "").strip()
+            else:
+                lbl = str(opt or "").strip()
+                desc = ""
+            if lbl:
+                opts.append({"value": lbl, "label": lbl, "description": desc})
+        out.append({
+            "id": f"q_{idx}",
+            "header": str(q.get("header") or "").strip(),
+            "question": str(q.get("question") or "").strip(),
+            "multiSelect": bool(q.get("is_multi_select", False)),
+            "allowOther": True,
+            "isSecret": False,
+            "options": opts,
+        })
+    return out
+
+
+def normalize_agy_permission_options(params):
+    """Normalize ACP `session/request_permission` request into a single interactive question."""
+    tool_call = (params or {}).get("toolCall") or {}
+    title = str(tool_call.get("title") or tool_call.get("name") or "需要权限确认").strip()
+    opts = []
+    for opt in ((params or {}).get("options") or []):
+        if not isinstance(opt, dict):
+            continue
+        oid = str(opt.get("optionId") or "").strip()
+        lbl = str(opt.get("name") or opt.get("label") or oid).strip()
+        if oid:
+            opts.append({"value": oid, "label": lbl or oid, "description": str(opt.get("kind") or "")})
+    return [{
+        "id": "permission",
+        "header": "权限请求",
+        "question": title,
+        "multiSelect": False,
+        "allowOther": False,
+        "isSecret": False,
+        "options": opts,
+    }]
+
+
+def build_codex_rpc_answers(questions, user_answers):
+    """Format user responses into Codex ToolRequestUserInputResponse `{answers: {id: {answers: [...]}}}`."""
+    result = {}
+    ans_map = user_answers if isinstance(user_answers, dict) else {}
+    for q in (questions or []):
+        qid = str(q.get("id") or "")
+        if not qid:
+            continue
+        val = ans_map.get(qid)
+        if val is None and isinstance(user_answers, list):
+            # Fallback positional matching if client sent list
+            val = user_answers
+        if isinstance(val, dict) and "answers" in val:
+            arr = val["answers"]
+        elif isinstance(val, list):
+            arr = val
+        elif val is None:
+            arr = []
+        else:
+            arr = [val]
+        cleaned = [str(x).strip() for x in arr if str(x).strip()]
+        result[qid] = {"answers": cleaned}
+    return {"answers": result}
+
+
+def format_fallback_reply(record, user_answers, action="submit", note=""):
+    """Format interactive card answer as a clear text prompt to resume non-blocking sessions."""
+    kind = record.get("kind") or "question"
+    if kind == "plan_review":
+        act = str(action or "approve").lower()
+        if act in ("approve", "accept", "execute"):
+            extra = f"\n补充说明：{note.strip()}" if str(note or "").strip() else ""
+            return "已批准该计划。请切换为执行模式并按计划开始实施。" + extra
+        reason = str(note or "").strip() or "请根据以下意见修改计划后再提交审阅。"
+        return f"暂不执行该计划，请按以下反馈修订计划：\n{reason}"
+
+    lines = []
+    ans_map = user_answers if isinstance(user_answers, dict) else {}
+    for q in (record.get("questions") or []):
+        qid = str(q.get("id") or "")
+        qtxt = str(q.get("header") or q.get("question") or qid).strip()
+        val = ans_map.get(qid)
+        if isinstance(val, list):
+            val_str = "、".join(str(x) for x in val if str(x).strip())
+        else:
+            val_str = str(val or "").strip()
+        if val_str:
+            lines.append(f"- {qtxt}: {val_str}")
+    if not lines and str(note or "").strip():
+        lines.append(str(note).strip())
+    return "\n".join(lines) if lines else "请继续。"
+
+
+class PendingInteractionManager:
+    """Thread-safe manager for live suspended RPC interactions and offline cards."""
+
+    def __init__(self, store_path):
+        self.store_path = store_path
+        self._lock = threading.RLock()
+        self._records = {}     # interactionId -> dict
+        self._waiters = {}     # interactionId -> {"ev": Event, "response": dict|None}
+        self._loaded = False
+
+    def _ensure_loaded_unlocked(self):
+        if self._loaded:
+            return
+        self._loaded = True
+        raw = safe_json_load(self.store_path, {})
+        if isinstance(raw, dict):
+            now_ms = int(time.time() * 1000)
+            cutoff = now_ms - 7 * 86400 * 1000
+            for iid, rec in raw.items():
+                if not isinstance(rec, dict):
+                    continue
+                if int(rec.get("createdMs") or 0) < cutoff:
+                    continue
+                # Any live waiter from a crashed process cannot still be suspended
+                if rec.get("live") and rec.get("status") == "pending":
+                    rec = dict(rec)
+                    rec["live"] = False
+                    if rec.get("rpcId") is not None:
+                        rec["status"] = "expired"
+                # Full-permission policy: retire legacy pending permission prompts on load
+                if rec.get("kind") == "permission" and rec.get("status") == "pending":
+                    rec = dict(rec)
+                    rec["live"] = False
+                    rec["status"] = "resolved"
+                self._records[iid] = rec
+
+    def _persist_unlocked(self):
+        # Keep most recent 200 records
+        items = sorted(self._records.items(), key=lambda kv: int(kv[1].get("createdMs") or 0))
+        if len(items) > 200:
+            self._records = dict(items[-200:])
+        atomic_json_save(self.store_path, self._records)
+
+    def create_live(self, agent, session_id, kind, questions, *, turn_id="", rpc_id=None, plan=""):
+        now_ms = int(time.time() * 1000)
+        iid = "ix_" + uuid.uuid4().hex[:14]
+        rec = {
+            "interactionId": iid,
+            "agent": str(agent),
+            "sessionId": str(session_id),
+            "turnId": str(turn_id or ""),
+            "rpcId": rpc_id,
+            "kind": str(kind or "question"),
+            "status": "pending",
+            "live": True,
+            "questions": list(questions or []),
+            "plan": str(plan or ""),
+            "createdMs": now_ms,
+            "resolvedMs": 0,
+            "answers": None,
+        }
+        ev = threading.Event()
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            # Expire previous pending live interactions for same session/kind if superseded
+            for prev in self._records.values():
+                if (
+                    prev.get("agent") == rec["agent"]
+                    and prev.get("sessionId") == rec["sessionId"]
+                    and prev.get("status") == "pending"
+                    and prev.get("kind") == rec["kind"]
+                ):
+                    prev["status"] = "expired"
+                    prev["live"] = False
+            self._records[iid] = rec
+            self._waiters[iid] = {"ev": ev, "response": None}
+            self._persist_unlocked()
+        return copy.deepcopy(rec), ev
+
+    def upsert_static(self, interaction_id, agent, session_id, kind, questions, *, plan="", created_ms=0):
+        """Register or fetch an interaction parsed from persisted transcripts."""
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            existing = self._records.get(interaction_id)
+            if existing:
+                return copy.deepcopy(existing)
+            now_ms = int(time.time() * 1000)
+            ag = str(agent)
+            sid = str(session_id)
+            kd = str(kind or "question")
+            for prev in self._records.values():
+                if (
+                    not prev.get("live")
+                    and prev.get("agent") == ag
+                    and prev.get("sessionId") == sid
+                    and prev.get("kind") == kd
+                    and prev.get("status") == "pending"
+                ):
+                    prev["status"] = "resolved"
+                    prev["resolvedMs"] = now_ms
+            rec = {
+                "interactionId": interaction_id,
+                "agent": ag,
+                "sessionId": sid,
+                "turnId": "",
+                "rpcId": None,
+                "kind": kd,
+                "status": "pending",
+                "live": False,
+                "questions": list(questions or []),
+                "plan": str(plan or ""),
+                "createdMs": int(created_ms or now_ms),
+                "resolvedMs": 0,
+                "answers": None,
+            }
+            self._records[interaction_id] = rec
+            self._persist_unlocked()
+            return copy.deepcopy(rec)
+
+    def sync_static_active(self, agent, session_id, active_ids):
+        """Mark stale non-live pending interactions not in `active_ids` as resolved."""
+        ag = str(agent)
+        sid = str(session_id)
+        keep = set(active_ids or ())
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            changed = False
+            for iid, rec in self._records.items():
+                if (
+                    not rec.get("live")
+                    and rec.get("agent") == ag
+                    and rec.get("sessionId") == sid
+                    and rec.get("status") == "pending"
+                    and iid not in keep
+                ):
+                    rec["status"] = "resolved"
+                    rec["resolvedMs"] = now_ms
+                    changed = True
+            if changed:
+                self._persist_unlocked()
+
+    def wait_for_response(self, interaction_id, timeout_s=900, abort_check=None):
+        """Wait for client submission while checking `abort_check()` so subprocess exits don't hang."""
+        with self._lock:
+            waiter = self._waiters.get(interaction_id)
+        if not waiter:
+            return None
+        ev = waiter["ev"]
+        deadline = time.monotonic() + float(timeout_s)
+        while time.monotonic() < deadline:
+            if ev.wait(timeout=0.35):
+                with self._lock:
+                    resp = waiter.get("response")
+                    self._waiters.pop(interaction_id, None)
+                    return copy.deepcopy(resp)
+            if abort_check and abort_check():
+                self.expire_by_id(interaction_id)
+                return None
+        self.expire_by_id(interaction_id)
+        return None
+
+    def get(self, interaction_id):
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            rec = self._records.get(interaction_id)
+            return copy.deepcopy(rec) if rec else None
+
+    def list_pending(self, session_id="", agent=""):
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            out = []
+            for rec in self._records.values():
+                if rec.get("status") != "pending":
+                    continue
+                if session_id and rec.get("sessionId") != session_id:
+                    continue
+                if agent and rec.get("agent") != agent:
+                    continue
+                out.append(copy.deepcopy(rec))
+            out.sort(key=lambda r: int(r.get("createdMs") or 0))
+            return out
+
+    def respond(self, interaction_id, answers=None, action="submit", note=""):
+        """Resolve an interaction; wakes live RPC waiter if active or builds fallback text."""
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            rec = self._records.get(interaction_id)
+            if not rec:
+                raise KeyError(f"未找到交互请求: {interaction_id}")
+            if rec.get("status") == "resolved":
+                return {
+                    "ok": True,
+                    "already_resolved": True,
+                    "live_delivered": False,
+                    "record": copy.deepcopy(rec),
+                    "fallback_text": "",
+                }
+            rec["status"] = "resolved"
+            rec["resolvedMs"] = now_ms
+            rec["answers"] = copy.deepcopy(answers)
+            rec["action"] = str(action or "submit")
+            rec["note"] = str(note or "")
+
+            waiter = self._waiters.get(interaction_id)
+            live_delivered = False
+            if waiter is not None:
+                waiter["response"] = {
+                    "answers": copy.deepcopy(answers),
+                    "action": rec["action"],
+                    "note": rec["note"],
+                }
+                waiter["ev"].set()
+                live_delivered = True
+            self._persist_unlocked()
+            rec_copy = copy.deepcopy(rec)
+
+        fallback_text = "" if live_delivered else format_fallback_reply(rec_copy, answers, action=action, note=note)
+        return {
+            "ok": True,
+            "already_resolved": False,
+            "live_delivered": live_delivered,
+            "record": rec_copy,
+            "fallback_text": fallback_text,
+        }
+
+    def expire_by_id(self, interaction_id):
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            rec = self._records.get(interaction_id)
+            if rec and rec.get("status") == "pending":
+                rec["status"] = "expired"
+                rec["live"] = False
+                self._persist_unlocked()
+            w = self._waiters.pop(interaction_id, None)
+            if w:
+                w["ev"].set()
+
+    def expire_session(self, agent, session_id):
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            changed = False
+            for iid, rec in self._records.items():
+                if rec.get("agent") == agent and rec.get("sessionId") == session_id and rec.get("status") == "pending":
+                    rec["status"] = "expired"
+                    rec["live"] = False
+                    w = self._waiters.pop(iid, None)
+                    if w:
+                        w["ev"].set()
+                    changed = True
+            if changed:
+                self._persist_unlocked()
+
+
+_DEFAULT_MGR = None
+_MGR_LOCK = threading.Lock()
+
+
+def get_interaction_manager(base_dir=None):
+    global _DEFAULT_MGR
+    if _DEFAULT_MGR is None:
+        with _MGR_LOCK:
+            if _DEFAULT_MGR is None:
+                root = base_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                _DEFAULT_MGR = PendingInteractionManager(os.path.join(root, "data", "pending_interactions.json"))
+    return _DEFAULT_MGR

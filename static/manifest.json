@@ -1,15 +1,16 @@
 {
   "name": "Agent Bridge",
-  "short_name": "AgentBridge",
-  "description": "跨节点多 Coding Agent 远程指挥与审阅工作台",
+  "short_name": "Bridge",
+  "description": "Mobile & desktop command bridge for Antigravity, Codex & WorkBuddy",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#0d1017",
-  "theme_color": "#4f46e5",
+  "orientation": "any",
+  "background_color": "#f0f4f9",
+  "theme_color": "#0b57d0",
   "icons": [
     {
-      "src": "/icon.svg",
+      "src": "/static/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"

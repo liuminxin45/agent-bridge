@@ -31,7 +31,8 @@ READS = {'probe', 'sdkShape', 'protocolCapabilities', 'projectList', 'conversati
          'conversationInspect', 'conversationConfig', 'conversationQueue', 'modelList'}
 WRITES = {'conversationCreate', 'conversationPrompt', 'conversationCancel', 'conversationMarkRead',
           'conversationDeleteQueued', 'conversationSteer', 'conversationPause', 'conversationResume',
-          'conversationSetConfig'}
+          'conversationSetConfig', 'conversationPin', 'conversationUnpin',
+          'conversationArchive', 'conversationUnarchive'}
 MAX_FRAME = 8 * 1024 * 1024
 
 _ROOT_REQUIRED = {'projectList', 'conversationList', 'conversationGet',
@@ -279,7 +280,7 @@ class Client:
         try:
             p.send({'token': cfg['token']})
             hello = p.receive(5)
-            if hello.get('ok') is not True or hello.get('bridgeVersion') != 5:
+            if hello.get('ok') is not True or hello.get('bridgeVersion') != 6:
                 raise WBError('unavailable')
             return p
         except BaseException:

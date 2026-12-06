@@ -1,53 +1,81 @@
-const CACHE_NAME = 'agent-bridge-shell-v1';
-const SHELL_ASSETS = [
+const CACHE_NAME = 'agent-bridge-shell-v3.6';
+const PRECACHE_URLS = [
   '/',
-  '/manifest.json',
-  '/icon.svg',
+  '/static/manifest.json',
+  '/static/icon.svg',
   '/static/marked.min.js',
-  '/static/enhancements.css',
-  '/static/enhancements.js'
+  '/static/fonts/PlusJakartaSans-latin.woff2',
+  '/static/fonts/JetBrainsMono-latin.woff2',
+  '/static/app/theme.css?v=3.6',
+  '/static/app/idb.js?v=3.6',
+  '/static/app/cards.js?v=3.6',
+  '/static/app/webhooks.js?v=3.6',
+  '/static/app/mounts.js?v=3.6',
+  '/static/app/updater.js?v=3.6',
+  '/static/app/main.js?v=3.6',
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS).catch(() => {})).then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)).catch(() => {})
   );
+  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim())
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    )
   );
+  self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
-  const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || url.pathname.startsWith('/api/')) return;
-  if (url.pathname.startsWith('/static/') || url.pathname === '/icon.svg' || url.pathname === '/manifest.json') {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  // Never intercept API calls, SSE streams, or reverse-proxied web mounts
+  if (
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/p/') ||
+    url.pathname.startsWith('/n/') ||
+    (req.headers.get('accept') || '').includes('text/event-stream')
+  ) {
+    return;
+  }
+
+  // Fonts are immutable: cache-first
+  if (url.pathname.startsWith('/static/fonts/')) {
     event.respondWith(
-      caches.match(event.request).then((cached) => {
-        const net = fetch(event.request).then((resp) => {
-          if (resp && resp.ok) {
-            const copy = resp.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(event.request, copy));
-          }
-          return resp;
-        }).catch(() => cached);
-        return cached || net;
-      })
+      caches.match(req).then((cached) => cached || fetch(req).then((resp) => {
+        if (resp && resp.ok) {
+          const clone = resp.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(req, clone));
+        }
+        return resp;
+      }))
     );
     return;
   }
-  if (url.pathname === '/' || url.pathname === '/index.html') {
+
+  // App shell HTML & static assets: network-first with short timeout fallback to cache
+  if (url.pathname === '/' || url.pathname === '/index.html' || url.pathname.startsWith('/static/')) {
     event.respondWith(
-      fetch(event.request).then((resp) => {
-        if (resp && resp.ok) {
-          const copy = resp.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(event.request, copy));
-        }
-        return resp;
-      }).catch(() => caches.match(event.request))
+      Promise.race([
+        fetch(req).then((resp) => {
+          if (resp && resp.ok) {
+            const clone = resp.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(req, clone));
+          }
+          return resp;
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('sw-timeout')), 2500)),
+      ]).catch(() =>
+        caches.match(req, { ignoreSearch: url.pathname.startsWith('/static/') })
+          .then((cached) => cached || caches.match('/'))
+      )
     );
   }
 });

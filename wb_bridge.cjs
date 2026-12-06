@@ -21,6 +21,10 @@ const SDK = {
   conversationCancel: ['conversations', 'cancel'],
   conversationMarkRead: ['conversations', 'markRead'],
   conversationArtifacts: ['conversations', 'artifacts', 'list'],
+  conversationPin:       ['conversations', 'pin'],
+  conversationUnpin:     ['conversations', 'unpin'],
+  conversationArchive:   ['conversations', 'archive'],
+  conversationUnarchive: ['conversations', 'unarchive'],
 };
 ALLOWED.push('conversationInspect', 'conversationConfig', 'conversationSetConfig',
   'conversationQueue', 'conversationDeleteQueued', 'conversationSteer', 'conversationPause',
@@ -62,7 +66,8 @@ function nativeInvoke(method, channel, args, path) {
     return { info: c.info };
   })();
   if (method.startsWith('conversation') &&
-      !['conversationList', 'conversationCreate', 'conversationMarkRead'].includes(method)) return (async () => {
+      !['conversationList', 'conversationCreate', 'conversationMarkRead',
+        'conversationPin', 'conversationUnpin', 'conversationArchive', 'conversationUnarchive'].includes(method)) return (async () => {
     const c = await globalThis.wb.conversations.get(args[0]);
     if (!c) throw Error('conversation_missing');
     if (method === 'conversationInspect') return { info: c.info, methods: Object.keys(c), queueMethods: Object.keys(c.queueManager || {}), configMethods: Object.keys(c.configManager || {}) };
@@ -151,7 +156,7 @@ async function install(config) {
       while ((split = buffer.indexOf('\n')) >= 0) {
         const raw = buffer.slice(0, split); buffer = buffer.slice(split + 1); let q;
         try { q = JSON.parse(raw); } catch { socket.destroy(); return; }
-        if (!authenticated) { if (!equal(q.token)) { socket.destroy(); return; } authenticated = true; send({ ok: true, bridgeVersion: 5 }); continue; }
+        if (!authenticated) { if (!equal(q.token)) { socket.destroy(); return; } authenticated = true; send({ ok: true, bridgeVersion: 6 }); continue; }
         if (!q || typeof q.id !== 'string' || q.id.length > 100) { socket.destroy(); return; }
         invoke(q.method, q.args || []).then(result => send({ id: q.id, result: result ?? null })).catch(error => send({ id: q.id, error: /method_unavailable/.test(error.message) ? 'method_unavailable' : 'native_operation_failed' }));
       }

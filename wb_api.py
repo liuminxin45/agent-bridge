@@ -53,6 +53,12 @@ def status(force=False):
     return value
 
 
+def reset_status_cache():
+    with _status_lock:
+        _status['ts'] = 0
+        _status['value'] = None
+
+
 def require_ready():
     s = status()
     if s.get('state') != 'ready':
@@ -97,9 +103,13 @@ def _native_threads():
 
 def _summary(info):
     cwd = (info.get('space') or {}).get('cwd', '')
+    upd = int(info.get('updatedAt') or 0)
+    state = info.get('state', '')
     return {'id': info.get('id', ''), 'title': info.get('title') or '新会话', 'cwd': cwd,
             'project_id': project_key(cwd) if cwd else None,
-            'lm': info.get('updatedAt'), 'live': info.get('state', ''),
+            'lm': info.get('updatedAt'), 'live': state,
+            'lastProgressTs': upd,
+            'progressSig': f"wb:{state}:{upd}",
             'unread': bool(info.get('unread')), 'kind': 'workbuddy',
             'pinned': bool(info.get('isPinned')),
             'ws': cwd, 'project': pathlib.PureWindowsPath(cwd).name if cwd else '',
@@ -117,8 +127,13 @@ def sessions(project=None, search='', archived=False):
 
 def transcript(tid, limit=100, full=False):
     require_ready()
-    client().require_thread_protocol(tid)
-    result = client().call('conversationGet', [tid], timeout=30)
+    try:
+        client().require_thread_protocol(tid)
+        result = client().call('conversationGet', [tid], timeout=30)
+    except WBError as e:
+        if e.code in ('not_running', 'unavailable'):
+            reset_status_cache()
+        raise
     info = result.get('info') or {}
     if info.get('id') != tid:
         raise WBError('unavailable', '原生会话不匹配')
@@ -144,6 +159,9 @@ def transcript(tid, limit=100, full=False):
         if reply:
             msg = {'role': 'assistant', 'text': reply if full else reply, 'ts': ts,
                    'phase': 'final_answer', 'status': state}
+            pm = re.search(r'<proposed_plan>([\s\S]*?)</proposed_plan>', reply)
+            if pm and pm.group(1).strip():
+                msg['planReview'] = {'plan': pm.group(1).strip(), 'ts': ts}
             if steps:
                 msg['steps'] = steps
             msgs.append(msg)
@@ -285,7 +303,12 @@ def create(project_id):
 
 def send(tid, content, mid='', attachments=None):
     require_ready()
-    client().require_thread_protocol(tid)
+    try:
+        client().require_thread_protocol(tid)
+    except WBError as e:
+        if e.code in ('not_running', 'unavailable'):
+            reset_status_cache()
+        raise
     att_metas = []
     raw_text = str(content or '')
     if attachments:
@@ -336,3 +359,23 @@ def stop(tid):
         return {'ok': False, 'error': '当前没有进行中的回合'}
     client().call('conversationCancel', [tid, active], timeout=20)
     return {'ok': True}
+
+
+def pin(tid, pinned=True):
+    require_ready()
+    tid = str(tid or '').strip()
+    if not tid:
+        raise WBError('unsupported', '缺少会话 ID')
+    pinned = bool(pinned)
+    client().call('conversationPin' if pinned else 'conversationUnpin', [tid], timeout=15)
+    return {'ok': True, 'id': tid, 'pinned': pinned}
+
+
+def archive(tid, archived=True):
+    require_ready()
+    tid = str(tid or '').strip()
+    if not tid:
+        raise WBError('unsupported', '缺少会话 ID')
+    archived = bool(archived)
+    client().call('conversationArchive' if archived else 'conversationUnarchive', [tid], timeout=15)
+    return {'ok': True, 'id': tid, 'archived': archived}

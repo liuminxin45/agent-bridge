@@ -19,3 +19,13 @@ mirror_cache.json
 
 # WorkBuddy 本机桥接运行时凭证（pipe token，绝不入库）
 data/
+
+# 自动更新暂存、回滚快照与构建产物
+_staging/
+_releases/
+build_info.json
+dist/
+
+# 发布产物与热更新临时文件
+dist/
+*.upd.tmp
