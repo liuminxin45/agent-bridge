@@ -228,32 +228,102 @@
     document.body.removeChild(ta);
   }
 
+  function nodeApiPath(nodeId, path) {
+    return (nodeId && nodeId !== 'local' && path.startsWith('/api/') && !path.startsWith('/api/nodes'))
+      ? '/api/n/' + encodeURIComponent(nodeId) + path.slice(4) : path;
+  }
+
   function nodePath(path) {
-    return (curNode !== 'local' && path.startsWith('/api/') && !path.startsWith('/api/nodes'))
-      ? '/api/n/' + encodeURIComponent(curNode) + path.slice(4) : path;
+    return nodeApiPath(curNode, path);
   }
 
   let rttEma = 0;
   let netFails = 0;
-  async function api(path, opt) {
+  let weakNetUntil = 0;
+  async function api(path, opt = {}) {
     const t0 = performance.now();
+    const { nodeId, ...fetchOpt } = opt || {};
+    const targetUrl = nodeId ? nodeApiPath(nodeId, path) : nodePath(path);
     try {
-      const r = await fetch(nodePath(path), opt);
+      const r = await fetch(targetUrl, fetchOpt);
       const j = await r.json();
       const dt = performance.now() - t0;
-      rttEma = rttEma ? rttEma * 0.7 + dt * 0.3 : dt;
+      rttEma = rttEma ? (dt > rttEma ? rttEma * 0.4 + dt * 0.6 : rttEma * 0.88 + dt * 0.12) : dt;
+      if (dt >= 500) weakNetUntil = Math.max(weakNetUntil, Date.now() + 12000);
       netFails = 0;
       return j;
     } catch (e) {
-      netFails++;
+      if (!(e && e.name === 'AbortError')) {
+        netFails++;
+        weakNetUntil = Math.max(weakNetUntil, Date.now() + 12000);
+      }
       throw e;
     }
+  }
+
+  const MAX_HOT_TRANSCRIPTS = 32;
+  const hotTranscriptCache = new Map();
+  const prevSessionLiveMap = new Map();
+  const syncedStampMap = new Map();
+  const inflightTranscriptMap = new Map();
+  const preloadQueue = [];
+  let activePreloadCount = 0;
+  let preloadPumpTimer = null;
+  let activeChatFetchCount = 0;
+  let lastActiveChatFetchTs = 0;
+
+  function transcriptCacheKey(node, tab, sid) {
+    return `${node || curNode}|${tab || curTab}|${sid}`;
+  }
+  function isSessionRunningState(live) {
+    return live === 'running' || live === 'inProgress' || live === 'streaming' || live === 'pending';
+  }
+  function hasActiveChat() {
+    return Boolean(cur && !webMode);
+  }
+  function isWeakNetwork() {
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const slowConn = Boolean(conn && (conn.saveData || /^(slow-)?2g|3g$/i.test(conn.effectiveType || '')));
+    return Boolean(rttEma > 450 || netFails > 0 || Date.now() < weakNetUntil || slowConn);
+  }
+  function sessionSyncStamp(s) {
+    if (!s) return '';
+    const liveKey = isSessionRunningState(s.live) ? 'running' : (s.live || 'idle');
+    return `${liveKey}|${s.progressSig || ''}|${Number(s.lastProgressTs || 0)}|${Number(s.lastMsgTs || 0)}`;
+  }
+  function hasRunningInTab(tab = curTab) {
+    const d = tabCache[tab];
+    return Boolean(d && Array.isArray(d.all) && d.all.some((s) => isSessionRunningState(s.live)));
+  }
+  function getHotTranscript(node, tab, sid) {
+    const key = transcriptCacheKey(node, tab, sid);
+    const hit = hotTranscriptCache.get(key);
+    if (hit) {
+      hotTranscriptCache.delete(key);
+      hotTranscriptCache.set(key, hit);
+    }
+    return hit || null;
+  }
+  function setHotTranscript(node, tab, sid, payload) {
+    const key = transcriptCacheKey(node, tab, sid);
+    hotTranscriptCache.delete(key);
+    hotTranscriptCache.set(key, payload);
+    while (hotTranscriptCache.size > MAX_HOT_TRANSCRIPTS) {
+      const oldest = hotTranscriptCache.keys().next().value;
+      hotTranscriptCache.delete(oldest);
+    }
+    if (payload && payload.syncStamp) syncedStampMap.set(key, payload.syncStamp);
+  }
+  function findRawSessionMeta(tab, sid) {
+    const d = tabCache[tab];
+    return (d && Array.isArray(d.all)) ? d.all.find((x) => x.id === sid) || null : null;
   }
 
   function pollDelay() {
     let mult = rttEma < 400 ? 1 : (rttEma < 1200 ? 2 : 3);
     if (netFails > 0) mult = Math.max(mult, Math.min(4, 1 + netFails));
-    return 4000 * mult;
+    const base = (!hasActiveChat() && hasRunningInTab(curTab)) ? 2500 : 4000;
+    return base * mult;
   }
 
   // ---------- 4. Theme ----------
@@ -286,6 +356,27 @@
   const ICON_EXEC = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>';
   const ICON_PLAN = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>';
   const ICON_FOLDER = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+  const ICON_CLOSE_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+  const ICON_PIN = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>';
+  const ICON_ARCHIVE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5" rx="1"/><line x1="10" y1="12" x2="14" y2="12"/></svg>';
+  const ICON_UNARCHIVE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 11 12 6 7 11"/><line x1="12" y1="6" x2="12" y2="18"/><rect x="3" y="3" width="18" height="18" rx="2" opacity="0.35"/></svg>';
+  const ICON_CLIP = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
+  const ICON_FILE = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+  const ICON_IMG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
+  const ICON_CMD = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>';
+  const ICON_TOOL = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+  const ICON_THOUGHT = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L14.8 8.2L21 11L14.8 13.8L12 20L9.2 13.8L3 11L9.2 8.2L12 2Z"/></svg>';
+  const ICON_CODE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>';
+  const ICON_GLOBE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>';
+  const ICON_BELL = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>';
+  const ICON_REFRESH = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+  const ICON_PLUS = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
+  const ICON_GRID = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>';
+  const ICON_MOON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+  const ICON_CLOCK = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>';
+  const ICON_BRAND_AGY = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M12 2C12 7.52 16.48 12 22 12C16.48 12 12 16.48 12 22C12 16.48 7.52 12 2 12C7.52 12 12 7.52 12 2Z"/></svg>';
+  const ICON_BRAND_CODEX = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(12,12)"><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(0)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(60)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(120)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(180)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(240)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(300)"/></g></svg>';
+  const ICON_BRAND_WB = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="4"/><polyline points="8 10 10.5 12.5 8 15"/><line x1="13" y1="15" x2="16.5" y2="15"/></svg>';
 
   // ---------- 5. Markdown & Code Highlighting ----------
   if (window.marked) {
@@ -531,6 +622,9 @@
   window.switchNode = function (id) {
     if (!id || id === curNode) return;
     closeSse();
+    preemptBackgroundPreloadsFor(id, curTab, '');
+    preloadQueue.length = 0;
+    rttEma = 0; netFails = 0; weakNetUntil = 0;
     curNode = id;
     localStorage.setItem('bridge_node', id);
     syncNodeTriggerUI();
@@ -807,16 +901,19 @@
 
   async function loadList(opt = {}) {
     const targetTab = opt.tab || curTab;
+    const nodeSnap = curNode;
     const silent = !!opt.silent;
     const container = document.getElementById('sideList');
     if (!silent && targetTab === curTab && !tabCache[targetTab] && container) {
       container.innerHTML = '<div class="side-empty">载入中…</div>';
     }
     const archFlag = targetTab === curTab ? showArchived : false;
-    const vKey = `${curNode}|${targetTab}|${archFlag ? '1' : '0'}`;
+    const vKey = `${nodeSnap}|${targetTab}|${archFlag ? '1' : '0'}`;
     const prevVer = opt.force ? '' : (listVerCache.get(vKey) || '');
     try {
-      const j = await api(AGENTS[targetTab].sessions(archFlag, prevVer));
+      const fetchOpt = (hasActiveChat() && isWeakNetwork()) ? { nodeId: nodeSnap, priority: 'low' } : { nodeId: nodeSnap };
+      const j = await api(AGENTS[targetTab].sessions(archFlag, prevVer), fetchOpt);
+      if (nodeSnap !== curNode) return;
       if (!j.ok) {
         if (!silent && targetTab === curTab && container) {
           container.innerHTML = '';
@@ -824,7 +921,11 @@
         }
         return;
       }
-      if (j.unchanged) return;
+      if (j.unchanged) {
+        const curCached = tabCache[targetTab] && tabCache[targetTab].all;
+        if (curCached && curCached.length && !archFlag) inspectSessionsForPreload(nodeSnap, targetTab, curCached);
+        return;
+      }
       if (j.ver) listVerCache.set(vKey, j.ver);
 
       const mb = document.getElementById('mirrorBadge');
@@ -842,12 +943,13 @@
       const projects = j.projects || [];
       applySessionPayloadToCache(targetTab, list, projects);
       if (window.BridgeIDB) {
-        BridgeIDB.saveSessions(curNode, targetTab, archFlag, { sessions: list, projects, ver: j.ver || '', mirrored: j.mirrored || null });
+        BridgeIDB.saveSessions(nodeSnap, targetTab, archFlag, { sessions: list, projects, ver: j.ver || '', mirrored: j.mirrored || null });
       }
-      if (targetTab === 'codex' && targetTab === curTab && Date.now() - (window._qTs || 0) > 60000) {
+      if (targetTab === 'codex' && targetTab === curTab && Date.now() - (window._qTs || 0) > 60000 && !(hasActiveChat() && isWeakNetwork())) {
         window._qTs = Date.now();
         loadQuota();
       }
+      if (!archFlag) inspectSessionsForPreload(nodeSnap, targetTab, list);
       if (targetTab === curTab) {
         if (opt.expandActive) ensureActiveGroupExpanded();
         if (opt.silent && sideTouchActive && Date.now() - sideTouchStartTs < 1200) {
@@ -927,9 +1029,8 @@
     const nextArchived = !meta.archived;
     body.innerHTML =
       `<div class="ab-sheet-title">${esc(meta.title)}</div>` +
-      `<button type="button" class="ab-sheet-btn" id="saPin"><span>${meta.pinned ? '📌 取消置顶' : '📌 置顶会话'}</span></button>` +
-      `<button type="button" class="ab-sheet-btn ${nextArchived ? 'danger' : ''}" id="saArch"><span>${nextArchived ? '📦 归档会话' : '📤 恢复到会话列表'}</span></button>` +
-      `<button type="button" class="ab-sheet-btn" onclick="closeSheet('msgActionSheet')"><span>取消</span></button>`;
+      `<button type="button" class="ab-sheet-btn" id="saPin"><span class="dd-opt-row">${ICON_PIN}<span>${meta.pinned ? '取消置顶' : '置顶会话'}</span></span></button>` +
+      `<button type="button" class="ab-sheet-btn ${nextArchived ? 'danger' : ''}" id="saArch"><span class="dd-opt-row">${nextArchived ? ICON_ARCHIVE : ICON_UNARCHIVE}<span>${nextArchived ? '归档会话' : '恢复到会话列表'}</span></span></button>`;
     document.getElementById('saPin').onclick = () => { closeSheet('msgActionSheet'); performSessionPin(sid, nextPinned); };
     document.getElementById('saArch').onclick = () => { closeSheet('msgActionSheet'); performSessionArchive(sid, nextArchived); };
     sheet.classList.add('on');
@@ -958,11 +1059,11 @@
     const parts = [`已执行 ${steps.length} 步`];
     if (files) parts.push(`文件 ${files}`);
     if (cmds) parts.push(`命令 ${cmds}`);
-    const icoMap = { thought: '💭', file: '📄', cmd: '💻', tool: '⚙' };
+    const icoMap = { thought: ICON_THOUGHT, file: ICON_FILE, cmd: ICON_CMD, tool: ICON_TOOL };
     const rows = steps.map((s) => (
-      `<div class="step-row"><span>${icoMap[s.kind] || '⚙'}</span><span class="step-name">${esc(s.name || '步骤')}</span><span class="step-sum">${esc(s.summary || '')}</span></div>`
+      `<div class="step-row">${icoMap[s.kind] || ICON_TOOL}<span class="step-name">${esc(s.name || '步骤')}</span><span class="step-sum">${esc(s.summary || '')}</span></div>`
     )).join('');
-    return `<div class="steps-wrap"><button type="button" class="steps-toggle" onclick="this.parentElement.classList.toggle('open')"><span class="st-chev">▸</span><span>⚙ ${esc(parts.join(' · '))}</span></button><div class="steps-list">${rows}</div></div>`;
+    return `<div class="steps-wrap"><button type="button" class="steps-toggle" onclick="this.parentElement.classList.toggle('open')"><span class="st-chev">▸</span><span class="dd-opt-row">${ICON_TOOL}<span>${esc(parts.join(' · '))}</span></span></button><div class="steps-list">${rows}</div></div>`;
   }
 
   function msgAttsHtml(atts) {
@@ -974,7 +1075,7 @@
         return `<img class="msg-att-img" src="${esc(src)}" alt="${esc(a.name)}" loading="lazy" onclick="openLightbox(this.src)">`;
       }
       const dlUrl = url + (url.includes('?') ? '&' : '?') + 'download=1';
-      return `<a class="msg-att-chip" href="${esc(dlUrl)}" target="_blank" rel="noopener"><span>📎</span><span>${esc(a.name)}</span><span style="opacity:.6;font-size:11px">${fmtBytes(a.size)}</span></a>`;
+      return `<a class="msg-att-chip" href="${esc(dlUrl)}" target="_blank" rel="noopener">${ICON_CLIP}<span>${esc(a.name)}</span><span style="opacity:.6;font-size:11px">${fmtBytes(a.size)}</span></a>`;
     }).join('');
     return `<div class="msg-atts">${items}</div>`;
   }
@@ -984,7 +1085,7 @@
     const full = (m.truncated && hasIdx) ? fullTextByKey.get(fullKey(cur, m.idx)) : null;
     if (m.truncated && full == null) {
       const btn = hasIdx
-        ? `<button type="button" class="ab-btn" onclick="expandMsg(${Number(m.idx)}, this)">… 展开全文（共 ${m.full_len || '?'} 字）</button>`
+        ? `<button type="button" class="ab-btn" onclick="expandMsg(${Number(m.idx)}, this)">展开全文 (${m.full_len || '?'} 字)</button>`
         : `<span style="opacity:.6">（内容较长，刷新后可展开全文）</span>`;
       return md(m.text) + `<div class="load-older" style="margin-top:8px">${btn}</div>`;
     }
@@ -1221,10 +1322,9 @@
     const body = document.getElementById('msgActionBody');
     if (!body) return;
     body.innerHTML =
-      `<button type="button" class="ab-sheet-btn" id="maCopyAll"><span>📋 复制全文</span></button>` +
-      (codeText ? `<button type="button" class="ab-sheet-btn" id="maCopyCode"><span>💻 复制代码块</span></button>` : '') +
-      `<button type="button" class="ab-sheet-btn" id="maQuote"><span>💬 引用到输入框</span></button>` +
-      `<button type="button" class="ab-sheet-btn" onclick="closeSheet('msgActionSheet')"><span>取消</span></button>`;
+      `<button type="button" class="ab-sheet-btn" id="maCopyAll"><span class="dd-opt-row">${ICON_COPY}<span>复制全文</span></span></button>` +
+      (codeText ? `<button type="button" class="ab-sheet-btn" id="maCopyCode"><span class="dd-opt-row">${ICON_CODE}<span>复制代码块</span></span></button>` : '') +
+      `<button type="button" class="ab-sheet-btn" id="maQuote"><span class="dd-opt-row">${ICON_QUOTE}<span>引用到输入框</span></span></button>`;
     document.getElementById('maCopyAll').onclick = () => { closeSheet('msgActionSheet'); copyPlainText(text, '消息已复制'); };
     if (codeText) document.getElementById('maCopyCode').onclick = () => { closeSheet('msgActionSheet'); copyPlainText(codeText, '代码已复制'); };
     document.getElementById('maQuote').onclick = () => {
@@ -1250,10 +1350,21 @@
   window.loadMoreMsgs = async function () {
     if (fetchLimit < 100 && cur) {
       const id = cur;
+      const nodeSnap = curNode;
+      const tabSnap = curTab;
       fetchLimit = 100;
       try {
-        const j = await api(apiBase().transcript(id));
-        if (id === cur && j.ok) { msgData = j.messages || []; msgSignature = computeMsgSig(msgData); }
+        const j = await api(buildTranscriptUrl(tabSnap, id, fetchLimit, ''), { nodeId: nodeSnap, priority: 'high' });
+        if (id === cur && tabSnap === curTab && nodeSnap === curNode && j.ok) {
+          msgData = j.messages || [];
+          msgSignature = computeMsgSig(msgData);
+          const hot = getHotTranscript(nodeSnap, tabSnap, id);
+          if (hot) {
+            hot.messages = msgData;
+            hot.ts = Date.now();
+            setHotTranscript(nodeSnap, tabSnap, id, hot);
+          }
+        }
       } catch (e) {}
     }
     const scroller = document.getElementById('msgScroll');
@@ -1363,126 +1474,467 @@
     syncComposerActionBtn();
   }
 
+  function buildTranscriptUrl(tab, sid, limitVal, extra = '') {
+    const ep = AGENTS[tab] && AGENTS[tab].transcript;
+    if (!ep) return '';
+    return ep(sid, extra).replace(/([?&]limit=)\d+/, '$1' + String(limitVal));
+  }
+
+  function preemptBackgroundPreloadsFor(targetNode, targetTab, targetSid) {
+    const keepKey = targetSid ? transcriptCacheKey(targetNode, targetTab, targetSid) : '';
+    for (const [key, entry] of inflightTranscriptMap.entries()) {
+      if (keepKey && key === keepKey) {
+        entry.isPreload = false;
+        continue;
+      }
+      if (entry.isPreload) {
+        try { entry.abortCtl.abort(); } catch (e) {}
+        inflightTranscriptMap.delete(key);
+        if (entry.job && (entry.job.retries || 0) < 3) {
+          enqueuePreload({ ...entry.job, retries: (entry.job.retries || 0) + 1 }, { front: false, skipPump: true });
+        }
+      }
+    }
+  }
+
+  function fetchAndCacheTranscript(node, tab, sid, opt = {}) {
+    const key = transcriptCacheKey(node, tab, sid);
+    const existing = inflightTranscriptMap.get(key);
+    if (existing) {
+      if (!opt.isPreload && existing.isPreload) existing.isPreload = false;
+      return existing.promise;
+    }
+
+    const abortCtl = new AbortController();
+    const entry = {
+      abortCtl,
+      isPreload: !!opt.isPreload,
+      job: opt.job || null,
+      promise: null,
+    };
+
+    entry.promise = (async () => {
+      let cached = opt.baseCached || getHotTranscript(node, tab, sid);
+      if (!cached && window.BridgeIDB) {
+        cached = await BridgeIDB.getTranscript(node, tab, sid);
+      }
+      if (abortCtl.signal.aborted) return { ok: false, aborted: true };
+
+      const reqLimit = Number(opt.limit || 12);
+      const canDelta = opt.allowDelta !== false &&
+        tab !== 'workbuddy' &&
+        (reqLimit <= 12 || !!opt.allowDeltaAbove12) &&
+        cached && Array.isArray(cached.messages) && cached.messages.length > 0 &&
+        cached.messages.every((m) => m && m.idx != null && Number.isFinite(Number(m.idx)));
+      const maxIdx = canDelta
+        ? cached.messages.reduce((mx, m) => Math.max(mx, Number(m.idx)), -1)
+        : -1;
+      const afterIdx = (canDelta && maxIdx > 2) ? (maxIdx - 2) : -1;
+      const extra = afterIdx >= 0 ? `&after_idx=${afterIdx}` : '';
+
+      const j = await api(buildTranscriptUrl(tab, sid, reqLimit, extra), {
+        nodeId: node,
+        signal: abortCtl.signal,
+        priority: opt.priority || (entry.isPreload ? 'low' : 'high'),
+      });
+      if (!j || !j.ok) return { ok: false, response: j, aborted: false };
+
+      let finalResp = j;
+      let merged = j.messages || [];
+      if (afterIdx >= 0 && j.delta && j.totalCount != null && Number(j.totalCount) < maxIdx) {
+        finalResp = await api(buildTranscriptUrl(tab, sid, reqLimit, ''), {
+          nodeId: node,
+          signal: abortCtl.signal,
+          priority: opt.priority || (entry.isPreload ? 'low' : 'high'),
+        });
+        if (!finalResp || !finalResp.ok) return { ok: false, response: finalResp, aborted: false };
+        merged = finalResp.messages || [];
+      } else if (finalResp.delta && afterIdx >= 0 && cached && Array.isArray(cached.messages)) {
+        const map = new Map(cached.messages.map((m, idx) => [m.idx != null ? m.idx : ('_p' + idx), m]));
+        merged.forEach((m, idx) => { map.set(m.idx != null ? m.idx : ('_d' + idx), m); });
+        merged = Array.from(map.values()).sort((a, b) => Number(a.idx || 0) - Number(b.idx || 0));
+      }
+
+      const listMeta = findRawSessionMeta(tab, sid) || opt.expectedMeta || null;
+      const resolvedLive = finalResp.live != null ? finalResp.live : ((listMeta && listMeta.live) || '');
+      const resolvedProgSig = finalResp.progressSig || (listMeta && listMeta.progressSig) || '';
+      const resolvedProgTs = Number(finalResp.lastProgressTs || (listMeta && listMeta.lastProgressTs) || 0);
+      const maxMsgTs = merged.reduce((mx, m) => Math.max(mx, Number((m && m.ts) || 0)), 0);
+      const resolvedLastMsgTs = Number(finalResp.lastMsgTs || (listMeta && listMeta.lastMsgTs) || maxMsgTs || 0);
+      const stamp = sessionSyncStamp({
+        live: resolvedLive,
+        progressSig: resolvedProgSig,
+        lastProgressTs: resolvedProgTs,
+        lastMsgTs: resolvedLastMsgTs,
+      }) || (opt.stamp || '');
+
+      const cacheRec = {
+        title: finalResp.title || (listMeta && listMeta.title) || (cached && cached.title) || '',
+        ws: finalResp.ws || (listMeta && listMeta.ws) || (cached && cached.ws) || '',
+        project: finalResp.project || (listMeta && listMeta.project) || (cached && cached.project) || '',
+        model: finalResp.model || (cached && cached.model) || '',
+        mode: finalResp.mode || (cached && cached.mode) || 'default',
+        live: resolvedLive,
+        progressSig: resolvedProgSig,
+        lastProgressTs: resolvedProgTs,
+        lastMsgTs: resolvedLastMsgTs,
+        syncStamp: stamp,
+        livePlanSteps: finalResp.livePlanSteps || [],
+        pendingInteractions: finalResp.pendingInteractions || [],
+        goal: finalResp.goal !== undefined ? finalResp.goal : null,
+        subagents: finalResp.subagents || [],
+        interruptedReason: finalResp.interruptedReason || '',
+        interruptedInfo: finalResp.interruptedInfo || null,
+        messages: merged,
+        ts: Date.now(),
+      };
+
+      setHotTranscript(node, tab, sid, cacheRec);
+      if (window.BridgeIDB) {
+        await BridgeIDB.saveTranscript(node, tab, sid, cacheRec);
+      }
+      return { ok: true, data: cacheRec, aborted: false };
+    })().catch((e) => {
+      if ((e && e.name === 'AbortError') || abortCtl.signal.aborted) return { ok: false, aborted: true };
+      return { ok: false, error: e, aborted: false };
+    }).finally(() => {
+      if (inflightTranscriptMap.get(key) === entry) {
+        inflightTranscriptMap.delete(key);
+      }
+    });
+
+    inflightTranscriptMap.set(key, entry);
+    return entry.promise;
+  }
+
+  function getPreloadAllowance() {
+    if (hasActiveChat()) {
+      if (activeChatFetchCount > 0 || isSessionRunningState(curLive) || isWeakNetwork()) {
+        return { allowed: false, waitMs: 0 };
+      }
+      const since = Date.now() - lastActiveChatFetchTs;
+      if (since < 1500) {
+        return { allowed: false, waitMs: 1500 - since };
+      }
+      return { allowed: true, maxConcurrency: 1 };
+    }
+    return { allowed: true, maxConcurrency: isWeakNetwork() ? 1 : 2 };
+  }
+
+  function schedulePreloadPump(delayMs = 0) {
+    if (preloadPumpTimer) {
+      clearTimeout(preloadPumpTimer);
+      preloadPumpTimer = null;
+    }
+    preloadPumpTimer = setTimeout(() => {
+      preloadPumpTimer = null;
+      pumpPreloadQueue();
+    }, Math.max(0, delayMs));
+  }
+
+  function enqueuePreload(job, opt = {}) {
+    if (!job || !job.sid || !AGENTS[job.tab] || !AGENTS[job.tab].transcript) return;
+    if (job.node === curNode && job.tab === curTab && job.sid === cur) return;
+    const key = transcriptCacheKey(job.node, job.tab, job.sid);
+    if (syncedStampMap.get(key) === job.stamp) return;
+    if (inflightTranscriptMap.has(key)) return;
+
+    const existingIdx = preloadQueue.findIndex((q) => transcriptCacheKey(q.node, q.tab, q.sid) === key);
+    if (existingIdx >= 0) {
+      const old = preloadQueue[existingIdx];
+      old.stamp = job.stamp || old.stamp;
+      old.meta = job.meta || old.meta;
+      if (opt.front && !old.urgent) {
+        old.urgent = true;
+        preloadQueue.splice(existingIdx, 1);
+        preloadQueue.unshift(old);
+      }
+    } else if (opt.front) {
+      preloadQueue.unshift(job);
+    } else {
+      preloadQueue.push(job);
+    }
+    while (preloadQueue.length > 24) preloadQueue.pop();
+    if (!opt.skipPump) schedulePreloadPump(0);
+  }
+
+  function pumpPreloadQueue() {
+    if (!preloadQueue.length) return;
+    const allow = getPreloadAllowance();
+    if (!allow.allowed) {
+      if (allow.waitMs > 0) schedulePreloadPump(allow.waitMs);
+      return;
+    }
+    while (activePreloadCount < allow.maxConcurrency && preloadQueue.length) {
+      const job = preloadQueue.shift();
+      if (!job || !job.sid) continue;
+      if (job.node === curNode && job.tab === curTab && job.sid === cur) continue;
+      const key = transcriptCacheKey(job.node, job.tab, job.sid);
+      if (syncedStampMap.get(key) === job.stamp) continue;
+      if (inflightTranscriptMap.has(key)) continue;
+
+      activePreloadCount++;
+      fetchAndCacheTranscript(job.node, job.tab, job.sid, {
+        isPreload: true,
+        priority: 'low',
+        limit: 12,
+        stamp: job.stamp,
+        expectedMeta: job.meta,
+        job,
+      }).finally(() => {
+        activePreloadCount = Math.max(0, activePreloadCount - 1);
+        if (preloadQueue.length) schedulePreloadPump(40);
+      });
+    }
+  }
+
+  function checkAndEnqueueIfStale(node, tab, s, stamp, urgent) {
+    if (!s || !s.id) return;
+    const key = transcriptCacheKey(node, tab, s.id);
+    if (syncedStampMap.get(key) === stamp) return;
+    const hot = getHotTranscript(node, tab, s.id);
+    if (hot) {
+      const sigOk = Boolean(s.progressSig && hot.progressSig && s.progressSig === hot.progressSig);
+      if (hot.syncStamp === stamp || sigOk) {
+        syncedStampMap.set(key, stamp);
+        return;
+      }
+      enqueuePreload({ node, tab, sid: s.id, stamp, meta: s, urgent: !!urgent }, { front: !!urgent });
+      return;
+    }
+    if (!window.BridgeIDB) {
+      enqueuePreload({ node, tab, sid: s.id, stamp, meta: s, urgent: !!urgent }, { front: !!urgent });
+      return;
+    }
+    BridgeIDB.getTranscript(node, tab, s.id).then((idbRec) => {
+      if (node !== curNode) return;
+      if (syncedStampMap.get(key) === stamp) return;
+      if (idbRec && idbRec.messages && idbRec.messages.length) {
+        const sigOk = Boolean(s.progressSig && idbRec.progressSig && s.progressSig === idbRec.progressSig);
+        if ((idbRec.syncStamp && idbRec.syncStamp === stamp) || sigOk) {
+          setHotTranscript(node, tab, s.id, idbRec);
+          syncedStampMap.set(key, stamp);
+          return;
+        }
+      }
+      enqueuePreload({ node, tab, sid: s.id, stamp, meta: s, urgent: !!urgent }, { front: !!urgent });
+    }).catch(() => {
+      enqueuePreload({ node, tab, sid: s.id, stamp, meta: s, urgent: !!urgent }, { front: !!urgent });
+    });
+  }
+
+  function inspectSessionsForPreload(node, tab, list) {
+    if (!Array.isArray(list) || !list.length) return;
+    const topCompleted = [];
+    const pinnedCompleted = [];
+    for (const s of list) {
+      if (!s || !s.id || s.draft) continue;
+      const key = transcriptCacheKey(node, tab, s.id);
+      const prevLive = prevSessionLiveMap.get(key);
+      const nowRunning = isSessionRunningState(s.live);
+      const stamp = sessionSyncStamp(s);
+      const justFinished = Boolean(prevLive && isSessionRunningState(prevLive) && !nowRunning);
+      prevSessionLiveMap.set(key, s.live || 'idle');
+
+      if (justFinished) {
+        if (node === curNode && tab === curTab && s.id === cur) {
+          loadConv(cur, { silent: true });
+        } else {
+          enqueuePreload({ node, tab, sid: s.id, stamp, meta: s, urgent: true }, { front: true });
+        }
+      } else if (!nowRunning) {
+        if (s.pinned) pinnedCompleted.push({ s, stamp });
+        else topCompleted.push({ s, stamp });
+      }
+    }
+
+    if (tab === curTab) {
+      topCompleted.sort((a, b) => {
+        const ta = Math.max(Number(a.s.lastProgressTs || 0), Number(a.s.lastMsgTs || 0));
+        const tb = Math.max(Number(b.s.lastProgressTs || 0), Number(b.s.lastMsgTs || 0));
+        return tb - ta;
+      });
+      const seen = new Set();
+      const candidates = pinnedCompleted.concat(topCompleted.slice(0, 6));
+      for (const item of candidates) {
+        if (seen.has(item.s.id)) continue;
+        seen.add(item.s.id);
+        checkAndEnqueueIfStale(node, tab, item.s, item.stamp, false);
+      }
+    }
+  }
+
+  function applyTranscriptUiState(id, data, opt = {}) {
+    const silent = !!opt.silent;
+    const merged = Array.isArray(data.messages) ? data.messages : [];
+    prunePending(merged);
+    const newSig = computeMsgSig(merged);
+    const prevLive = curLive;
+    const wasNearBottom = silent ? isNearBottom() : true;
+
+    curLive = data.live || '';
+    window.curInterruptedReason = data.interruptedReason || '';
+    curInterruptedInfo = data.interruptedInfo || null;
+    curSubagents = data.subagents || [];
+    curGoal = data.goal || null;
+    curLivePlanSteps = data.livePlanSteps || [];
+    curPendingInteractions = data.pendingInteractions || [];
+    if (data.mode) { curSessionMode = data.mode; updateModeTogglePill(); }
+
+    if (data.model) {
+      curModelId = data.model;
+      if (curTab === 'workbuddy') {
+        window._wbModel = window._wbModel || {};
+        window._wbModel[id] = data.model;
+      }
+      renderHeaderModelBtn();
+    }
+    renderGoal();
+    updateHeaderMeta(data);
+    updateStopAndLiveUI();
+    loadModelInfo();
+
+    let mx = 0;
+    merged.forEach((m) => { if (m && m.ts && m.ts > mx) mx = m.ts; });
+
+    if (!silent) {
+      msgData = merged;
+      msgCount = Math.max(12, msgCount);
+      msgSignature = newSig;
+      markRead(id, mx || Date.now());
+      renderMsgs();
+      renderGroups();
+      scrollToBottom(false);
+      if (!isMobile() && !isCoarsePointer()) {
+        const ta = document.getElementById('inp');
+        if (ta) ta.focus();
+      }
+    } else if (newSig !== msgSignature || prevLive !== curLive || curLivePlanSteps.length || curPendingInteractions.length) {
+      const prevLen = msgData.length;
+      msgData = merged;
+      msgSignature = newSig;
+      renderMsgs();
+      if (wasNearBottom) {
+        markRead(id, mx || Date.now());
+        scrollToBottom(true);
+      } else if (merged.length > prevLen) {
+        hasNewBelow = true;
+        updateScrollBottomBtn();
+      }
+      renderGroups();
+    }
+    syncSseStream();
+  }
+
   async function loadConv(id, opt = {}) {
     const silent = !!opt.silent;
+    const tabSnap = curTab;
+    const nodeSnap = curNode;
+    let cached = null;
+
     if (!silent) {
+      preemptBackgroundPreloadsFor(nodeSnap, tabSnap, id);
       restoreDraft(id);
       hasNewBelow = false;
       curInterruptedInfo = null;
       curLivePlanSteps = [];
       curPendingInteractions = [];
-      if (window.BridgeIDB) {
-        const cached = await BridgeIDB.getTranscript(curNode, curTab, id);
-        if (id !== cur) return;
-        if (cached && cached.messages && cached.messages.length) {
-          msgData = cached.messages;
-          curLivePlanSteps = cached.livePlanSteps || [];
-          curSessionMode = cached.mode || 'default';
-          if (cached.model) curModelId = cached.model;
-          updateModeTogglePill();
-          renderHeaderModelBtn();
-          msgSignature = '';
-          renderMsgs();
-          scrollToBottom(false);
-        } else {
-          document.getElementById('msgList').innerHTML = '<div class="side-empty">载入对话中…</div>';
-          renderInteractiveHost();
+
+      cached = getHotTranscript(nodeSnap, tabSnap, id);
+      if (!cached && window.BridgeIDB) {
+        const listEl = document.getElementById('msgList');
+        if (listEl) listEl.innerHTML = '';
+        const idbHit = await BridgeIDB.getTranscript(nodeSnap, tabSnap, id);
+        if (id !== cur || tabSnap !== curTab || nodeSnap !== curNode) return;
+        if (idbHit) {
+          cached = idbHit;
+          setHotTranscript(nodeSnap, tabSnap, id, idbHit);
         }
       }
+      if (cached && cached.messages && cached.messages.length) {
+        msgData = cached.messages;
+        if (cached.live !== undefined) curLive = cached.live || curLive;
+        if (cached.subagents) curSubagents = cached.subagents;
+        if (cached.goal !== undefined) curGoal = cached.goal;
+        if (cached.interruptedInfo !== undefined) curInterruptedInfo = cached.interruptedInfo;
+        if (cached.interruptedReason !== undefined) window.curInterruptedReason = cached.interruptedReason;
+        curLivePlanSteps = cached.livePlanSteps || [];
+        curPendingInteractions = cached.pendingInteractions || [];
+        curSessionMode = cached.mode || 'default';
+        if (cached.model) curModelId = cached.model;
+        updateModeTogglePill();
+        renderHeaderModelBtn();
+        updateStopAndLiveUI();
+        renderGoal();
+        msgSignature = computeMsgSig(msgData);
+        renderMsgs();
+        scrollToBottom(false);
+      } else {
+        document.getElementById('msgList').innerHTML = '<div class="side-empty">载入对话中…</div>';
+        renderInteractiveHost();
+      }
+    } else {
+      cached = getHotTranscript(nodeSnap, tabSnap, id);
     }
 
-    const canDelta = silent && msgData.length > 0 && curTab !== 'workbuddy';
-    const maxIdx = canDelta ? msgData.reduce((mx, m) => Math.max(mx, Number(m.idx != null ? m.idx : -1)), -1) : -1;
-    const extra = (canDelta && maxIdx >= 0) ? `&after_idx=${maxIdx}` : '';
-
-    try {
-      const j = await api(apiBase().transcript(id, extra));
-      if (id !== cur) return;
-      if (!j.ok) {
-        if (!silent) {
-          const listEl = document.getElementById('msgList');
-          listEl.innerHTML = '';
-          listEl.appendChild(BridgeCards.renderErrorCard(j, () => loadConv(id, { silent: false })));
-        }
-        return;
-      }
-
-      let merged = j.messages || [];
-      if (j.delta && maxIdx >= 0) {
-        const map = new Map(msgData.map((m, idx) => [m.idx != null ? m.idx : ('_p' + idx), m]));
-        merged.forEach((m, idx) => { map.set(m.idx != null ? m.idx : ('_d' + idx), m); });
-        merged = Array.from(map.values()).sort((a, b) => Number(a.idx || 0) - Number(b.idx || 0));
-      }
-
-      prunePending(merged);
-      const newSig = computeMsgSig(merged);
-      const wasNearBottom = silent ? isNearBottom() : true;
-
-      curLive = j.live || '';
-      window.curInterruptedReason = j.interruptedReason || '';
-      curInterruptedInfo = j.interruptedInfo || null;
-      curSubagents = j.subagents || [];
-      curGoal = j.goal || null;
-      curLivePlanSteps = j.livePlanSteps || [];
-      curPendingInteractions = j.pendingInteractions || [];
-      if (j.mode) { curSessionMode = j.mode; updateModeTogglePill(); }
-
-      if (j.model) {
-        curModelId = j.model;
-        if (curTab === 'workbuddy') {
-          window._wbModel = window._wbModel || {};
-          window._wbModel[id] = j.model;
-        }
-        renderHeaderModelBtn();
-      }
-      renderGoal();
-      updateHeaderMeta(j);
-      updateStopAndLiveUI();
-      loadModelInfo();
-
-      if (window.BridgeIDB) {
-        BridgeIDB.saveTranscript(curNode, curTab, id, {
-          title: j.title, ws: j.ws, project: j.project, model: j.model, mode: curSessionMode,
-          livePlanSteps: curLivePlanSteps, messages: merged,
-        });
-      }
-
-      let mx = 0;
-      merged.forEach((m) => { if (m.ts && m.ts > mx) mx = m.ts; });
-
-      if (!silent) {
-        msgData = merged;
-        msgCount = Math.max(12, msgCount);
-        msgSignature = newSig;
+    const listMeta = findRawSessionMeta(tabSnap, id);
+    if (!silent && !opt.forceRefresh && fetchLimit <= 12 && cached && cached.messages && cached.messages.length && !isSessionRunningState(listMeta && listMeta.live)) {
+      const sigMatch = Boolean(listMeta && listMeta.progressSig && cached.progressSig && listMeta.progressSig === cached.progressSig);
+      const stampMatch = Boolean(listMeta && cached.syncStamp && cached.syncStamp === sessionSyncStamp(listMeta));
+      if ((sigMatch || stampMatch) && (Date.now() - Number(cached.ts || 0)) < 8000) {
+        let mx = 0;
+        cached.messages.forEach((m) => { if (m && m.ts && m.ts > mx) mx = m.ts; });
         markRead(id, mx || Date.now());
-        renderMsgs();
-        renderGroups();
-        scrollToBottom(false);
+        updateHeaderMeta({
+          title: cached.title || (listMeta && listMeta.title) || document.getElementById('chatTitle').textContent || '会话',
+          ws: cached.ws || (listMeta && listMeta.ws) || '',
+          project: cached.project || (listMeta && listMeta.project) || '',
+        });
+        loadModelInfo();
+        syncSseStream();
         if (!isMobile() && !isCoarsePointer()) {
           const ta = document.getElementById('inp');
           if (ta) ta.focus();
         }
-      } else if (newSig !== msgSignature || curLivePlanSteps.length || curPendingInteractions.length) {
-        const prevLen = msgData.length;
-        msgData = merged;
-        msgSignature = newSig;
-        renderMsgs();
-        if (wasNearBottom) {
-          markRead(id, mx || Date.now());
-          scrollToBottom(true);
-        } else if (merged.length > prevLen) {
-          hasNewBelow = true;
-          updateScrollBottomBtn();
-        }
-        renderGroups();
+        lastActiveChatFetchTs = Date.now();
+        schedulePreloadPump(1500);
+        return;
       }
-      syncSseStream();
+    }
+
+    activeChatFetchCount++;
+    lastActiveChatFetchTs = Date.now();
+    try {
+      const res = await fetchAndCacheTranscript(nodeSnap, tabSnap, id, {
+        isPreload: false,
+        priority: 'high',
+        baseCached: cached,
+        limit: fetchLimit,
+        allowDelta: !opt.forceRefresh,
+        allowDeltaAbove12: silent && !opt.forceRefresh,
+        expectedMeta: listMeta,
+      });
+      if (id !== cur || tabSnap !== curTab || nodeSnap !== curNode) return;
+      if (!res || !res.ok) {
+        if (res && res.aborted) return;
+        if (!silent && !msgData.length) {
+          const listEl = document.getElementById('msgList');
+          listEl.innerHTML = '';
+          listEl.appendChild(BridgeCards.renderErrorCard((res && res.response) || '读取对话失败或网络超时', () => loadConv(id, { silent: false, forceRefresh: true })));
+        }
+        return;
+      }
+      applyTranscriptUiState(id, res.data, { silent });
     } catch (e) {
       if (!silent && !msgData.length) {
         const listEl = document.getElementById('msgList');
         listEl.innerHTML = '';
-        listEl.appendChild(BridgeCards.renderErrorCard('读取对话失败或网络超时', () => loadConv(id, { silent: false })));
+        listEl.appendChild(BridgeCards.renderErrorCard('读取对话失败或网络超时', () => loadConv(id, { silent: false, forceRefresh: true })));
       }
+    } finally {
+      activeChatFetchCount = Math.max(0, activeChatFetchCount - 1);
+      lastActiveChatFetchTs = Date.now();
+      schedulePreloadPump(hasActiveChat() ? 1500 : 80);
     }
   }
 
@@ -1956,21 +2408,22 @@
     }
     const tabSnap = curTab;
     const cidSnap = cur;
+    const nodeSnap = curNode;
     const ep = AGENTS[tabSnap];
     try {
       if (!modelCatalogCache[tabSnap] && ep && ep.models) {
-        const d = await api(ep.models);
+        const d = await api(ep.models, { nodeId: nodeSnap });
         if (d && d.ok) modelCatalogCache[tabSnap] = d;
       }
     } catch (e) {}
-    if (tabSnap !== curTab || cidSnap !== cur) return;
+    if (tabSnap !== curTab || cidSnap !== cur || nodeSnap !== curNode) return;
 
     const models = getModelCatalogList();
     let curInfo = {};
     try {
-      if (ep && ep.modelCurrent) curInfo = await api(ep.modelCurrent(cidSnap));
+      if (ep && ep.modelCurrent) curInfo = await api(ep.modelCurrent(cidSnap), { nodeId: nodeSnap, priority: 'high' });
     } catch (e) {}
-    if (tabSnap !== curTab || cidSnap !== cur) return;
+    if (tabSnap !== curTab || cidSnap !== cur || nodeSnap !== curNode) return;
 
     const cm = curInfo.model || (tabSnap === 'workbuddy' && window._wbModel && window._wbModel[cidSnap]) || curModelId || pickDefaultModelId(tabSnap, models);
     const ce = curInfo.effort || curInfo.thoughtLevel || '';
@@ -2093,6 +2546,7 @@
     pushNavState(buildHash(curTab, '', curNode), '', false);
     syncLayoutState();
     renderGroups();
+    schedulePreloadPump(80);
     loadList({ silent: !!tabCache[curTab] });
     if (!modelCatalogCache[t] && AGENTS[t] && AGENTS[t].models) {
       const targetTab = t;
@@ -2158,6 +2612,7 @@
     pushNavState(buildHash(curTab, '', curNode), '', false);
     syncLayoutState();
     renderGroups();
+    schedulePreloadPump(80);
     requestAnimationFrame(() => { const sl = document.getElementById('sideList'); if (sl) sl.scrollTop = savedSideScroll; });
     loadList({ silent: true });
   };
@@ -2217,6 +2672,7 @@
       curLive = ''; curSubagents = []; msgSignature = '';
       syncLayoutState();
       renderGroups();
+      schedulePreloadPump(80);
       requestAnimationFrame(() => { const sl = document.getElementById('sideList'); if (sl) sl.scrollTop = savedSideScroll; });
       loadList({ silent: !!tabCache[curTab] });
     } else {
@@ -2304,9 +2760,9 @@
     if (!pendingAtts.length) { box.innerHTML = ''; return; }
     box.innerHTML = pendingAtts.map((a, idx) => (
       `<div class="att-item">` +
-      (a.is_image ? `<img src="${esc(a.previewUrl || nodePath(a.url))}" alt="${esc(a.name)}" onclick="openLightbox(this.src)">` : `<span style="font-size:18px;padding:0 4px">📎</span>`) +
+      (a.is_image ? `<img src="${esc(a.previewUrl || nodePath(a.url))}" alt="${esc(a.name)}" onclick="openLightbox(this.src)">` : `<span style="display:inline-flex;align-items:center;padding:0 4px;color:var(--ink-secondary)">${ICON_CLIP}</span>`) +
       `<div class="att-info"><span class="att-name">${esc(a.name)}</span><span class="att-meta">${fmtBytes(a.size)}</span></div>` +
-      `<button type="button" class="att-del" onclick="removePendingAtt(${idx})" title="移除">✕</button></div>`
+      `<button type="button" class="att-del" onclick="removePendingAtt(${idx})" title="移除" aria-label="移除">${ICON_CLOSE_SM}</button></div>`
     )).join('');
   }
   window.removePendingAtt = function (idx) { pendingAtts.splice(idx, 1); renderAttPreview(); saveDraft(); syncComposerActionBtn(); };
@@ -2767,7 +3223,7 @@
         body.innerHTML = items.map((it) => {
           const url = nodePath(it.url);
           return `<div class="ws-file-row" onclick="openArtifactItem('${esc(it.rel_path)}','${esc(it.kind)}','${esc(url)}')">` +
-            `<span class="ws-file-path">${it.kind === 'image' ? '🖼 ' : (it.kind === 'markdown' ? '📝 ' : '📄 ')}${esc(it.rel_path)}</span>` +
+            `<span class="ws-file-path"><span class="dd-opt-row">${it.kind === 'image' ? ICON_IMG : ICON_FILE}<span>${esc(it.rel_path)}</span></span></span>` +
             `<a class="icon-btn" href="${esc(url + (url.includes('?') ? '&' : '?') + 'download=1')}" onclick="event.stopPropagation()" target="_blank" title="下载产物" aria-label="下载产物">${ICON_DL}</a></div>`;
         }).join('') + `<div id="wsArtView"></div>`;
       } catch (e) { body.innerHTML = '<div class="side-empty">读取失败</div>'; }
@@ -2950,7 +3406,7 @@
         renderGroups();
       } else toast('创建失败：' + ((j && j.error) || ''));
     } catch (e) { toast('创建异常'); }
-    finally { btn.disabled = false; btn.textContent = '创建并打开'; }
+    finally { btn.disabled = false; btn.textContent = '创建'; }
   };
 
   // Overview & Command Palette
@@ -2986,13 +3442,13 @@
       const nodesHtml = (j.nodes || []).map((n) => {
         const dot = (ok) => `<span class="health-dot ${ok ? 'ok' : 'bad'}" style="display:inline-block"></span>`;
         const nName = enMap[n.name] || n.name;
-        return `<div class="ov-node-card"><div style="font-weight:700;margin-bottom:6px">${esc(nName)} <span style="font-size:11px;color:var(--ink-muted)">${n.remote ? 'Remote' : 'Local'}</span></div><div style="font-size:12px;display:flex;gap:10px;flex-wrap:wrap"><span>${dot(n.health.agy)} AGY (${n.counts.agy})</span><span>${dot(n.health.codex)} Codex (${n.counts.codex})</span><span>${dot(n.health.workbuddy)} WB (${n.counts.workbuddy})</span></div></div>`;
+        return `<div class="ov-node-card"><div style="font-weight:700;margin-bottom:6px">${esc(nName)} <span style="font-size:11px;color:var(--ink-muted)">${n.remote ? 'Remote' : 'Local'}</span></div><div style="font-size:12px;display:flex;gap:12px;align-items:center;flex-wrap:nowrap"><span class="dd-opt-row" title="Antigravity">${dot(n.health.agy)}${ICON_BRAND_AGY}<span>${n.counts.agy}</span></span><span class="dd-opt-row" title="Codex">${dot(n.health.codex)}${ICON_BRAND_CODEX}<span>${n.counts.codex}</span></span><span class="dd-opt-row" title="WorkBuddy">${dot(n.health.workbuddy)}${ICON_BRAND_WB}<span>${n.counts.workbuddy}</span></span></div></div>`;
       }).join('');
       const rowHtml = (r) => `<div class="ov-row" onclick="jumpToSession('${esc(r.node)}','${esc(r.tab)}','${esc(r.id)}')"><div style="min-width:0;flex:1"><div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.title)}</div><div style="font-size:11.5px;color:var(--ink-muted)">${esc(enMap[r.node_name] || r.node_name)} · ${esc(r.tab.toUpperCase())}${r.project ? ' · ' + esc(r.project) : ''}</div></div><span style="font-size:11px;color:var(--ink-muted)">${esc(relTime(r.lastMsgTs, r.lm))}</span></div>`;
       body.innerHTML = `<div class="ov-nodes">${nodesHtml}</div>` +
-        `<div style="font-weight:700;margin:8px 0 6px">🟢 进行中 (${(j.running || []).length})${j.pendingInteractions ? ` · <span class="tag sub">${j.pendingInteractions} 待确认</span>` : ''}</div>` +
+        `<div class="dd-opt-row" style="font-weight:700;margin:8px 0 6px"><span class="s-run-dot" aria-hidden="true"></span><span>进行中 (${(j.running || []).length})${j.pendingInteractions ? ` · <span class="tag sub">${j.pendingInteractions} 待确认</span>` : ''}</span></div>` +
         ((j.running || []).map(rowHtml).join('') || '<div style="font-size:12px;color:var(--ink-muted);margin-bottom:10px">暂无运行中会话</div>') +
-        `<div style="font-weight:700;margin:10px 0 6px">🕒 最近活跃</div>` +
+        `<div class="dd-opt-row" style="font-weight:700;margin:10px 0 6px">${ICON_CLOCK}<span>最近活跃</span></div>` +
         (j.recent || []).slice(0, 12).map(rowHtml).join('');
     } catch (e) { body.innerHTML = '<div class="side-empty">加载失败</div>'; }
   };
@@ -3003,13 +3459,13 @@
     const list = document.getElementById('cmdList');
     if (!list) return;
     const cmds = [
-      { label: '🌐 网页挂载 / 应用书签', sub: 'Action', fn: () => { closeModal('cmdPalette'); openWebMounts(); } },
-      { label: '🔄 检查更新与版本管理', sub: 'Action', fn: () => { closeModal('cmdPalette'); openUpdateModal(); } },
-      { label: '＋ 新建 Coding 会话', sub: 'Action', fn: () => { closeModal('cmdPalette'); openNewChatModal(); } },
-      { label: '🌐 跨节点全局总览', sub: 'Action', fn: () => { closeModal('cmdPalette'); openOverviewModal(); } },
-      { label: '🔔 事件流与 Webhook 回调中心', sub: 'Action', fn: () => { closeModal('cmdPalette'); openEventsModal(); } },
-      { label: '📁 打开工作区变更 / 产物', sub: 'Action', fn: () => { closeModal('cmdPalette'); toggleWsDrawer(true); } },
-      { label: '🌓 切换浅色 / 深色主题', sub: 'Action', fn: () => { closeModal('cmdPalette'); toggleTheme(); } },
+      { icon: ICON_GLOBE, label: '网页挂载 / 应用书签', sub: 'Action', fn: () => { closeModal('cmdPalette'); openWebMounts(); } },
+      { icon: ICON_REFRESH, label: '检查更新与版本管理', sub: 'Action', fn: () => { closeModal('cmdPalette'); openUpdateModal(); } },
+      { icon: ICON_PLUS, label: '新建 Coding 会话', sub: 'Action', fn: () => { closeModal('cmdPalette'); openNewChatModal(); } },
+      { icon: ICON_GRID, label: '跨节点全局总览', sub: 'Action', fn: () => { closeModal('cmdPalette'); openOverviewModal(); } },
+      { icon: ICON_BELL, label: '事件流与 Webhook 回调中心', sub: 'Action', fn: () => { closeModal('cmdPalette'); openEventsModal(); } },
+      { icon: ICON_FOLDER, label: '打开工作区变更 / 产物', sub: 'Action', fn: () => { closeModal('cmdPalette'); toggleWsDrawer(true); } },
+      { icon: ICON_MOON, label: '切换浅色 / 深色主题', sub: 'Action', fn: () => { closeModal('cmdPalette'); toggleTheme(); } },
     ];
     const items = [];
     cmds.forEach((c) => { if (!q || c.label.toLowerCase().includes(q)) items.push(c); });
@@ -3019,7 +3475,8 @@
         const hay = `${m.name || ''} ${m.url || ''} ${m.group || ''} ${wm.nodeName || ''} ${m.id}`.toLowerCase();
         if (!q || hay.includes(q)) {
           items.push({
-            label: `🌐 ${m.name || m.id}`,
+            icon: ICON_GLOBE,
+            label: m.name || m.id,
             sub: `${wm.nodeName} · ${m.url}`,
             fn: () => { closeModal('cmdPalette'); openWebMounts(wm.nodeId, m.id); },
           });
@@ -3032,7 +3489,7 @@
         if (!q || hay.includes(q)) items.push({ label: s.title || s.id, sub: `${AGENTS[t].name}${s.project ? ' · ' + s.project : ''}`, fn: () => jumpToSession(curNode, t, s.id) });
       });
     });
-    list.innerHTML = items.slice(0, 30).map((it, i) => `<button type="button" class="pop-item" data-ci="${i}"><span>${esc(it.label)}</span><span class="pop-sub">${esc(it.sub)}</span></button>`).join('') || '<div class="side-empty">无匹配项</div>';
+    list.innerHTML = items.slice(0, 30).map((it, i) => `<button type="button" class="pop-item" data-ci="${i}"><span class="dd-opt-row">${it.icon || ''}<span>${esc(it.label)}</span></span><span class="pop-sub">${esc(it.sub)}</span></button>`).join('') || '<div class="side-empty">无匹配项</div>';
     list.querySelectorAll('.pop-item').forEach((btn, i) => { btn.onclick = items[i].fn; });
   };
 
@@ -3069,8 +3526,7 @@
       `<button type="button" class="ab-sheet-btn" onclick="closeSheet('mobileSheet');setGoal()"><span>将输入设为持久目标</span><span>›</span></button>` +
       (cur ? `<button type="button" class="ab-sheet-btn" onclick="closeSheet('mobileSheet');togglePinCurrent()"><span>${meta.pinned ? '取消置顶会话' : '置顶此会话'}</span><span>›</span></button>` : '') +
       (cur ? `<button type="button" class="ab-sheet-btn" onclick="closeSheet('mobileSheet');toggleArchiveCurrent()"><span>${meta.archived ? '取消归档' : '归档此会话'}</span><span>›</span></button>` : '') +
-      `<button type="button" class="ab-sheet-btn" onclick="closeSheet('mobileSheet');openEventsModal()"><span>事件与 Webhook</span><span>›</span></button>` +
-      `<button type="button" class="ab-sheet-btn" onclick="closeSheet('mobileSheet')"><span>关闭</span></button>`;
+      `<button type="button" class="ab-sheet-btn" onclick="closeSheet('mobileSheet');openEventsModal()"><span>事件与 Webhook</span><span>›</span></button>`;
     document.getElementById('mobileSheet').classList.add('on');
   };
 
@@ -3090,7 +3546,7 @@
     const b1 = document.getElementById('sideRefreshBtn'), b2 = document.getElementById('moreBtn');
     if (b1) b1.classList.add('spinning'); if (b2) b2.classList.add('spinning');
     try {
-      await Promise.all([checkAllHealth(), loadList({ silent: true, force: true }), cur ? loadConv(cur, { silent: false }) : Promise.resolve()]);
+      await Promise.all([checkAllHealth(), loadList({ silent: true, force: true }), cur ? loadConv(cur, { silent: false, forceRefresh: true }) : Promise.resolve()]);
       toast('已刷新');
     } finally { setTimeout(() => { if (b1) b1.classList.remove('spinning'); if (b2) b2.classList.remove('spinning'); }, 350); }
   };
@@ -3103,7 +3559,7 @@
     getCurNode: () => curNode,
     syncWebHash,
     openWebMounts,
-    reloadCurrent: () => cur && loadConv(cur, { silent: false }),
+    reloadCurrent: () => cur && loadConv(cur, { silent: false, forceRefresh: true }),
     focusComposerWith: (txt) => {
       const ta = document.getElementById('inp');
       if (ta) { ta.value = txt; autoGrow(ta); saveDraft(); ta.focus(); }
@@ -3118,7 +3574,12 @@
     if (document.hidden) return;
     tickCount++;
     if (cur && ((curLive === 'running' && !sseSource) || tickCount % 3 === 0)) loadConv(cur, { silent: true });
-    if (tickCount % 2 === 0) loadList({ silent: true });
+    if (hasActiveChat() && (activeChatFetchCount > 0 || isWeakNetwork())) {
+      if (tickCount % 4 === 0) loadList({ silent: true });
+      if (tickCount % 6 === 0) checkAdminStatus();
+      return;
+    }
+    if ((!hasActiveChat() && hasRunningInTab(curTab)) || tickCount % 2 === 0) loadList({ silent: true });
     if (tickCount % 4 === 0) checkAdminStatus();
     if (tickCount % 5 === 0) {
       const other = curTab === 'agy' ? 'codex' : 'agy';
@@ -3155,7 +3616,7 @@
     const sb = document.getElementById('sidebar');
     try {
       const savedW = Number(localStorage.getItem('ab_side_w') || 0);
-      if (sb && savedW >= 240 && savedW <= 560 && !isMobile()) { sb.style.width = savedW + 'px'; sb.style.flex = `0 0 ${savedW}px`; }
+      if (sb && savedW >= 292 && savedW <= 560 && !isMobile()) { sb.style.width = savedW + 'px'; sb.style.flex = `0 0 ${savedW}px`; }
       if (localStorage.getItem('ab_side_collapsed') === '1' && !isMobile()) toggleSidebarCollapsed(true);
     } catch (e) {}
 
@@ -3163,7 +3624,7 @@
     if (handle && sb) {
       handle.addEventListener('mousedown', (e) => {
         e.preventDefault(); sb.classList.add('resizing'); handle.classList.add('active');
-        const onMove = (ev) => { const w = Math.max(240, Math.min(540, ev.clientX)); sb.style.width = w + 'px'; sb.style.flex = `0 0 ${w}px`; };
+        const onMove = (ev) => { const w = Math.max(292, Math.min(540, ev.clientX)); sb.style.width = w + 'px'; sb.style.flex = `0 0 ${w}px`; };
         const onUp = () => {
           sb.classList.remove('resizing'); handle.classList.remove('active');
           window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp);

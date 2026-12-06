@@ -4,6 +4,20 @@
   function app() { return window.BridgeApp || {}; }
   function esc(s) { return app().esc ? app().esc(s) : String(s == null ? '' : s); }
 
+  const ICO_WARN = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--warn)"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+  const ICO_LIST = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--plan)"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>';
+  const ICO_HELP = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--accent)"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+  const ICO_PLAN = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--plan)"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>';
+  const ICO_DONE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="color:var(--ok);flex-shrink:0"><polyline points="20 6 9 17 4 12"/></svg>';
+  const ICO_RUN = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" style="color:var(--accent);flex-shrink:0;animation:spin 0.9s linear infinite"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
+  const ICO_WAIT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--ink-faint);flex-shrink:0"><circle cx="12" cy="12" r="8"/></svg>';
+  const ICO_SKIP = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--ink-muted);flex-shrink:0"><polyline points="13 17 18 12 13 7"/><polyline points="6 17 11 12 6 7"/></svg>';
+  const ICO_FAIL = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" style="color:var(--danger);flex-shrink:0"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+  const ICO_PLAY = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
+  const ICO_RETRY = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+  const ICO_CLOSE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+  const ICO_EDIT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+
   function runAction(actId, retryFn) {
     const a = app();
     if (actId === 'retry' && typeof retryFn === 'function') return retryFn();
@@ -35,7 +49,7 @@
     card.className = 'ab-card ab-err-card';
     card.innerHTML =
       `<div class="ab-card-head">` +
-      `<span>⚠ ${esc(err.title || '操作未完成')}</span>` +
+      `<span class="dd-opt-row">${ICO_WARN}<span>${esc(err.title || '操作未完成')}</span></span>` +
       `<span class="ab-err-code">${esc(err.code || 'ERROR')}</span>` +
       `</div>` +
       (err.detail ? `<div class="ab-err-detail">${esc(err.detail)}</div>` : '') +
@@ -61,12 +75,12 @@
     const card = document.createElement('div');
     card.className = 'ab-card ab-recover-card';
     card.innerHTML =
-      `<div class="ab-card-head"><span>Execution Interrupted</span></div>` +
+      `<div class="ab-card-head"><span class="dd-opt-row">${ICO_WARN}<span>执行已中断</span></span></div>` +
       `<div class="ab-err-detail">${esc(reason || '连接或服务中断，可恢复继续。')}</div>` +
       `<div class="ab-card-acts">` +
-      `<button type="button" class="ab-btn primary" data-act="continue">▶ 继续</button>` +
-      `<button type="button" class="ab-btn" data-act="retry">↻ 重试</button>` +
-      `<button type="button" class="icon-btn" title="忽略" aria-label="忽略" data-act="dismiss"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>` +
+      `<button type="button" class="icon-btn primary" title="继续执行" aria-label="继续" data-act="continue">${ICO_PLAY}</button>` +
+      `<button type="button" class="icon-btn" title="重试" aria-label="重试" data-act="retry">${ICO_RETRY}</button>` +
+      `<button type="button" class="icon-btn" title="忽略" aria-label="忽略" data-act="dismiss">${ICO_CLOSE}</button>` +
       `</div>`;
 
     card.querySelectorAll('button[data-act]').forEach((btn) => {
@@ -101,13 +115,13 @@
     const total = planSteps.length;
     const done = planSteps.filter((s) => s.status === 'completed').length;
     const pct = Math.round((done / Math.max(1, total)) * 100);
-    const ico = { completed: '✅', in_progress: '🔄', pending: '⏳', skipped: '⏭', failed: '❌' };
+    const ico = { completed: ICO_DONE, in_progress: ICO_RUN, pending: ICO_WAIT, skipped: ICO_SKIP, failed: ICO_FAIL };
 
     const card = document.createElement('div');
     card.className = 'ab-card ab-steps-card';
     card.innerHTML =
       `<div class="ab-card-head">` +
-      `<span>📋 计划进度清单</span>` +
+      `<span class="dd-opt-row">${ICO_LIST}<span>计划进度</span></span>` +
       `<span class="tag plan">${done}/${total} (${pct}%)</span>` +
       `</div>` +
       `<div class="ab-progress-track"><div class="ab-progress-fill" style="width:${pct}%"></div></div>` +
@@ -115,7 +129,7 @@
       `<div class="ab-pstep-list">` +
       planSteps.map((s) => (
         `<div class="ab-pstep ${esc(s.status || 'pending')}">` +
-        `<span>${ico[s.status] || '⏳'}</span>` +
+        `${ico[s.status] || ICO_WAIT}` +
         `<span>${esc(s.step || '')}</span>` +
         `</div>`
       )).join('') +
@@ -137,15 +151,15 @@
 
     const badge = isResolved
       ? '<span class="icon-btn" style="width:22px;height:22px;color:var(--ok);pointer-events:none" title="已提交"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><polyline points="20 6 9 17 4 12"/></svg></span>'
-      : (isExpired ? '<span class="icon-btn" style="width:22px;height:22px;color:var(--ink-muted);pointer-events:none" title="已结束">✕</span>' : '');
+      : (isExpired ? `<span class="icon-btn" style="width:22px;height:22px;color:var(--ink-muted);pointer-events:none" title="已结束">${ICO_CLOSE}</span>` : '');
 
     card.innerHTML =
       `<div class="ab-card-head">` +
-      `<span>❓ ${ix.kind === 'permission' ? '权限确认请求' : 'Agent 提问'}</span>` +
+      `<span class="dd-opt-row">${ICO_HELP}<span>${ix.kind === 'permission' ? '权限确认' : 'Agent 提问'}</span></span>` +
       `${badge}` +
       `</div>` +
       `<div class="ab-q-body"></div>` +
-      (!isResolved && !isExpired ? `<div class="ab-card-acts"><button type="button" class="ab-btn primary" data-submit="1">✓ 提交</button></div>` : '');
+      (!isResolved && !isExpired ? `<div class="ab-card-acts"><button type="button" class="ab-btn primary" data-submit="1">提交</button></div>` : '');
 
     const body = card.querySelector('.ab-q-body');
     const state = {}; // qid -> string | string[]
@@ -253,12 +267,12 @@
             if (a.reloadCurrent) setTimeout(() => a.reloadCurrent(), 450);
           } else {
             subBtn.disabled = false;
-            subBtn.textContent = '提交并继续';
+            subBtn.textContent = '提交';
             if (a.toast) a.toast('提交失败：' + ((j && j.error) || '未知错误'));
           }
         } catch (e) {
           subBtn.disabled = false;
-          subBtn.textContent = '提交并继续';
+          subBtn.textContent = '提交';
           if (a.toast) a.toast('网络异常，提交失败');
         }
       };
@@ -279,14 +293,14 @@
     const iconCol = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>';
     card.innerHTML =
       `<div class="ab-card-head">` +
-      `<span>🧭 实施计划</span>` +
+      `<span class="dd-opt-row">${ICO_PLAN}<span>实施计划</span></span>` +
       `<div style="display:flex;gap:4px;align-items:center">${badge}<button type="button" class="icon-btn" style="width:26px;height:26px" title="展开/收起全文" aria-label="展开或收起计划" data-expand="1">${iconExp}</button></div>` +
       `</div>` +
       `<div class="ab-plan-body bubble" style="width:100%;max-width:100%;padding:12px 14px">${a.md ? a.md(pr.plan) : esc(pr.plan)}</div>` +
       (!isResolved && pr.interactionId
         ? `<div class="ab-card-acts">` +
-          `<button type="button" class="ab-btn primary" data-approve="1">✓ 批准</button>` +
-          `<button type="button" class="ab-btn" data-revise="1">✎ 修改</button>` +
+          `<button type="button" class="ab-btn primary" data-approve="1">批准</button>` +
+          `<button type="button" class="icon-btn" title="修改计划" aria-label="修改计划" data-revise="1">${ICO_EDIT}</button>` +
           `</div>`
         : '');
 
@@ -303,7 +317,7 @@
     if (appBtn) {
       appBtn.onclick = async () => {
         appBtn.disabled = true;
-        appBtn.textContent = '正在切换为执行并发送…';
+        appBtn.textContent = '执行中…';
         try {
           const j = await a.api('/api/interactions/respond', {
             method: 'POST',
@@ -316,12 +330,12 @@
             if (a.reloadCurrent) setTimeout(() => a.reloadCurrent(), 500);
           } else {
             appBtn.disabled = false;
-            appBtn.textContent = '✓ 批准并开始执行';
+            appBtn.textContent = '批准';
             if (a.toast) a.toast('操作失败：' + ((j && j.error) || ''));
           }
         } catch (e) {
           appBtn.disabled = false;
-          appBtn.textContent = '✓ 批准并开始执行';
+          appBtn.textContent = '批准';
           if (a.toast) a.toast('网络异常');
         }
       };

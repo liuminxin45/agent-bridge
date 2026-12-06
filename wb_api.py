@@ -185,8 +185,13 @@ def transcript(tid, limit=100, full=False):
     model = (cfg.get('model') if isinstance(cfg, dict) else None) or info.get('model', '') or ''
     mode = (cfg.get('mode') if isinstance(cfg, dict) else None) or ''
     thought_level = (cfg.get('thoughtLevel') if isinstance(cfg, dict) else None) or ''
+    upd = int(info.get('updatedAt') or 0)
+    state = info.get('state', '')
     return {'ok': True, 'title': info.get('title', ''), 'ws': ws_cwd,
-            'project': proj_name, 'live': info.get('state', ''), 'model': model,
+            'project': proj_name, 'live': state, 'model': model,
+            'lastMsgTs': upd,
+            'lastProgressTs': upd,
+            'progressSig': f"wb:{state}:{upd}",
             'mode': mode, 'thoughtLevel': thought_level,
             'messages': msgs[-limit:], 'liveSteps': live_steps,
             'history_ready': bool(native.get('historyReady') or native.get('historyKnownEmpty')),

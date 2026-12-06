@@ -2238,11 +2238,23 @@ def _iso_ms(s):
         return 0
 
 
+_AGY_LAST_MSG_TS_LOCK = threading.Lock()
+_AGY_LAST_MSG_TS_CACHE = {}  # norm_path -> (st_mtime_ns, st_size, last_ts)
+
+
 def _agy_last_msg_ts(cid):
-    """读会话 transcript 尾部，取最后一条有效模型回复的时间戳（毫秒）。"""
+    """读会话 transcript 尾部，取最后一条有效模型回复的时间戳（毫秒，带文件 stat 增量缓存）。"""
     p = _agy_transcript_path(cid)
-    if not os.path.exists(p):
+    try:
+        st = os.stat(p)
+    except OSError:
         return 0
+    cache_key = os.path.normcase(os.path.realpath(p))
+    sig = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), int(st.st_size))
+    with _AGY_LAST_MSG_TS_LOCK:
+        hit = _AGY_LAST_MSG_TS_CACHE.get(cache_key)
+        if hit and hit[0] == sig[0] and hit[1] == sig[1]:
+            return hit[2]
     last = 0
     try:
         with open(p, "rb") as f:
@@ -2260,6 +2272,10 @@ def _agy_last_msg_ts(cid):
                         last = ts
     except Exception:
         pass
+    with _AGY_LAST_MSG_TS_LOCK:
+        if len(_AGY_LAST_MSG_TS_CACHE) >= 1024:
+            _AGY_LAST_MSG_TS_CACHE.pop(next(iter(_AGY_LAST_MSG_TS_CACHE)), None)
+        _AGY_LAST_MSG_TS_CACHE[cache_key] = (sig[0], sig[1], last)
     return last
 
 
@@ -2558,6 +2574,125 @@ def collect(visible_only=True, archived_only=False):
         return copy.deepcopy(rows)
 
 
+def _agy_single_session_meta(cid):
+    """按 conversation_id 单点查询会话元数据，避免详情页接口触发全量 500+ 会话扫描与列表缓存击穿。"""
+    now = time.monotonic()
+    with _AGY_COLLECT_LOCK:
+        cached_val = _AGY_COLLECT_CACHE["val"]
+        cached_ts = _AGY_COLLECT_CACHE["ts"]
+        if cached_val is not None and (now - cached_ts) < 5.0:
+            for r in cached_val:
+                if r.get("id") == cid:
+                    return copy.deepcopy(r)
+
+    summary = None
+    kids = []
+    for db_path in _agy_summary_dbs():
+        conv = _sqlite_ro(db_path, row_factory=sqlite3.Row)
+        try:
+            row = conv.execute("select * from conversation_summaries where conversation_id=?", (cid,)).fetchone()
+            if row:
+                d = dict(row)
+                if not summary or (d.get("last_modified_time") or "") > (summary.get("last_modified_time") or ""):
+                    summary = d
+            for kr in conv.execute(
+                "select agent_name, step_count, status, not_fully_idle from conversation_summaries where parent_conversation_id=?",
+                (cid,),
+            ):
+                if kr["not_fully_idle"] or "RUNNING" in (kr["status"] or ""):
+                    kids.append((kr["agent_name"] or "子agent", kr["step_count"] or 0))
+        except Exception:
+            pass
+        finally:
+            conv.close()
+
+    if summary:
+        ws = (summary.get("workspace_uris", "") or "").replace('["file://', "").replace('"]', "").replace('"', "").replace("\\", "/")
+        st = summary.get("status", "")
+        nfi = summary.get("not_fully_idle", 0)
+        killed = summary.get("killed", 0)
+        pid = summary.get("project_id", "") or ""
+        pname = ""
+        if pid and pid != "outside-of-project":
+            seg = [s for s in ws.split("/") if s and not s.startswith("file:")]
+            pname = seg[-1] if seg else pid[:8]
+        lm_ts = _agy_last_msg_ts(cid)
+        prog_ts, prog_sig = _agy_progress_info(cid, summary, kids, lm_ts)
+        inter_info = None
+        if _agy_is_running(cid) or "RUNNING" in st or nfi:
+            live = "running"
+        elif killed:
+            live = "killed"
+        else:
+            inter_info = _turn_interrupted_info("agy", cid, prog_ts)
+            live = "interrupted" if inter_info else "idle"
+        is_arch = False
+        for base in (AGY, AGY_CLI_HOME):
+            ann = os.path.join(base, "annotations", f"{cid}.pbtxt")
+            if os.path.exists(ann):
+                try:
+                    txt = open(ann, "r", encoding="utf-8", errors="replace").read().replace(" ", "")
+                    if "archived:true" in txt:
+                        is_arch = True
+                        break
+                except OSError:
+                    pass
+        try:
+            pinned = cid in agy_pins()
+        except Exception:
+            pinned = False
+        row_obj = {
+            "id": cid,
+            "title": summary.get("title", "") or f"(会话 {cid[:8]})",
+            "lm": fmt_lm(summary.get("last_modified_time", "")),
+            "lastMsgTs": lm_ts,
+            "lastProgressTs": prog_ts,
+            "progressSig": prog_sig,
+            "steps": summary.get("step_count", 0),
+            "agent": summary.get("agent_name", "") or "-",
+            "ws": ws,
+            "live": live,
+            "project_id": pid if pid != "outside-of-project" else "",
+            "project": pname,
+            "pinned": pinned,
+            "archived": is_arch,
+            "subagents": [{"name": n, "steps": s} for n, s in kids],
+        }
+        if inter_info:
+            row_obj["interruptedReason"] = inter_info.get("reason") or "因服务重启中断，未输出完整回复"
+            row_obj["interruptedMs"] = int(inter_info.get("interrupted_ms") or 0)
+        return row_obj
+
+    pr = _agy_prefs_get(cid)
+    ws_p = pr.get("cwd") or ""
+    pname = os.path.basename(ws_p.rstrip("\\/")) if ws_p else ""
+    lm_ts = _agy_last_msg_ts(cid)
+    prog_ts, prog_sig = _agy_progress_info(cid, None, None, lm_ts)
+    is_run = _agy_is_running(cid)
+    inter_info = None if is_run else _turn_interrupted_info("agy", cid, prog_ts)
+    row_obj = {
+        "id": cid,
+        "title": pr.get("title") or "",
+        "lm": "",
+        "lastMsgTs": lm_ts,
+        "lastProgressTs": prog_ts,
+        "progressSig": prog_sig,
+        "steps": 0,
+        "agent": "-",
+        "ws": ws_p.replace("\\", "/"),
+        "live": "running" if is_run else ("interrupted" if inter_info else "idle"),
+        "project_id": "",
+        "project": pname,
+        "pinned": False,
+        "archived": False,
+        "subagents": [],
+    }
+    if inter_info:
+        row_obj["interruptedReason"] = inter_info.get("reason") or "因服务重启中断，未输出完整回复"
+        row_obj["interruptedMs"] = int(inter_info.get("interrupted_ms") or 0)
+    return row_obj
+
+
 def _collect_uncached(visible_only=True, archived_only=False):
     pins = agy_pins()
     summaries = {}
@@ -2782,11 +2917,61 @@ def _agy_summarize_tool_call(tc):
     return {"kind": kind, "name": name[:60], "summary": summary.strip().strip('"')[:160]}
 
 
+_AGY_BUNDLE_CACHE_LOCK = threading.Lock()
+_AGY_BUNDLE_CACHE = {}  # key -> dict (LRU max 32)
+
+
 def read_transcript_bundle(cid, limit=100, full=False):
     """提取对话历史、执行轨迹、Plan 步骤清单一览、提问卡/Plan审批交互状态。"""
     cid = _draft_resolve_id(cid)
     sess_mode = str(_agy_prefs_get(cid).get("mode") or "default").strip()
     p = _agy_transcript_path(cid)
+    is_run = _agy_is_running(cid)
+    cache_key = None
+    if not full and not is_run:
+        try:
+            st = os.stat(p)
+        except OSError:
+            st = None
+        if st is not None:
+            prog_ts_chk, _ = _agy_progress_info(cid)
+            inter_chk = _turn_interrupted_info("agy", cid, prog_ts_chk)
+            inter_ms_chk = int((inter_chk or {}).get("interrupted_ms") or 0)
+            with _agy_stream_lock:
+                live_chk = dict(_agy_live_state.get(cid) or {})
+            live_ps_sig = tuple(
+                (str(x.get("step") or ""), str(x.get("status") or ""))
+                for x in (live_chk.get("planSteps") or ())
+                if isinstance(x, dict)
+            )
+            pending_now = _ix_mgr().list_pending(session_id=cid, agent="agy")
+            pending_ix_sig = tuple(sorted(
+                (str(x.get("interactionId") or ""), str(x.get("status") or ""), int(x.get("updated_ms") or 0))
+                for x in pending_now if isinstance(x, dict)
+            ))
+            cache_key = (
+                cid,
+                os.path.normcase(os.path.realpath(p)),
+                getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)),
+                int(st.st_size),
+                sess_mode,
+                inter_ms_chk,
+                bool(inter_chk),
+                live_ps_sig,
+                pending_ix_sig,
+            )
+            with _AGY_BUNDLE_CACHE_LOCK:
+                hit = _AGY_BUNDLE_CACHE.pop(cache_key, None)
+                if hit is not None:
+                    _AGY_BUNDLE_CACHE[cache_key] = hit
+                    all_msgs = copy.deepcopy(hit["allMessages"])
+                    return {
+                        "messages": copy.deepcopy(all_msgs[-limit:]),
+                        "allMessages": all_msgs,
+                        "liveSteps": copy.deepcopy(hit["liveSteps"]),
+                        "livePlanSteps": copy.deepcopy(hit["livePlanSteps"]),
+                        "pendingInteractions": copy.deepcopy(pending_now),
+                    }
     out = []
     pending_steps = []
     latest_plan_steps = []
@@ -2988,13 +3173,23 @@ def read_transcript_bundle(cid, limit=100, full=False):
     indexed = _with_idx(out)
     _ix_mgr().sync_static_active("agy", cid, active_static_ids)
     pending_ix = _ix_mgr().list_pending(session_id=cid, agent="agy")
-    return {
+    result = {
         "messages": indexed[-limit:],
         "allMessages": indexed,
         "liveSteps": pending_steps[-20:],
         "livePlanSteps": latest_plan_steps,
         "pendingInteractions": pending_ix,
     }
+    if cache_key is not None and not _agy_is_running(cid):
+        with _AGY_BUNDLE_CACHE_LOCK:
+            if len(_AGY_BUNDLE_CACHE) >= 32:
+                _AGY_BUNDLE_CACHE.pop(next(iter(_AGY_BUNDLE_CACHE)), None)
+            _AGY_BUNDLE_CACHE[cache_key] = {
+                "allMessages": copy.deepcopy(indexed),
+                "liveSteps": copy.deepcopy(result["liveSteps"]),
+                "livePlanSteps": copy.deepcopy(result["livePlanSteps"]),
+            }
+    return result
 
 
 def read_transcript_with_live(cid, limit=100, full=False):
@@ -3057,6 +3252,84 @@ def codex_collect(visible_only=True, archived_only=False):
     v = _codex_collect(visible_only=visible_only, archived_only=archived_only)
     c.update(ts=time.time(), key=cache_key, val=v)
     return v
+
+
+def _codex_single_session_meta(tid, t_row, s_conn, h_conn):
+    """单点查询 Codex 会话元数据与进度签名，避免 codex_transcript 触发全量扫描与击穿列表缓存。"""
+    c = _COLLECT_CACHE
+    if c["val"] is not None and (time.time() - c["ts"]) < 5.0:
+        for r in c["val"]:
+            if r.get("id") == tid:
+                return copy.deepcopy(r)
+
+    upd = t_row["updated_at_ms"] or (t_row["updated_at"] or 0) * 1000
+    st = ""
+    try:
+        tr = h_conn.execute(
+            "select status from thread_turns where thread_id=? order by rollout_ordinal desc limit 1",
+            (tid,),
+        ).fetchone()
+        if tr:
+            st = tr["status"] or ""
+    except Exception:
+        pass
+
+    pname = ""
+    if t_row["project_id"]:
+        try:
+            pr = s_conn.execute("select name from projects where id=?", (t_row["project_id"],)).fetchone()
+            if pr:
+                pname = pr["name"] or ""
+        except Exception:
+            pass
+    if not pname and t_row["cwd"]:
+        c_low = _norm_path(t_row["cwd"]).lower().rstrip("\\/")
+        try:
+            for r in s_conn.execute(
+                "select pr.path, p.name from project_roots pr join projects p on p.id=pr.project_id order by length(pr.path) desc"
+            ):
+                p_low = _norm_path(r["path"]).lower().rstrip("\\/")
+                if c_low and p_low and (c_low == p_low or c_low.startswith(p_low + "\\")):
+                    pname = r["name"] or ""
+                    break
+        except Exception:
+            pass
+
+    rp = _norm_path(t_row["rollout_path"])
+    roll_age = 1e9
+    roll_mtime_ms = 0
+    roll_size = 0
+    if rp and os.path.exists(rp):
+        try:
+            rst = os.stat(rp)
+            roll_age = time.time() - rst.st_mtime
+            roll_mtime_ms = int(rst.st_mtime * 1000)
+            roll_size = int(rst.st_size)
+        except OSError:
+            pass
+    fresh = roll_age <= 120
+    lm_ts = _CodexLastMsg(h_conn).get(tid, upd)
+    with _codex_turns_lock:
+        live_meta = dict(_codex_live_ts.get(tid) or {})
+        live_steps_n = len(_codex_live_steps.get(tid) or ())
+    prog_ts = max(int(live_meta.get("ts") or 0), roll_mtime_ms, int(upd or 0), int(lm_ts or 0))
+    prog_sig = f"codex:{roll_size}:{upd}:{int(live_meta.get('seq') or 0)}:{live_steps_n}"
+    inter_info = None
+    if _codex_is_running(tid) or (st == "inProgress" and fresh):
+        live = "running"
+    else:
+        inter_info = _turn_interrupted_info("codex", tid, prog_ts)
+        live = "interrupted" if inter_info else "idle"
+    return {
+        "id": tid,
+        "ws": _norm_path(t_row["cwd"]),
+        "project": pname,
+        "live": live,
+        "lastMsgTs": lm_ts,
+        "lastProgressTs": prog_ts,
+        "progressSig": prog_sig,
+        "interruptedReason": (inter_info or {}).get("reason") or ("因服务重启中断，未输出完整回复" if inter_info else ""),
+    }
 
 
 def _codex_collect(visible_only=True, archived_only=False):
@@ -3991,6 +4264,9 @@ def codex_transcript(tid, limit=100, full=False):
             "pendingInteractions": [],
             "goal": None,
             "messages": [],
+            "lastMsgTs": 0,
+            "lastProgressTs": 0,
+            "progressSig": "",
             "draft": True,
         }
 
@@ -4002,6 +4278,7 @@ def codex_transcript(tid, limit=100, full=False):
                 pr = _codex_prefs_get(tid)
                 with _codex_stream_lock:
                     live_st = dict(_codex_live_state.get(tid) or {})
+                    live_meta = dict(_codex_live_ts.get(tid) or {})
                 return {
                     "title": pr.get("title") or f"(新会话 {tid[:8]})",
                     "ws": _norm_path(pr.get("cwd") or ""),
@@ -4014,13 +4291,16 @@ def codex_transcript(tid, limit=100, full=False):
                     "pendingInteractions": _ix_mgr().list_pending(session_id=tid, agent="codex"),
                     "goal": None,
                     "messages": [],
+                    "lastMsgTs": 0,
+                    "lastProgressTs": int(live_meta.get("ts") or 0),
+                    "progressSig": f"codex-active:{int(live_meta.get('seq') or 0)}:{len(_codex_get_live_steps(tid))}",
                 }
             raise RuntimeError("会话不存在")
         all_items, live_steps = _items_from_sqlite(h, tid, 10 ** 6, full=full)
         if not all_items:
             all_items = _items_from_rollout(t["rollout_path"], 10 ** 6, full=full)
             live_steps = []
-        info = {r["id"]: r for r in codex_collect(False)}.get(tid, {})
+        info = _codex_single_session_meta(tid, t, s, h)
         is_run = _codex_is_running(tid)
         live = "running" if is_run else info.get("live", "")
         with _codex_stream_lock:
@@ -4061,6 +4341,9 @@ def codex_transcript(tid, limit=100, full=False):
             "mode": pr.get("mode") or "default",
             "live": live,
             "interruptedReason": info.get("interruptedReason", ""),
+            "lastMsgTs": info.get("lastMsgTs", 0),
+            "lastProgressTs": info.get("lastProgressTs", 0),
+            "progressSig": info.get("progressSig", ""),
             "liveSteps": live_steps,
             "livePlanSteps": live_plan_steps,
             "pendingInteractions": _ix_mgr().list_pending(session_id=tid, agent="codex"),
@@ -5307,7 +5590,18 @@ def build_overview():
 def build_all_mounts():
     """跨节点并发聚合已挂载网页清单；远端离线或旧版本未支持时不阻断其余节点。"""
     nodes = load_nodes()
-    out = [None] * len(nodes)
+    out = [
+        {
+            "id": n["id"],
+            "name": n["name"],
+            "url": n.get("url", ""),
+            "remote": bool(n.get("url", "")),
+            "online": False,
+            "supported": True,
+            "mounts": [],
+        }
+        for n in nodes
+    ]
 
     def _collect(idx, n):
         nid, name, url = n["id"], n["name"], n.get("url", "")
@@ -5328,7 +5622,7 @@ def build_all_mounts():
             out[idx] = entry
             return
         try:
-            st, raw, _ = _http(url + "/api/mounts", timeout=5)
+            st, raw, _ = _http(url + "/api/mounts", timeout=1.8)
             if st == 404:
                 entry["supported"] = False
             elif st == 200:
@@ -5345,14 +5639,24 @@ def build_all_mounts():
 
     ths = [threading.Thread(target=_collect, args=(i, n), daemon=True) for i, n in enumerate(nodes)]
     [th.start() for th in ths]
-    [th.join(6) for th in ths]
+    [th.join(2.2) for th in ths]
     return {"ok": True, "nodes": [x for x in out if x is not None]}
 
 
 def build_all_updates(trigger_check=False):
     """跨节点聚合版本与自动更新状态；支持并发触发远端检查更新。"""
     nodes = load_nodes()
-    out = [None] * len(nodes)
+    out = [
+        {
+            "id": n["id"],
+            "name": n["name"],
+            "url": n.get("url", ""),
+            "remote": bool(n.get("url", "")),
+            "online": False,
+            "supported": True,
+        }
+        for n in nodes
+    ]
 
     def _collect(idx, n):
         nid, name, url = n["id"], n["name"], n.get("url", "")
@@ -5370,7 +5674,7 @@ def build_all_updates(trigger_check=False):
             ep = "/api/admin/update/check" if trigger_check else "/api/admin/update/status"
             method = "POST" if trigger_check else "GET"
             body = b"{}" if trigger_check else None
-            st_code, raw, _ = _http(url + ep, method=method, body=body, timeout=18 if trigger_check else 5)
+            st_code, raw, _ = _http(url + ep, method=method, body=body, timeout=18 if trigger_check else 1.8)
             if st_code == 404:
                 entry["supported"] = False
             elif st_code == 200:
@@ -5388,7 +5692,7 @@ def build_all_updates(trigger_check=False):
 
     ths = [threading.Thread(target=_collect, args=(i, n), daemon=True) for i, n in enumerate(nodes)]
     [th.start() for th in ths]
-    [th.join(20 if trigger_check else 6) for th in ths]
+    [th.join(20 if trigger_check else 2.2) for th in ths]
     return {"ok": True, "nodes": [x for x in out if x is not None]}
 
 
@@ -5526,13 +5830,40 @@ class Handler(BaseHTTPRequestHandler):
         mime = mime or _guess_static_mime(abs_path)
         self._serve_bytes(raw, mime, cache_ctrl=cache_ctrl, download_name=download_name)
 
+    def _asset_version_tag(self):
+        base_ver = re.sub(r"[^0-9A-Za-z._-]", "", _updater().current_version or "0.4.0") or "0.4.0"
+        max_mt = 0
+        cands = [UI_HTML_PATH, os.path.join(STATIC_DIR, "sw.js")]
+        app_dir = os.path.join(STATIC_DIR, "app")
+        try:
+            for fn in os.listdir(app_dir):
+                cands.append(os.path.join(app_dir, fn))
+        except OSError:
+            pass
+        for fp in cands:
+            try:
+                mt = int(os.stat(fp).st_mtime)
+                if mt > max_mt:
+                    max_mt = mt
+            except OSError:
+                pass
+        if not max_mt:
+            return base_ver
+        chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+        n = max_mt
+        sfx = []
+        while n or not sfx:
+            sfx.append(chars[n % 36])
+            n //= 36
+        return f"{base_ver}-{''.join(reversed(sfx))}"
+
     def _serve_versioned_text(self, abs_path, mime, cache_ctrl="no-cache"):
         if not abs_path or not os.path.isfile(abs_path):
             self._json({"ok": False, "error": "文件不存在"}, 404)
             return
         with open(abs_path, "r", encoding="utf-8") as f:
             txt = f.read()
-        ver = re.sub(r"[^0-9A-Za-z._-]", "", _updater().current_version or "0.4.0") or "0.4.0"
+        ver = self._asset_version_tag()
         txt = re.sub(r"(/static/app/[A-Za-z0-9_.-]+\.(?:css|js)\?v=)[0-9A-Za-z._-]+", rf"\g<1>{ver}", txt)
         txt = re.sub(r"(agent-bridge-shell-v)[0-9A-Za-z._-]+", rf"\g<1>{ver}", txt)
         self._serve_bytes(txt.encode("utf-8"), mime, cache_ctrl=cache_ctrl)
@@ -5995,8 +6326,7 @@ class Handler(BaseHTTPRequestHandler):
                         "messages": [],
                     })
                     return
-                meta = {r["id"]: r for r in collect(False)}
-                info = meta.get(cid, {})
+                info = _agy_single_session_meta(cid)
                 pr = _agy_prefs_get(cid)
                 after_idx = int(q["after_idx"][0]) if "after_idx" in q else None
                 bundle = read_transcript_bundle(cid, 10 ** 6 if after_idx is not None else limit, full=False)
@@ -6016,6 +6346,9 @@ class Handler(BaseHTTPRequestHandler):
                     "project": info.get("project", ""),
                     "mode": pr.get("mode") or "default",
                     "live": live,
+                    "lastMsgTs": info.get("lastMsgTs", 0),
+                    "lastProgressTs": info.get("lastProgressTs", 0),
+                    "progressSig": info.get("progressSig", ""),
                     "interruptedReason": (inter_info or {}).get("reason") or info.get("interruptedReason", ""),
                     "interruptedInfo": inter_info,
                     "liveSteps": live_steps,

@@ -21,7 +21,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/theme.css?v=3.6">
+  <link rel="stylesheet" href="/static/app/theme.css?v=3.8">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -33,7 +33,9 @@
         <svg class="dd-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
       </button>
       <div id="nodePop" class="dd-menu node-pop" role="menu"></div>
-      <span class="side-brand">Agent Bridge</span>
+      <span class="side-brand" title="Agent Bridge" aria-label="Agent Bridge">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L14.8 8.2L21 11L14.8 13.8L12 20L9.2 13.8L3 11L9.2 8.2L12 2Z"/></svg>
+      </span>
       <div class="side-top-acts">
         <button id="newChatBtn" type="button" class="icon-btn" title="新建对话" aria-label="新建对话" onclick="openNewChatModal()">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -64,19 +66,19 @@
     </div>
 
     <div class="agent-tabs" role="tablist" aria-label="选择客户端">
-      <button id="tab-agy" type="button" class="agent-tab active" role="tab" onclick="switchTab('agy')">
+      <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
         <span id="dot-agy" class="health-dot"></span>
-        <span class="tab-label">Antigravity</span>
+        <span class="tab-logo"><svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><path d="M12 2C12 7.52 16.48 12 22 12C16.48 12 12 16.48 12 22C12 16.48 7.52 12 2 12C7.52 12 12 7.52 12 2Z"/></svg></span>
         <span id="tunread-agy" class="tab-unread"></span>
       </button>
-      <button id="tab-codex" type="button" class="agent-tab" role="tab" onclick="switchTab('codex')">
+      <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
         <span id="dot-codex" class="health-dot"></span>
-        <span class="tab-label">Codex</span>
+        <span class="tab-logo"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(12,12)"><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(0)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(60)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(120)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(180)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(240)"/><rect x="-2.6" y="-9.4" width="5.2" height="10.4" rx="2.6" transform="rotate(300)"/></g></svg></span>
         <span id="tunread-codex" class="tab-unread"></span>
       </button>
-      <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" onclick="switchTab('workbuddy')">
+      <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
         <span id="dot-workbuddy" class="health-dot"></span>
-        <span class="tab-label">WorkBuddy</span>
+        <span class="tab-logo"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="4"/><polyline points="8 10 10.5 12.5 8 15"/><line x1="13" y1="15" x2="16.5" y2="15"/></svg></span>
         <span id="tunread-workbuddy" class="tab-unread"></span>
       </button>
     </div>
@@ -86,7 +88,9 @@
         <svg class="s-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         <input id="searchInput" type="search" placeholder="搜索会话标题或项目…" aria-label="搜索会话" oninput="onSearchInput()">
         <kbd id="searchKbd" class="search-kbd">/</kbd>
-        <button id="searchClear" type="button" class="search-clear" title="清除搜索" aria-label="清除搜索" onclick="clearSearch()">✕</button>
+        <button id="searchClear" type="button" class="search-clear" title="清除搜索" aria-label="清除搜索" onclick="clearSearch()">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
       <button id="archToggleBtn" type="button" class="arch-toggle-btn" title="显示已归档会话" aria-label="显示已归档会话" onclick="toggleArchivedFilter()">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5" rx="1"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
@@ -94,8 +98,8 @@
     </div>
 
     <div id="queueBar" class="side-pill-bar queue-bar" onclick="openQueueModal()">
-      <span>离线/弱网待重发队列</span>
-      <span><strong id="queueCnt">0</strong> 条 ▸</span>
+      <span class="dd-opt-row"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg><span>待重发</span></span>
+      <span class="dd-opt-row"><strong id="queueCnt">0</strong><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
     </div>
     <div id="mirrorBadge" class="side-pill-bar mirror-bar"></div>
     <div id="quotaBox" class="quota-box"></div>
@@ -144,7 +148,7 @@
             </button>
             <div>
               <h2 class="web-home-title">网页挂载</h2>
-              <div class="web-home-sub">任意节点可访问的本地 / 内网 / 公网网页，经 Tailscale 一站直达</div>
+              <div class="web-home-sub">跨节点本地 / 内网 / 公网网页直达</div>
             </div>
           </div>
           <div class="web-home-acts">
@@ -155,7 +159,9 @@
             <button id="webRefreshBtn" type="button" class="icon-btn" title="刷新网页挂载列表" aria-label="刷新" onclick="BridgeMounts.load(true)">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
             </button>
-            <button type="button" class="ab-btn-primary web-add-btn" onclick="BridgeMounts.openModal()">＋ 添加网页</button>
+            <button id="webAddBtn" type="button" class="icon-btn primary" title="添加网页挂载" aria-label="添加网页挂载" onclick="BridgeMounts.openModal()">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
           </div>
         </header>
         <div id="webNodeFilter" class="web-node-filter"></div>
@@ -165,9 +171,8 @@
       <div id="webViewerView" class="web-viewer">
         <header class="web-bar">
           <div class="web-bar-left">
-            <button type="button" class="web-bar-pill" title="返回书签页" onclick="BridgeMounts.showHome()">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
-              <span>书签</span>
+            <button type="button" class="icon-btn sm" title="返回网页挂载列表" aria-label="返回挂载列表" onclick="BridgeMounts.showHome()">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
             </button>
             <button type="button" class="icon-btn side-expand-btn desktop-only" title="展开侧边栏" aria-label="展开侧边栏" onclick="toggleSidebarCollapsed(false)">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><polyline points="13 9 16 12 13 15"/></svg>
@@ -247,7 +252,7 @@
       </div>
 
       <div id="goalBar" class="goal-bar">
-        <span>🎯</span>
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--accent);flex-shrink:0"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/></svg>
         <span id="goalObj" class="g-obj"></span>
         <span id="goalSt" class="g-st"></span>
         <span id="goalActs" class="goal-acts"></span>
@@ -278,7 +283,7 @@
               </button>
               <button id="compModeBtn" type="button" class="dd-trigger comp-mode-btn" style="display:none" title="切换运行模式" aria-label="切换运行模式" onclick="toggleModeMenu(event)">
                 <span id="compModeIcon" class="cm-ico"></span>
-                <span id="compModeLabel">执行</span>
+                <span id="compModeLabel" class="sr-only">执行</span>
                 <svg class="dd-chev" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
               </button>
             </div>
@@ -297,7 +302,7 @@
   <aside id="wsDrawer" class="ws-drawer">
     <div class="ws-head">
       <div class="ws-tabs">
-        <button type="button" class="ws-tab active" data-wtab="git" onclick="switchWsTab('git')">Git 变更</button>
+        <button type="button" class="ws-tab active" data-wtab="git" onclick="switchWsTab('git')">Git</button>
         <button type="button" class="ws-tab" data-wtab="files" onclick="switchWsTab('files')">文件</button>
         <button type="button" class="ws-tab" data-wtab="artifacts" onclick="switchWsTab('artifacts')">产物</button>
       </div>
@@ -349,8 +354,12 @@
 <div id="eventsModal" class="ab-modal" onclick="if(event.target===this)closeEventsModal()">
   <div class="ab-dialog wide">
     <div class="ab-dialog-head">
-      <span>事件总线 & HTTP Webhook 中心</span>
-      <button type="button" class="icon-btn" aria-label="关闭" onclick="closeEventsModal()">✕</button>
+      <span>事件与 Webhook</span>
+      <div class="ab-dialog-head-acts">
+        <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeEventsModal()">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
     </div>
     <div id="evModalTabs" class="ev-tabs"></div>
     <div id="evModalBody" class="ab-dialog-body"></div>
@@ -361,8 +370,12 @@
 <div id="cmdPalette" class="ab-modal" onclick="if(event.target===this)closeModal('cmdPalette')">
   <div class="ab-dialog">
     <div class="ab-dialog-head">
-      <span>命令面板 (Ctrl+K)</span>
-      <button type="button" class="icon-btn" onclick="closeModal('cmdPalette')">✕</button>
+      <span>命令面板</span>
+      <div class="ab-dialog-head-acts">
+        <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeModal('cmdPalette')">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
     </div>
     <div class="ab-dialog-body">
       <div class="ab-field">
@@ -377,8 +390,8 @@
 <div id="overviewModal" class="ab-modal" onclick="if(event.target===this)closeModal('overviewModal')">
   <div class="ab-dialog wide">
     <div class="ab-dialog-head">
-      <span>全局运行概览</span>
-      <div style="display:flex;gap:4px">
+      <span>全局概览</span>
+      <div class="ab-dialog-head-acts">
         <button type="button" class="icon-btn" title="刷新概览" aria-label="刷新概览" onclick="loadOverview()">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
         </button>
@@ -396,7 +409,11 @@
   <div class="ab-dialog">
     <div class="ab-dialog-head">
       <span>新建对话</span>
-      <button type="button" class="icon-btn" onclick="closeModal('newChatModal')">✕</button>
+      <div class="ab-dialog-head-acts">
+        <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeModal('newChatModal')">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
     </div>
     <div class="ab-dialog-body">
       <div class="ab-field">
@@ -418,13 +435,12 @@
       <div id="ncModeWrap" class="ab-field">
         <label for="ncMode">初始运行模式</label>
         <select id="ncMode">
-          <option value="default">⚡ 执行模式 (Default)</option>
-          <option value="plan">🧭 Plan 规划模式 (Plan First)</option>
+          <option value="default">执行模式（全权限）</option>
+          <option value="plan">Plan 规划模式</option>
         </select>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
-        <button type="button" class="ab-btn" onclick="closeModal('newChatModal')">取消</button>
-        <button id="ncSubmitBtn" type="button" class="ab-btn primary" onclick="submitNewChat()">创建并打开</button>
+        <button id="ncSubmitBtn" type="button" class="ab-btn primary" onclick="submitNewChat()">创建</button>
       </div>
     </div>
   </div>
@@ -434,8 +450,12 @@
 <div id="queueModal" class="ab-modal" onclick="if(event.target===this)closeModal('queueModal')">
   <div class="ab-dialog">
     <div class="ab-dialog-head">
-      <span>待发送队列管理</span>
-      <button type="button" class="icon-btn" onclick="closeModal('queueModal')">✕</button>
+      <span>待发队列</span>
+      <div class="ab-dialog-head-acts">
+        <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeModal('queueModal')">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
     </div>
     <div id="queueBody" class="ab-dialog-body"></div>
   </div>
@@ -446,7 +466,7 @@
   <div class="ab-dialog wide">
     <div class="ab-dialog-head">
       <span id="codeFullTitle">代码预览</span>
-      <div style="display:flex;gap:4px">
+      <div class="ab-dialog-head-acts">
         <button type="button" class="icon-btn" title="复制全部代码" aria-label="复制全部代码" onclick="copyFullCode()">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
         </button>
@@ -465,8 +485,12 @@
 <div id="webMountModal" class="ab-modal" onclick="if(event.target===this)closeModal('webMountModal')">
   <div class="ab-dialog">
     <div class="ab-dialog-head">
-      <span id="wmModalTitle">添加网页挂载</span>
-      <button type="button" class="icon-btn" onclick="closeModal('webMountModal')">✕</button>
+      <span id="wmModalTitle">网页挂载</span>
+      <div class="ab-dialog-head-acts">
+        <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeModal('webMountModal')">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
     </div>
     <div class="ab-dialog-body">
       <div class="ab-field">
@@ -475,9 +499,11 @@
       </div>
       <div class="ab-field">
         <label for="wmUrl">目标网页 URL</label>
-        <div style="display:flex;gap:8px;align-items:center">
-          <input id="wmUrl" type="url" style="flex:1" placeholder="http://127.0.0.1:8188 或 https://内网/公网地址">
-          <button id="wmTestBtn" type="button" class="ab-btn" onclick="BridgeMounts.testModalUrl()">测试连通</button>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input id="wmUrl" type="url" style="flex:1;min-width:0" placeholder="http://127.0.0.1:8188 或 https://内网/公网地址">
+          <button id="wmTestBtn" type="button" class="icon-btn" title="测试连通并提取标题" aria-label="测试连通" onclick="BridgeMounts.testModalUrl()">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          </button>
         </div>
         <div id="wmTestResult" class="wm-test-res"></div>
       </div>
@@ -502,8 +528,7 @@
         </div>
       </details>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
-        <button type="button" class="ab-btn" onclick="closeModal('webMountModal')">取消</button>
-        <button id="wmSaveBtn" type="button" class="ab-btn-primary" onclick="BridgeMounts.saveModal()">保存挂载</button>
+        <button id="wmSaveBtn" type="button" class="ab-btn-primary" onclick="BridgeMounts.saveModal()">保存</button>
       </div>
     </div>
   </div>
@@ -513,10 +538,14 @@
 <div id="updateModal" class="ab-modal" onclick="if(event.target===this)closeModal('updateModal')">
   <div class="ab-dialog wide">
     <div class="ab-dialog-head">
-      <span>版本检测与自动更新中心</span>
-      <div style="display:flex;gap:6px;align-items:center">
-        <button id="updCheckAllBtn" type="button" class="ab-btn" onclick="BridgeUpdater.checkAll()">检查更新</button>
-        <button type="button" class="icon-btn" aria-label="关闭" onclick="closeModal('updateModal')">✕</button>
+      <span>版本与更新</span>
+      <div class="ab-dialog-head-acts">
+        <button id="updCheckAllBtn" type="button" class="icon-btn" title="检查所有节点更新" aria-label="检查更新" onclick="BridgeUpdater.checkAll()">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        </button>
+        <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeModal('updateModal')">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
     </div>
     <div id="updateModalBody" class="ab-dialog-body"></div>
@@ -545,11 +574,11 @@
 <div id="toast" class="toast"></div>
 
 <script src="/static/marked.min.js"></script>
-<script src="/static/app/idb.js?v=3.6"></script>
-<script src="/static/app/cards.js?v=3.6"></script>
-<script src="/static/app/webhooks.js?v=3.6"></script>
-<script src="/static/app/mounts.js?v=3.6"></script>
-<script src="/static/app/updater.js?v=3.6"></script>
-<script src="/static/app/main.js?v=3.6"></script>
+<script src="/static/app/idb.js?v=3.8"></script>
+<script src="/static/app/cards.js?v=3.8"></script>
+<script src="/static/app/webhooks.js?v=3.8"></script>
+<script src="/static/app/mounts.js?v=3.8"></script>
+<script src="/static/app/updater.js?v=3.8"></script>
+<script src="/static/app/main.js?v=3.8"></script>
 </body>
 </html>

@@ -2,6 +2,12 @@
   'use strict';
 
   const MAX_LIVE_TABS = 6;
+  const ICO_GLOBE = '<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>';
+  const ICO_PLUS = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
+  const ICO_EXT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
+  const ICO_EDIT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+  const ICO_DEL = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+  const ICO_CLOSE_SM = '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
   const MONO_GRADIENTS = [
     ['#1a73e8', '#0b57d0'],
     ['#0f9d58', '#0b8043'],
@@ -183,11 +189,11 @@
       } else {
         host.innerHTML =
           `<div class="web-empty">` +
-          `<div class="web-empty-ico">🌐</div>` +
+          `<div class="web-empty-ico">${ICO_GLOBE}</div>` +
           `<div class="web-empty-title">还没有挂载任何网页</div>` +
           `<div class="web-empty-sub">添加本地开发服务（如 <code>http://127.0.0.1:8188</code>）、路由器/NAS 内网面板，或需经节点网络访问的公网页面，即可在任意 Tailscale 设备内嵌打开。</div>` +
           note +
-          `<button type="button" class="ab-btn-primary" onclick="BridgeMounts.openModal()">＋ 添加第一个网页</button>` +
+          `<button type="button" class="icon-btn lg primary" title="添加网页挂载" aria-label="添加网页挂载" onclick="BridgeMounts.openModal()">${ICO_PLUS}</button>` +
           `</div>`;
       }
       return;
@@ -226,9 +232,9 @@
           `<span class="web-card-mono" style="display:none;background:linear-gradient(135deg,${c1},${c2})">${letter}</span>` +
           `</div>` +
           `<div class="web-card-acts" onclick="event.stopPropagation()">` +
-          `<button type="button" class="icon-btn sm" title="新标签直连打开" aria-label="新标签直连" onclick="BridgeMounts.openCardExternal('${esc(node.id)}','${esc(mount.id)}')">↗</button>` +
-          `<button type="button" class="icon-btn sm" title="编辑" aria-label="编辑" onclick="BridgeMounts.openModal('${esc(node.id)}','${esc(mount.id)}')">✎</button>` +
-          `<button type="button" class="icon-btn sm danger" title="删除" aria-label="删除" onclick="BridgeMounts.removeMount('${esc(node.id)}','${esc(mount.id)}')">✕</button>` +
+          `<button type="button" class="icon-btn sm" title="新标签直连打开" aria-label="新标签直连" onclick="BridgeMounts.openCardExternal('${esc(node.id)}','${esc(mount.id)}')">${ICO_EXT}</button>` +
+          `<button type="button" class="icon-btn sm" title="编辑" aria-label="编辑" onclick="BridgeMounts.openModal('${esc(node.id)}','${esc(mount.id)}')">${ICO_EDIT}</button>` +
+          `<button type="button" class="icon-btn sm danger" title="删除" aria-label="删除" onclick="BridgeMounts.removeMount('${esc(node.id)}','${esc(mount.id)}')">${ICO_DEL}</button>` +
           `</div>` +
           `</div>` +
           `<div class="web-card-title">${esc(mount.name || mount.id)}${isLive ? '<span class="web-live-dot" title="标签页运行中"></span>' : ''}</div>` +
@@ -265,7 +271,7 @@
         return (
           `<div class="web-tab${on ? ' active' : ''}" onclick="BridgeMounts.activateTab('${esc(t.key)}')">` +
           `<span class="web-tab-lbl" title="${esc(nodePrefix + label)}">${esc(nodePrefix + label)}</span>` +
-          `<button type="button" class="web-tab-x" title="关闭标签" aria-label="关闭" onclick="event.stopPropagation();BridgeMounts.closeTab('${esc(t.key)}')">✕</button>` +
+          `<button type="button" class="web-tab-x" title="关闭标签" aria-label="关闭" onclick="event.stopPropagation();BridgeMounts.closeTab('${esc(t.key)}')">${ICO_CLOSE_SM}</button>` +
           `</div>`
         );
       }).join('');
@@ -506,7 +512,7 @@
     if (!url) { toast('请先输入目标网页 URL'); return; }
     const nid = (sel && sel.value) || 'local';
 
-    if (btn) { btn.disabled = true; btn.textContent = '探测中…'; }
+    if (btn) { btn.disabled = true; btn.classList.add('spinning'); }
     if (resEl) { resEl.className = 'wm-test-res'; resEl.textContent = '正在从目标节点发起连通性测试…'; }
 
     try {
@@ -525,7 +531,7 @@
         const titleDesc = j.title ? ` · 《${j.title}》` : '';
         if (resEl) {
           resEl.className = 'wm-test-res ok';
-          resEl.textContent = `✓ 可达 (HTTP ${j.status} · ${j.ms} ms${pxDesc}${titleDesc})`;
+          resEl.textContent = `可达 · HTTP ${j.status} · ${j.ms} ms${pxDesc}${titleDesc}`;
         }
         if (nameInp && !nameInp.value.trim() && j.title) {
           nameInp.value = j.title.slice(0, 60);
@@ -533,16 +539,16 @@
       } else {
         if (resEl) {
           resEl.className = 'wm-test-res bad';
-          resEl.textContent = `✗ 不可达：${(j && j.error) || '连接失败'}`;
+          resEl.textContent = `不可达：${(j && j.error) || '连接失败'}`;
         }
       }
     } catch (e) {
       if (resEl) {
         resEl.className = 'wm-test-res bad';
-        resEl.textContent = '✗ 测试请求异常';
+        resEl.textContent = '测试请求异常';
       }
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '测试连通'; }
+      if (btn) { btn.disabled = false; btn.classList.remove('spinning'); }
     }
   }
 
@@ -609,7 +615,7 @@
     } catch (e) {
       toast('保存请求异常');
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '保存挂载'; }
+      if (btn) { btn.disabled = false; btn.textContent = '保存'; }
     }
   }
 

@@ -2,6 +2,7 @@
   'use strict';
 
   const NOTIFY_KEY = 'ab_desktop_notify_v3';
+  const ICO_SPIN = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
   let evSource = null;
   let lastSeq = 0;
   let liveEvents = [];
@@ -90,9 +91,9 @@
     const bar = document.getElementById('evModalTabs');
     if (!bar) return;
     bar.innerHTML = [
-      ['stream', '📡 实时事件流'],
-      ['webhooks', '🔗 HTTP Webhook 注册与回调'],
-      ['docs', '📘 标准协议说明'],
+      ['stream', '事件流'],
+      ['webhooks', 'Webhook'],
+      ['docs', '协议'],
     ].map(([id, lbl]) => (
       `<button type="button" class="ev-tab${activeSubTab === id ? ' active' : ''}" data-evtab="${id}">${lbl}</button>`
     )).join('');
@@ -113,12 +114,12 @@
       : liveEvents.filter((e) => (e.type || '').startsWith(typeFilter));
 
     body.innerHTML =
-      `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px">` +
-      `<select id="evTypeFilter" class="ctl-select" style="max-width:220px">` +
-      `<option value="all"${typeFilter === 'all' ? ' selected' : ''}>全部客观事件 (*)</option>` +
-      `<option value="session.turn."${typeFilter === 'session.turn.' ? ' selected' : ''}>回合生命周期 (session.turn.*)</option>` +
-      `<option value="session.interaction."${typeFilter === 'session.interaction.' ? ' selected' : ''}>提问与计划 (session.interaction.*)</option>` +
-      `<option value="node."${typeFilter === 'node.' ? ' selected' : ''}>节点连接状态 (node.*)</option>` +
+      `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:nowrap;margin-bottom:12px">` +
+      `<select id="evTypeFilter" class="ctl-select" style="flex:1;min-width:0;max-width:240px">` +
+      `<option value="all"${typeFilter === 'all' ? ' selected' : ''}>全部事件</option>` +
+      `<option value="session.turn."${typeFilter === 'session.turn.' ? ' selected' : ''}>回合生命周期</option>` +
+      `<option value="session.interaction."${typeFilter === 'session.interaction.' ? ' selected' : ''}>交互确认</option>` +
+      `<option value="node."${typeFilter === 'node.' ? ' selected' : ''}>节点状态</option>` +
       `</select>` +
       `<div style="display:flex;gap:4px;align-items:center">` +
       `<button type="button" class="icon-btn${notifyOn ? ' active' : ''}" id="evDeskNotifBtn" title="${notifyOn ? '桌面通知已开启（点击关闭）' : '开启桌面通知'}" aria-label="桌面通知"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></button>` +
@@ -186,14 +187,14 @@
 
     body.innerHTML =
       `<details id="whCreateBox" style="margin-bottom:14px;padding:12px 14px;border-radius:16px;background:var(--bg-surface-2);border:1px solid var(--line)" ${hooks.length ? '' : 'open'}>` +
-      `<summary style="cursor:pointer;font-weight:700;font-size:13.5px">＋ 注册新的 HTTP Webhook 回调</summary>` +
+      `<summary style="cursor:pointer;font-weight:700;font-size:13.5px">注册 HTTP Webhook</summary>` +
       `<div style="margin-top:12px">` +
       `<div class="ab-field"><label>名称</label><input id="whName" placeholder="例如：企业机器人 / 自研调度服务"></div>` +
       `<div class="ab-field"><label>回调 URL (HTTP / HTTPS)</label><input id="whUrl" placeholder="https://example.com/hook"></div>` +
       `<div class="ab-field"><label>负载协议格式</label><select id="whMode">${modes.map((m) => `<option value="${esc(m)}">${esc(m === 'cloudevents' ? 'cloudevents (CloudEvents 1.0 标准 JSON · 推荐)' : m)}</option>`).join('')}</select></div>` +
       `<div class="ab-field"><label>订阅事件过滤</label><div id="whPresets" style="display:flex;flex-wrap:wrap;gap:8px;font-size:12.5px">${presets.map(([val, lbl], i) => `<label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" value="${esc(val)}" ${i === 0 ? 'checked' : ''}>${esc(lbl)}</label>`).join('')}</div></div>` +
       `<div class="ab-field"><label>HMAC-SHA256 签名密钥（可选，请求头 X-AgentBridge-Signature-256）</label><div style="display:flex;gap:6px;align-items:center"><input id="whSecret" style="flex:1;font-family:var(--font-mono)" placeholder="留空表示不签名"><button type="button" class="icon-btn" id="whGenSec" title="随机生成密钥" aria-label="随机生成密钥"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg></button></div></div>` +
-      `<button type="button" class="ab-btn-primary" id="whCreateBtn">保存回调</button>` +
+      `<button type="button" class="ab-btn-primary" id="whCreateBtn">保存</button>` +
       `</div></details>` +
       `<div id="whListWrap">${hooks.map((h) => {
         const st = h.stats || {};
@@ -247,8 +248,10 @@
 
     body.querySelectorAll('button[data-test]').forEach((b) => {
       b.onclick = async () => {
+        const origHtml = b.innerHTML;
         b.disabled = true;
-        b.textContent = '发送中…';
+        b.innerHTML = ICO_SPIN;
+        b.classList.add('spinning');
         try {
           const j = await fetch('/api/webhooks/test', {
             method: 'POST',
@@ -263,6 +266,12 @@
           renderWebhooksTab();
         } catch (e) {
           app().toast && app().toast('测试请求异常');
+        } finally {
+          if (b.isConnected) {
+            b.disabled = false;
+            b.classList.remove('spinning');
+            b.innerHTML = origHtml;
+          }
         }
       };
     });
