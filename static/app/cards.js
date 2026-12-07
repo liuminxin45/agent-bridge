@@ -96,15 +96,47 @@
     return card;
   }
 
-  function renderInterruptedCard(agent, sid, reason) {
+  function renderInterruptedCard(agent, sid, reason, info) {
     const a = app();
+    const meta = (info && typeof info === 'object') ? info : {};
+    const userStopped = Boolean(meta.userStopped);
+    const hasQueue = Boolean(meta.hasQueue);
+    const queueCount = Number(meta.queueCount || 0) || 0;
     const card = document.createElement('div');
-    card.className = 'ab-card ab-recover-card';
+    card.className = 'ab-card ab-recover-card' + (userStopped ? ' is-paused' : '');
+    const titleText = userStopped ? '已暂停生成' : '执行已中断';
+    const titleIcon = userStopped ? ui().icon('pause', { size: 15 }) : ICO_WARN;
+    const defaultReason = userStopped
+      ? (hasQueue
+        ? `当前已暂停生成与自动排队（还有 ${queueCount} 条待发送消息），可随时继续。`
+        : '已在当前位置保留已生成内容与输入草稿，可随时继续生成。')
+      : '连接或服务中断，可恢复继续。';
+    const continueBtn = ui().button({
+      icon: 'play',
+      iconSize: 13,
+      label: userStopped ? '继续生成' : '继续',
+      variant: 'primary',
+      title: userStopped ? '从当前进度继续生成' : '继续执行',
+      ariaLabel: '继续',
+      attrs: 'data-act="continue"',
+    });
+    const resumeQueueBtn = hasQueue
+      ? ui().button({
+        icon: 'queueAdd',
+        iconSize: 13,
+        label: '恢复队列',
+        variant: 'tonal',
+        title: '仅恢复自动发送排队消息',
+        ariaLabel: '恢复队列',
+        attrs: 'data-act="resume_queue"',
+      })
+      : '';
     card.innerHTML =
-      `<div class="ab-card-head"><span class="dd-opt-row">${ICO_WARN}<span>执行已中断</span></span></div>` +
-      `<div class="ab-err-detail">${esc(reason || '连接或服务中断，可恢复继续。')}</div>` +
+      `<div class="ab-card-head"><span class="dd-opt-row">${titleIcon}<span>${esc(titleText)}</span></span></div>` +
+      `<div class="ab-err-detail">${esc(reason || defaultReason)}</div>` +
       `<div class="ab-card-acts">` +
-      ui().iconButton({ icon: 'play', iconSize: 14, variant: 'primary', title: '继续执行', ariaLabel: '继续', attrs: 'data-act="continue"' }) +
+      continueBtn +
+      resumeQueueBtn +
       ui().iconButton({ icon: 'refresh', iconSize: 14, title: '重试', ariaLabel: '重试', attrs: 'data-act="retry"' }) +
       ui().iconButton({ icon: 'close', iconSize: 14, strokeWidth: 2.2, title: '忽略', ariaLabel: '忽略', attrs: 'data-act="dismiss"' }) +
       `</div>`;
@@ -120,7 +152,10 @@
             body: JSON.stringify({ agent, id: sid, action }),
           });
           if (j && j.ok) {
-            if (a.toast) a.toast(action === 'dismiss' ? '已忽略中断提示' : '已触发恢复指令');
+            const msg = action === 'dismiss'
+              ? '已忽略中断提示'
+              : (action === 'resume_queue' ? '已恢复队列自动发送' : '已触发恢复指令');
+            if (a.toast) a.toast(msg);
             if (action !== 'dismiss' && a.onRecoverStarted) a.onRecoverStarted(sid);
             if (a.reloadCurrent) a.reloadCurrent();
             if (a.loadList) a.loadList({ silent: true });

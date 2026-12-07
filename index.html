@@ -34,8 +34,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=6.5">
-  <link rel="stylesheet" href="/static/app/theme.css?v=6.5">
+  <link rel="stylesheet" href="/static/app/ui.css?v=6.6">
+  <link rel="stylesheet" href="/static/app/theme.css?v=6.6">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -51,7 +51,7 @@
         <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
           <span class="tab-logo">
             <svg id="qring-agy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/antigravity.svg?v=6.5" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/antigravity.svg?v=6.6" alt="" draggable="false">
             <span id="dot-agy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Antigravity</span>
@@ -59,7 +59,7 @@
         <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
           <span class="tab-logo">
             <svg id="qring-codex" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/codex.png?v=6.5" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/codex.png?v=6.6" alt="" draggable="false">
             <span id="dot-codex" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Codex</span>
@@ -67,7 +67,7 @@
         <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
           <span class="tab-logo">
             <svg id="qring-workbuddy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=6.5" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=6.6" alt="" draggable="false">
             <span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">WorkBuddy</span>
@@ -262,8 +262,15 @@
                 <span id="hdrEffortTag" class="hm-effort"></span>
                 <svg class="dd-chev" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
               </button>
+              <button id="steerBtn" type="button" class="comp-steer-btn" style="display:none" title="立即引导 AI（不中断当前上下文，Ctrl/Cmd+Shift+Enter）" aria-label="立即引导" onclick="onComposerSteerAction()">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+                <span>引导</span>
+              </button>
               <button id="sendBtn" type="button" class="send-btn" title="发送 (Enter)" aria-label="发送" onclick="onComposerPrimaryAction()">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+              </button>
+              <button id="stopRunBtn" type="button" class="send-btn is-stop comp-stop-aux" style="display:none" title="中断当前输出" aria-label="停止输出" onclick="stopConv()">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" stroke="none"><rect x="6.5" y="6.5" width="11" height="11" rx="2.5"/></svg>
               </button>
             </div>
           </div>
@@ -549,12 +556,12 @@
 <div id="toast" class="toast"></div>
 
 <script src="/static/marked.min.js" defer></script>
-<script src="/static/app/idb.js?v=6.5" defer></script>
-<script src="/static/app/ui.js?v=6.5" defer></script>
-<script src="/static/app/cards.js?v=6.5" defer></script>
-<script src="/static/app/webhooks.js?v=6.5" defer></script>
-<script src="/static/app/mounts.js?v=6.5" defer></script>
-<script src="/static/app/updater.js?v=6.5" defer></script>
-<script src="/static/app/main.js?v=6.5" defer></script>
+<script src="/static/app/idb.js?v=6.6" defer></script>
+<script src="/static/app/ui.js?v=6.6" defer></script>
+<script src="/static/app/cards.js?v=6.6" defer></script>
+<script src="/static/app/webhooks.js?v=6.6" defer></script>
+<script src="/static/app/mounts.js?v=6.6" defer></script>
+<script src="/static/app/updater.js?v=6.6" defer></script>
+<script src="/static/app/main.js?v=6.6" defer></script>
 </body>
 </html>

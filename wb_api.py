@@ -372,6 +372,21 @@ def stop(tid):
     return {'ok': True}
 
 
+def is_running(tid):
+    try:
+        st = status()
+        if st.get('state') != 'ready':
+            return False
+        res = client().call('conversationGet', [tid], timeout=8) or {}
+        info = res.get('info') or {}
+        if STATES.get(info.get('state')) == 'inProgress':
+            return True
+        rows = (res.get('history') or {}).get('requests', []) or []
+        return any(STATES.get(r.get('state')) == 'inProgress' for r in rows)
+    except Exception:
+        return False
+
+
 def pin(tid, pinned=True):
     require_ready()
     tid = str(tid or '').strip()

@@ -10,11 +10,12 @@ from .wal import atomic_json_save, safe_json_load
 
 
 class TurnQueueManager:
-    """Durable per-(agent, session_id) FIFO queue supporting drag reorder, edit, extract, and steer."""
+    """Durable per-(agent, session_id) FIFO queue supporting pause/resume, recall, drag reorder, edit, and steer."""
 
     def __init__(self, persist_path=""):
         self._lock = threading.RLock()
         self._queues = {}  # (agent, sid) -> list[dict]
+        self._paused = set()  # set of (agent, sid)
         self._persist_path = str(persist_path or "").strip()
         if self._persist_path:
             with self._lock:
@@ -28,7 +29,7 @@ class TurnQueueManager:
             if self._persist_path == p:
                 return
             self._persist_path = p
-            disk_queues = self._read_disk_queues()
+            disk_queues, disk_paused = self._read_disk_state()
             changed = False
             for k, arr in disk_queues.items():
                 cur = self._queues.setdefault(k, [])
@@ -38,15 +39,21 @@ class TurnQueueManager:
                         cur.append(it)
                         seen_ids.add(it.get("id"))
                         changed = True
+            for k in disk_paused:
+                if self._queues.get(k) and k not in self._paused:
+                    self._paused.add(k)
+                    changed = True
             if changed:
                 self._save_locked()
 
-    def _read_disk_queues(self):
+    def _read_disk_state(self):
         if not self._persist_path:
-            return {}
-        raw = safe_json_load(self._persist_path, {"queues": {}})
+            return {}, set()
+        raw = safe_json_load(self._persist_path, {"queues": {}, "paused": []})
         qmap = raw.get("queues") if isinstance(raw, dict) else {}
+        plist = raw.get("paused") if isinstance(raw, dict) else []
         out = {}
+        paused = set()
         if isinstance(qmap, dict):
             for k_str, arr in qmap.items():
                 if not isinstance(k_str, str) or ":" not in k_str or not isinstance(arr, list):
@@ -56,10 +63,17 @@ class TurnQueueManager:
                 clean = [copy.deepcopy(it) for it in arr if isinstance(it, dict) and it.get("id")]
                 if clean:
                     out[k] = clean
-        return out
+        if isinstance(plist, list):
+            for k_str in plist:
+                if isinstance(k_str, str) and ":" in k_str:
+                    ag, sid = k_str.split(":", 1)
+                    k = self._key(ag, sid)
+                    if out.get(k):
+                        paused.add(k)
+        return out, paused
 
     def _load_locked(self):
-        self._queues = self._read_disk_queues()
+        self._queues, self._paused = self._read_disk_state()
 
     def _save_locked(self):
         if not self._persist_path:
@@ -70,7 +84,12 @@ class TurnQueueManager:
                 for (ag, sid), items in self._queues.items()
                 if ag and sid and items
             }
-            atomic_json_save(self._persist_path, {"queues": serialized}, indent=1)
+            paused_list = sorted(
+                f"{ag}:{sid}"
+                for (ag, sid) in self._paused
+                if ag and sid and self._queues.get((ag, sid))
+            )
+            atomic_json_save(self._persist_path, {"queues": serialized, "paused": paused_list}, indent=1)
         except Exception:
             pass
 
@@ -79,17 +98,42 @@ class TurnQueueManager:
         return (str(agent or "").strip().lower(), str(sid or "").strip())
 
     @staticmethod
-    def to_public(item):
+    def _sanitize_att_metas(att_metas):
+        out = []
+        for m in (att_metas or ()):
+            if not isinstance(m, dict):
+                continue
+            out.append({
+                "id": str(m.get("id") or ""),
+                "name": str(m.get("name") or "file"),
+                "size": int(m.get("size") or 0),
+                "mime": str(m.get("mime") or ""),
+                "is_image": bool(m.get("is_image")),
+                "url": str(m.get("url") or (f"/api/attachments/{m.get('id')}" if m.get("id") else "")),
+            })
+        return out
+
+    @classmethod
+    def to_public(cls, item):
         if not isinstance(item, dict):
             return None
         atts = list(item.get("attachments") or [])
+        metas = cls._sanitize_att_metas(item.get("attMetas"))
+        text_val = str(item.get("text") or "")
+        raw_val = str(item.get("rawText") if item.get("rawText") is not None else text_val)
+        ctxs = copy.deepcopy(list(item.get("contexts") or []))
+        created_ms = int(item.get("createdAt") or 0)
         return {
             "id": str(item.get("id") or ""),
             "mid": str(item.get("mid") or ""),
-            "text": str(item.get("text") or ""),
+            "text": text_val,
+            "rawText": raw_val,
+            "contexts": ctxs,
             "attachments": atts,
-            "attCount": len(atts),
-            "createdAt": int(item.get("createdAt") or 0),
+            "attMetas": metas,
+            "attCount": max(len(atts), len(metas)),
+            "createdAt": created_ms,
+            "updatedAt": int(item.get("updatedAt") or created_ms),
         }
 
     def list_items(self, agent, sid):
@@ -97,12 +141,31 @@ class TurnQueueManager:
         with self._lock:
             return [self.to_public(it) for it in (self._queues.get(k) or ())]
 
-    def enqueue(self, agent, sid, *, text="", attachments=None, att_metas=None, mid="", prefs=None, front=False):
+    def is_paused(self, agent, sid):
+        k = self._key(agent, sid)
+        with self._lock:
+            return k in self._paused
+
+    def set_paused(self, agent, sid, paused):
+        k = self._key(agent, sid)
+        with self._lock:
+            if paused:
+                self._paused.add(k)
+            else:
+                self._paused.discard(k)
+            self._save_locked()
+            return k in self._paused
+
+    def enqueue(self, agent, sid, *, text="", raw_text=None, contexts=None, attachments=None, att_metas=None, mid="", prefs=None, front=False):
         k = self._key(agent, sid)
         clean_mid = str(mid or "").strip()
         atts = list(attachments or [])
-        metas = copy.deepcopy(list(att_metas or []))
+        metas = self._sanitize_att_metas(att_metas)
+        ctxs = copy.deepcopy(list(contexts or []))
         prefs_copy = copy.deepcopy(dict(prefs or {}))
+        text_str = str(text or "")
+        raw_str = str(raw_text if raw_text is not None else text_str)
+        now_ms = int(time.time() * 1000)
         with self._lock:
             q = self._queues.setdefault(k, [])
             if clean_mid:
@@ -116,11 +179,14 @@ class TurnQueueManager:
             item = {
                 "id": "q_" + uuid.uuid4().hex[:12],
                 "mid": clean_mid,
-                "text": str(text or ""),
+                "text": text_str,
+                "rawText": raw_str,
+                "contexts": ctxs,
                 "attachments": atts,
                 "attMetas": metas,
                 "prefs": prefs_copy,
-                "createdAt": int(time.time() * 1000),
+                "createdAt": now_ms,
+                "updatedAt": now_ms,
             }
             if front:
                 q.insert(0, item)
@@ -134,14 +200,44 @@ class TurnQueueManager:
         with self._lock:
             q = self._queues.get(k)
             if not q:
+                self._paused.discard(k)
                 return None, []
             item = copy.deepcopy(q.pop(0))
             if not q:
                 self._queues.pop(k, None)
+                self._paused.discard(k)
                 self._save_locked()
                 return item, []
             self._save_locked()
             return item, [self.to_public(it) for it in q]
+
+    def pop_next_if_unpaused(self, agent, sid):
+        k = self._key(agent, sid)
+        with self._lock:
+            if k in self._paused:
+                return None, [self.to_public(it) for it in (self._queues.get(k) or ())]
+            return self.pop_next(agent, sid)
+
+    def restore_front(self, agent, sid, raw_item):
+        if not isinstance(raw_item, dict):
+            return None, self.list_items(agent, sid)
+        k = self._key(agent, sid)
+        restored = copy.deepcopy(raw_item)
+        if not restored.get("id"):
+            restored["id"] = "q_" + uuid.uuid4().hex[:12]
+        if restored.get("rawText") is None:
+            restored["rawText"] = str(restored.get("text") or "")
+        restored.setdefault("contexts", [])
+        restored.setdefault("attachments", [])
+        restored["attMetas"] = self._sanitize_att_metas(restored.get("attMetas"))
+        restored.setdefault("createdAt", int(time.time() * 1000))
+        restored["updatedAt"] = int(time.time() * 1000)
+        with self._lock:
+            q = self._queues.setdefault(k, [])
+            q[:] = [it for it in q if it.get("id") != restored["id"]]
+            q.insert(0, restored)
+            self._save_locked()
+            return self.to_public(restored), [self.to_public(it) for it in q]
 
     def extract(self, agent, sid, item_id):
         k = self._key(agent, sid)
@@ -151,12 +247,14 @@ class TurnQueueManager:
         with self._lock:
             q = self._queues.get(k)
             if not q:
+                self._paused.discard(k)
                 return None, []
             for idx, it in enumerate(q):
                 if it.get("id") == target:
                     removed = copy.deepcopy(q.pop(idx))
                     if not q:
                         self._queues.pop(k, None)
+                        self._paused.discard(k)
                         self._save_locked()
                         return removed, []
                     self._save_locked()
@@ -185,23 +283,40 @@ class TurnQueueManager:
             self._save_locked()
             return [self.to_public(it) for it in new_q]
 
-    def update_text(self, agent, sid, item_id, text):
+    def update_item(self, agent, sid, item_id, *, text=None, raw_text=None, contexts=None, attachments=None, att_metas=None):
         k = self._key(agent, sid)
         target = str(item_id or "").strip()
         with self._lock:
             q = self._queues.get(k) or []
             for it in q:
                 if it.get("id") == target:
-                    it["text"] = str(text or "")
+                    if contexts is not None:
+                        it["contexts"] = copy.deepcopy(list(contexts))
+                    if text is not None:
+                        it["text"] = str(text)
+                    if raw_text is not None:
+                        it["rawText"] = str(raw_text)
+                    elif text is not None and not it.get("contexts"):
+                        it["rawText"] = str(text)
+                    if attachments is not None:
+                        it["attachments"] = list(attachments)
+                    if att_metas is not None:
+                        it["attMetas"] = self._sanitize_att_metas(att_metas)
+                    it["updatedAt"] = int(time.time() * 1000)
                     self._save_locked()
                     return self.to_public(it), [self.to_public(x) for x in q]
             return None, [self.to_public(x) for x in q]
 
+    def update_text(self, agent, sid, item_id, text):
+        return self.update_item(agent, sid, item_id, text=text)
+
     def clear(self, agent, sid):
         k = self._key(agent, sid)
         with self._lock:
-            if k in self._queues:
-                self._queues.pop(k, None)
+            changed = (k in self._queues) or (k in self._paused)
+            self._queues.pop(k, None)
+            self._paused.discard(k)
+            if changed:
                 self._save_locked()
         return []
 
@@ -212,13 +327,19 @@ class TurnQueueManager:
             return
         with self._lock:
             old_q = self._queues.pop(k_old, None)
+            was_paused = k_old in self._paused
+            self._paused.discard(k_old)
             if not old_q:
+                if was_paused:
+                    self._save_locked()
                 return
             dst = self._queues.setdefault(k_new, [])
             seen_ids = {it.get("id") for it in dst}
             for it in old_q:
                 if it.get("id") not in seen_ids:
                     dst.append(it)
+            if was_paused:
+                self._paused.add(k_new)
             self._save_locked()
 
 

@@ -120,6 +120,7 @@
         lastTurnPlanExplanation: payload.lastTurnPlanExplanation || '',
         pendingInteractions: payload.pendingInteractions || [],
         queuedMessages: Array.isArray(payload.queuedMessages) ? payload.queuedMessages : [],
+        queuePaused: Boolean(payload.queuePaused),
         goal: payload.goal || null,
         subagents: payload.subagents || [],
         interruptedReason: payload.interruptedReason || '',

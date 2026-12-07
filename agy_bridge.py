@@ -199,9 +199,17 @@ _ext_queue_lock = threading.Lock()
 _ext_queue_watchers = set()
 
 
+def _queue_state_dict(agent, sid):
+    return {
+        "queuedMessages": _turn_q().list_items(agent, sid),
+        "queuePaused": _turn_q().is_paused(agent, sid),
+    }
+
+
 def _emit_queue_state(agent, sid, ev_type="queue_updated", **extra):
     q_snap = _turn_q().list_items(agent, sid)
-    payload = {"type": ev_type, "queuedMessages": q_snap, **extra}
+    q_paused = _turn_q().is_paused(agent, sid)
+    payload = {"type": ev_type, "queuedMessages": q_snap, "queuePaused": q_paused, **extra}
     if agent == "codex":
         _codex_stream_emit(sid, payload)
     elif agent == "agy":
@@ -209,11 +217,57 @@ def _emit_queue_state(agent, sid, ev_type="queue_updated", **extra):
     return q_snap
 
 
+def _is_agent_busy(agent, sid):
+    ag = str(agent or "agy").strip().lower()
+    if ag == "agy":
+        return _agy_is_running(sid) or _agy_is_externally_running(sid)
+    if ag == "codex":
+        return _codex_is_running(sid) or bool(_codex_active_turn(sid))
+    if ag == "workbuddy":
+        try:
+            import wb_api
+            return bool(wb_api.is_running(sid))
+        except Exception:
+            return False
+    return False
+
+
+def _dispatch_queued_item(agent, sid, item, steer=False):
+    ag = str(agent or "agy").strip().lower()
+    text = item.get("text", "")
+    raw_text = item.get("rawText")
+    contexts = item.get("contexts") or []
+    atts = item.get("attachments") or []
+    mid = "" if steer else (item.get("mid", "") or "")
+    if ag == "agy":
+        res = agy_send(sid, text, attachments=atts, interrupt=bool(steer), mid=mid, raw_text=raw_text, contexts=contexts)
+    elif ag == "codex":
+        res = codex_send(sid, text, attachments=atts, steer=bool(steer), mid=mid, raw_text=raw_text, contexts=contexts)
+    elif ag == "workbuddy":
+        import wb_api
+        if steer:
+            try:
+                wb_api.stop(sid)
+                time.sleep(0.35)
+            except Exception:
+                pass
+        res = wb_api.send(sid, text, mid=mid or ("wb_" + uuid.uuid4().hex[:10]), attachments=atts)
+        if res.get("ok"):
+            _emit_bus_event("session.turn.started", subject=f"workbuddy:{sid}", agent="workbuddy", sessionId=sid)
+    else:
+        raise ValueError(f"未知 Agent 类型: {ag}")
+    if isinstance(res, dict) and res.get("ok") is False:
+        raise RuntimeError(res.get("error") or "发送排队消息失败")
+    _turn_clear_interrupted(ag, sid)
+    return res
+
+
 def _ensure_external_queue_watcher(agent, sid):
-    """Watch external desktop run for finish and auto-dispatch queued user messages in order."""
-    if agent != "agy":
+    """Watch external/async agent run for finish and auto-dispatch unpaused queued messages in order."""
+    ag = str(agent or "").strip().lower()
+    if ag not in ("agy", "codex", "workbuddy"):
         return
-    key = (agent, sid)
+    key = (ag, sid)
     with _ext_queue_lock:
         if key in _ext_queue_watchers:
             return
@@ -223,18 +277,22 @@ def _ensure_external_queue_watcher(agent, sid):
         try:
             idle_streak = 0
             while True:
-                if _agy_is_running(sid):
+                if (ag == "agy" and _agy_is_running(sid)) or (ag == "codex" and _codex_is_running(sid)):
                     return
-                if not _turn_q().list_items("agy", sid):
+                if not _turn_q().list_items(ag, sid) or _turn_q().is_paused(ag, sid):
                     return
-                if not _agy_is_externally_running(sid):
+                if not _is_agent_busy(ag, sid):
                     idle_streak += 1
                     if idle_streak >= 2:
-                        nxt, _ = _turn_q().pop_next("agy", sid)
-                        _emit_queue_state("agy", sid, "queue_updated")
+                        nxt, _ = _turn_q().pop_next_if_unpaused(ag, sid)
+                        _emit_queue_state(ag, sid, "queue_updated")
                         if nxt:
-                            _emit_queue_state("agy", sid, "queued_dispatched", item=_turn_q().to_public(nxt))
-                            agy_send(sid, nxt.get("text", ""), attachments=nxt.get("attachments") or [], mid=nxt.get("mid", ""))
+                            try:
+                                _dispatch_queued_item(ag, sid, nxt, steer=False)
+                                _emit_queue_state(ag, sid, "queued_dispatched", item=_turn_q().to_public(nxt))
+                            except Exception:
+                                _turn_q().restore_front(ag, sid, nxt)
+                                _emit_queue_state(ag, sid, "queue_updated")
                         return
                 else:
                     idle_streak = 0
@@ -1436,7 +1494,7 @@ def _turn_interrupted_info(agent, sid, last_progress_ms=0):
         return dict(ent)
 
 
-def _turn_mark_interrupted(agent, sid, reason, wal_rec=None, started_ms=0):
+def _turn_mark_interrupted(agent, sid, reason, wal_rec=None, started_ms=0, user_stopped=False):
     if not sid:
         return None
     now_ms = int(time.time() * 1000)
@@ -1452,6 +1510,7 @@ def _turn_mark_interrupted(agent, sid, reason, wal_rec=None, started_ms=0):
         "started_ms": int(started_ms or (wal_rec or {}).get("started_ms") or 0),
         "interrupted_ms": now_ms,
         "reason": str(reason or "因异常中断，未输出完整回复"),
+        "userStopped": bool(user_stopped),
     }
     if isinstance(wal_rec, dict):
         if wal_rec.get("text"):
@@ -1627,19 +1686,39 @@ def _reap_stale_turns_loop():
 
 
 def session_recover(agent, sid, action, prompt=""):
-    """处理中断会话的自愈操作：continue（接着完成）、retry（重发上次指令）、dismiss（清除提示）。"""
+    """处理中断/暂停会话的自愈操作：continue（接着完成）、resume_queue（继续排队）、retry（重发上次指令）、dismiss（清除提示）。"""
     agent = str(agent or "agy").strip().lower()
     sid = _draft_resolve_id(str(sid or "").strip())
     if not sid:
         raise ValueError("缺少会话 ID")
     act = str(action or "continue").strip().lower()
-    if act not in ("continue", "retry", "dismiss"):
+    if act not in ("continue", "retry", "dismiss", "resume_queue"):
         raise ValueError("不支持的恢复操作")
     info = _turn_interrupted_info(agent, sid) or {}
     if act == "dismiss":
         _turn_clear_interrupted(agent, sid)
         _wal.clear(agent, sid)
         return {"ok": True, "id": sid, "agent": agent, "action": "dismiss"}
+
+    if act == "resume_queue":
+        _turn_clear_interrupted(agent, sid)
+        _turn_q().set_paused(agent, sid, False)
+        if _is_agent_busy(agent, sid):
+            _emit_queue_state(agent, sid, "queue_updated")
+            return {"ok": True, "id": sid, "action": "resume_queue", "dispatched": False, **_queue_state_dict(agent, sid)}
+        nxt, _ = _turn_q().pop_next(agent, sid)
+        if not nxt:
+            _emit_queue_state(agent, sid, "queue_updated")
+            return {"ok": True, "id": sid, "action": "resume_queue", "dispatched": False, **_queue_state_dict(agent, sid)}
+        pub_nxt = _turn_q().to_public(nxt)
+        try:
+            res = _dispatch_queued_item(agent, sid, nxt, steer=False)
+        except Exception:
+            _turn_q().restore_front(agent, sid, nxt)
+            _emit_queue_state(agent, sid, "queue_updated")
+            raise
+        _emit_queue_state(agent, sid, "queued_dispatched", item=pub_nxt)
+        return {"ok": True, "id": res.get("id", sid), "action": "resume_queue", "dispatched": True, "item": pub_nxt, "result": res, **_queue_state_dict(agent, sid)}
 
     send_text = str(prompt or "").strip()
     if act == "continue" and not send_text:
@@ -1650,7 +1729,10 @@ def session_recover(agent, sid, action, prompt=""):
             active_step = next((str(x.get("step") or "") for x in p_steps if isinstance(x, dict) and x.get("status") == "in_progress"), "")
             plan_hint = f"（原计划已完成 {done_n}/{len(p_steps)} 步" + (f"，当前步骤：「{active_step}」" if active_step else "") + "）"
         partial = str(info.get("partialText") or "").strip()
-        if partial:
+        if info.get("userStopped"):
+            tail_part = f"，上次输出停在：「{partial[-180:].replace(chr(10), ' ')}」" if partial else ""
+            send_text = f"上一轮执行已手动暂停{plan_hint}{tail_part}。请检查当前上下文与工作区现状，不要重复已完成的操作，直接从断点继续完成剩余任务。"
+        elif partial:
             tail = partial[-180:].replace("\n", " ")
             send_text = f"上一轮回复因服务重启/连接中断停在：「{tail}」{plan_hint}。请检查上下文与工作区现状，不要重复已完成步骤，从断点继续完成剩余工作。"
         else:
@@ -2697,6 +2779,102 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
         except Exception as send_err:
             return False, f"{err_detail} (自动续接发送失败: {send_err})"
 
+    stop_recorded = False
+
+    def _record_user_stop_and_emit():
+        nonlocal stop_recorded
+        if stop_recorded:
+            return
+        stop_recorded = True
+        by_user = bool(state.get("cancel_by_user"))
+        w_snap = _snapshot_live_wal()
+        if by_user:
+            _turn_mark_interrupted(
+                "agy",
+                cid,
+                "已手动暂停当前回合，可随时继续或输入新指令",
+                wal_rec=w_snap,
+                started_ms=turn_started_ms,
+                user_stopped=True,
+            )
+        else:
+            _wal.clear("agy", cid)
+        with _agy_turns_lock:
+            if _agy_active_turns.get(cid) is state:
+                _agy_active_turns.pop(cid, None)
+        cur_res.update({"ok": True, "transport": "agy-acp", "interrupted": True, "userStopped": by_user})
+        _agy_stream_emit(cid, {"type": "done", "interrupted": True, "userStopped": by_user, **_queue_state_dict("agy", cid)})
+        cur_done_ev.set()
+
+    def _handoff_to_queued_item(first_item, steered=False):
+        nonlocal proc, stdin_lock, msg_q, stderr_lines, cur_prompt_id, cur_done_ev, cur_res, turn_started_ms, leg_started_ms, auto_resume_count, last_activity_ts
+        import attachments as att_mod
+        nxt = first_item
+        while nxt is not None:
+            next_blocks, next_metas = att_mod.build_agy_prompt_blocks(nxt.get("text", ""), nxt.get("attachments") or [])
+            if next_blocks:
+                break
+            nxt, _ = _turn_q().pop_next("agy", cid) if steered else _turn_q().pop_next_if_unpaused("agy", cid)
+        if nxt is None:
+            return False
+        if next_metas:
+            att_mod.record_msg_attachments(cid, nxt.get("text", ""), next_metas)
+        with _agy_turns_lock:
+            waiter = (state.get("waiters") or {}).pop(nxt["id"], None)
+        if waiter:
+            cur_done_ev, cur_res = waiter
+        else:
+            cur_done_ev = threading.Event()
+            cur_res = {}
+        pub_nxt = _turn_q().to_public(nxt)
+        _emit_queue_state("agy", cid, "queue_updated")
+        _agy_stream_emit(cid, {"type": "turn_handoff", "steered": bool(steered), "item": pub_nxt, **_queue_state_dict("agy", cid)})
+        turn_started_ms = int(time.time() * 1000)
+        leg_started_ms = turn_started_ms
+        auto_resume_count = 0
+        with _agy_stream_lock:
+            _agy_live_state[cid] = {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": turn_started_ms, "turnTs": turn_started_ms, "seq": 0}
+        _wal.clear("agy", cid)
+        _turn_clear_interrupted("agy", cid)
+        try:
+            if proc is None or proc.poll() is not None:
+                agy_exe_path = state.get("agy_exe") or resolve_agy_cli()
+                if not agy_exe_path:
+                    raise RuntimeError("未找到 agy CLI")
+                _agy_acp_close_proc(proc, stdin_lock)
+                new_proc, new_stdin_lock, new_msg_q, new_stderr, new_next_id, _ = _agy_acp_open_session(
+                    agy_exe_path,
+                    state["app_data_dir"],
+                    cid,
+                    state.get("cwd") or HOME,
+                    timeout=25,
+                    mode=state.get("mode", ""),
+                    prefs=state.get("prefs"),
+                    create_new=False,
+                )
+                with _agy_turns_lock:
+                    proc, stdin_lock, msg_q, stderr_lines = new_proc, new_stdin_lock, new_msg_q, new_stderr
+                    state["proc"] = new_proc
+                    state["stdin_lock"] = new_stdin_lock
+                    state["msg_q"] = new_msg_q
+                    state["stderr_lines"] = new_stderr
+                    state["next_id"] = new_next_id
+            cur_prompt_id = state["next_id"]
+            state["next_id"] += 1
+            _emit_bus_event("session.turn.started", subject=f"agy:{cid}", agent="agy", sessionId=cid, mode=state.get("mode", "default"))
+            _agy_acp_send_json(
+                proc, stdin_lock,
+                {"jsonrpc": "2.0", "id": cur_prompt_id, "method": "session/prompt",
+                 "params": {"sessionId": cid, "prompt": next_blocks}},
+            )
+            last_activity_ts = time.monotonic()
+            return True
+        except Exception as send_err:
+            _turn_q().restore_front("agy", cid, nxt)
+            _emit_queue_state("agy", cid, "queue_updated")
+            _fail_turn_interrupted(f"发送排队消息失败: {send_err}")
+            return False
+
     _emit_bus_event("session.turn.started", subject=f"agy:{cid}", agent="agy", sessionId=cid, mode=state.get("mode", "default"))
     try:
         while True:
@@ -2706,22 +2884,30 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                 now_mono = time.monotonic()
                 if state.get("cancel_sent"):
                     if not cancel_deadline:
-                        cancel_deadline = float(state.get("cancel_ts") or now_mono) + 10.0
+                        cancel_deadline = float(state.get("cancel_ts") or now_mono) + 8.0
                     if now_mono >= cancel_deadline:
-                        if not cur_done_ev.is_set():
-                            cur_res.update({"ok": True, "transport": "agy-acp", "interrupted": True})
-                            _agy_stream_emit(cid, {"type": "done", "interrupted": True})
+                        _record_user_stop_and_emit()
                         break
                 if proc.poll() is not None and msg_q.empty():
+                    if state.pop("steer_cancel", False) and not state.get("cancel_sent"):
+                        nxt_steer, _ = _turn_q().pop_next("agy", cid)
+                        if nxt_steer and _handoff_to_queued_item(nxt_steer, steered=True):
+                            continue
+                    if state.get("cancel_sent"):
+                        _record_user_stop_and_emit()
+                        break
                     if not cur_done_ev.is_set() and not state.get("cancel_sent"):
                         tail_chk = _agy_inspect_turn_tail(cid)
                         if tail_chk["complete"] and tail_chk["last_type"] != "EMPTY" and tail_chk["last_ts"] >= turn_started_ms - 2000:
                             cur_res.update({"ok": True, "transport": "agy-acp", "result": {}})
                             _wal.clear("agy", cid)
-                            _agy_stream_emit(cid, {"type": "done", "result": {}})
+                            cur_done_ev.set()
+                            nxt_unp, _ = _turn_q().pop_next_if_unpaused("agy", cid)
+                            if nxt_unp and _handoff_to_queued_item(nxt_unp, steered=False):
+                                continue
+                            _agy_stream_emit(cid, {"type": "done", "result": {}, **_queue_state_dict("agy", cid)})
                             _emit_bus_event("session.turn.completed", subject=f"agy:{cid}", agent="agy", sessionId=cid,
                                             durationMs=int(time.time() * 1000) - turn_started_ms)
-                            cur_done_ev.set()
                             break
                         tail = " | ".join(stderr_lines)
                         acp_err = _agy_recent_acp_error(stderr_lines, since_ms=leg_started_ms)
@@ -2737,15 +2923,25 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                 continue
             last_activity_ts = time.monotonic()
             if line is None:
+                if state.pop("steer_cancel", False) and not state.get("cancel_sent"):
+                    nxt_steer, _ = _turn_q().pop_next("agy", cid)
+                    if nxt_steer and _handoff_to_queued_item(nxt_steer, steered=True):
+                        continue
+                if state.get("cancel_sent"):
+                    _record_user_stop_and_emit()
+                    break
                 if not cur_done_ev.is_set() and not state.get("cancel_sent"):
                     tail_chk = _agy_inspect_turn_tail(cid)
                     if tail_chk["complete"] and tail_chk["last_type"] != "EMPTY" and tail_chk["last_ts"] >= turn_started_ms - 2000:
                         cur_res.update({"ok": True, "transport": "agy-acp", "result": {}})
                         _wal.clear("agy", cid)
-                        _agy_stream_emit(cid, {"type": "done", "result": {}})
+                        cur_done_ev.set()
+                        nxt_unp, _ = _turn_q().pop_next_if_unpaused("agy", cid)
+                        if nxt_unp and _handoff_to_queued_item(nxt_unp, steered=False):
+                            continue
+                        _agy_stream_emit(cid, {"type": "done", "result": {}, **_queue_state_dict("agy", cid)})
                         _emit_bus_event("session.turn.completed", subject=f"agy:{cid}", agent="agy", sessionId=cid,
                                         durationMs=int(time.time() * 1000) - turn_started_ms)
-                        cur_done_ev.set()
                         break
                     tail = " | ".join(stderr_lines)
                     acp_err = _agy_recent_acp_error(stderr_lines, since_ms=leg_started_ms)
@@ -2770,96 +2966,82 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
             if o.get("id") == cur_prompt_id:
                 accepted_ev.set()
                 was_steer_cancel = bool(state.pop("steer_cancel", False))
-                if "error" in o:
+                if state.get("cancel_sent"):
+                    _record_user_stop_and_emit()
+                    break
+                if "error" in o and not was_steer_cancel:
                     err = _agy_acp_err_text(o, "session/prompt 失败")
-                    if was_steer_cancel or state.get("cancel_sent"):
-                        cur_res.update({"ok": True, "transport": "agy-acp", "interrupted": True})
-                        _wal.clear("agy", cid)
-                    else:
-                        _fail_turn_interrupted(err)
-                else:
-                    premature = False
-                    err_detail = ""
-                    if not was_steer_cancel and not state.get("cancel_sent"):
+                    _fail_turn_interrupted(err)
+                    break
+
+                premature = False
+                err_detail = ""
+                if not was_steer_cancel and not state.get("cancel_sent"):
+                    with _agy_stream_lock:
+                        st_now = dict(_agy_live_state.get(cid) or {})
+                    has_final_live_text = bool((st_now.get("text") or "").strip() and not st_now.get("msg_boundary"))
+                    pr_now = st_now.get("planReview")
+                    has_pending_review = bool(isinstance(pr_now, dict) and pr_now.get("plan") and not pr_now.get("approved"))
+                    has_pending_ix = bool(_ix_mgr().list_pending(session_id=cid, agent="agy"))
+                    tail_chk = _agy_inspect_turn_tail(cid)
+                    if not (tail_chk["complete"] or has_final_live_text or has_pending_review or has_pending_ix):
+                        time.sleep(0.25)
                         with _agy_stream_lock:
                             st_now = dict(_agy_live_state.get(cid) or {})
                         has_final_live_text = bool((st_now.get("text") or "").strip() and not st_now.get("msg_boundary"))
-                        pr_now = st_now.get("planReview")
-                        has_pending_review = bool(isinstance(pr_now, dict) and pr_now.get("plan") and not pr_now.get("approved"))
-                        has_pending_ix = bool(_ix_mgr().list_pending(session_id=cid, agent="agy"))
                         tail_chk = _agy_inspect_turn_tail(cid)
-                        if not (tail_chk["complete"] or has_final_live_text or has_pending_review or has_pending_ix):
-                            time.sleep(0.25)
-                            with _agy_stream_lock:
-                                st_now = dict(_agy_live_state.get(cid) or {})
-                            has_final_live_text = bool((st_now.get("text") or "").strip() and not st_now.get("msg_boundary"))
-                            tail_chk = _agy_inspect_turn_tail(cid)
-                        if not (tail_chk["complete"] or has_final_live_text or has_pending_review or has_pending_ix):
-                            acp_err = _agy_recent_acp_error(stderr_lines, since_ms=leg_started_ms)
-                            err_detail = acp_err or f"模型流在工具步骤 ({tail_chk['last_type']}) 后意外中止"
-                            resumed, new_err = _try_auto_resume(err_detail, need_respawn=(proc.poll() is not None))
-                            if resumed:
-                                continue
-                            err_detail = new_err or err_detail
-                            premature = True
+                    if not (tail_chk["complete"] or has_final_live_text or has_pending_review or has_pending_ix):
+                        acp_err = _agy_recent_acp_error(stderr_lines, since_ms=leg_started_ms)
+                        err_detail = acp_err or f"模型流在工具步骤 ({tail_chk['last_type']}) 后意外中止"
+                        resumed, new_err = _try_auto_resume(err_detail, need_respawn=(proc.poll() is not None))
+                        if resumed:
+                            continue
+                        err_detail = new_err or err_detail
+                        premature = True
 
-                    if premature and not state.get("cancel_sent"):
-                        reason = f"模型执行中途异常中断（{err_detail[:160]}），已保留当前进度"
-                        _fail_turn_interrupted(reason)
-                        with _agy_turns_lock:
-                            if _agy_active_turns.get(cid) is state:
-                                _agy_active_turns.pop(cid, None)
-                        break
+                if premature and not state.get("cancel_sent"):
+                    reason = f"模型执行中途异常中断（{err_detail[:160]}），已保留当前进度"
+                    _fail_turn_interrupted(reason)
+                    with _agy_turns_lock:
+                        if _agy_active_turns.get(cid) is state:
+                            _agy_active_turns.pop(cid, None)
+                    break
 
-                    cur_res.update({"ok": True, "transport": "agy-acp", "result": o.get("result") or {}})
-                    _wal.clear("agy", cid)
-                    _agy_stream_emit(cid, {"type": "done", "result": cur_res["result"]})
-                    _emit_bus_event("session.turn.completed", subject=f"agy:{cid}", agent="agy", sessionId=cid,
-                                    durationMs=int(time.time() * 1000) - turn_started_ms)
+                cur_res.update({
+                    "ok": True,
+                    "transport": "agy-acp",
+                    "result": (o.get("result") or {}) if not was_steer_cancel else {},
+                    "interrupted": bool(was_steer_cancel),
+                })
                 cur_done_ev.set()
 
                 next_raw = None
                 with _agy_turns_lock:
                     if not state["cancel_sent"]:
-                        next_raw, _ = _turn_q().pop_next("agy", cid)
+                        next_raw, _ = _turn_q().pop_next("agy", cid) if was_steer_cancel else _turn_q().pop_next_if_unpaused("agy", cid)
                     if next_raw is None and _agy_active_turns.get(cid) is state:
                         _agy_active_turns.pop(cid, None)
                 if next_raw is None:
+                    _wal.clear("agy", cid)
+                    _agy_stream_emit(cid, {
+                        "type": "done",
+                        "result": cur_res.get("result") or {},
+                        "interrupted": bool(was_steer_cancel),
+                        **_queue_state_dict("agy", cid),
+                    })
+                    if not was_steer_cancel:
+                        _emit_bus_event("session.turn.completed", subject=f"agy:{cid}", agent="agy", sessionId=cid,
+                                        durationMs=int(time.time() * 1000) - turn_started_ms)
                     break
-                import attachments as att_mod
-                next_blocks, next_metas = att_mod.build_agy_prompt_blocks(next_raw.get("text", ""), next_raw.get("attachments") or [])
-                if not next_blocks:
-                    continue
-                if next_metas:
-                    att_mod.record_msg_attachments(cid, next_raw.get("text", ""), next_metas)
-                with _agy_turns_lock:
-                    waiter = (state.get("waiters") or {}).pop(next_raw["id"], None)
-                if waiter:
-                    cur_done_ev, cur_res = waiter
-                else:
-                    cur_done_ev = threading.Event()
-                    cur_res = {}
-                _emit_queue_state("agy", cid, "queue_updated")
-                _emit_queue_state("agy", cid, "queued_dispatched", item=_turn_q().to_public(next_raw))
-                turn_started_ms = int(time.time() * 1000)
-                leg_started_ms = turn_started_ms
-                auto_resume_count = 0
-                with _agy_stream_lock:
-                    _agy_live_state[cid] = {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": turn_started_ms, "turnTs": turn_started_ms, "seq": 0}
-                _wal.clear("agy", cid)
-                cur_prompt_id = state["next_id"]
-                state["next_id"] += 1
-                _emit_bus_event("session.turn.started", subject=f"agy:{cid}", agent="agy", sessionId=cid, mode=state.get("mode", "default"))
-                try:
-                    _agy_acp_send_json(
-                        proc, stdin_lock,
-                        {"jsonrpc": "2.0", "id": cur_prompt_id, "method": "session/prompt",
-                         "params": {"sessionId": cid, "prompt": next_blocks}},
-                    )
-                except Exception as e:
-                    _fail_turn_interrupted(f"发送排队消息失败: {e}")
+
+                if not _handoff_to_queued_item(next_raw, steered=was_steer_cancel):
+                    with _agy_turns_lock:
+                        if _agy_active_turns.get(cid) is state:
+                            _agy_active_turns.pop(cid, None)
                     break
     finally:
+        if state.get("cancel_sent") and not stop_recorded:
+            _record_user_stop_and_emit()
         with _agy_turns_lock:
             if _agy_active_turns.get(cid) is state:
                 _agy_active_turns.pop(cid, None)
@@ -2894,7 +3076,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
             pass
 
 
-def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=False, mid=""):
+def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=False, mid="", raw_text=None, contexts=None):
     """通过官方 Antigravity CLI (`agy acp`) 向指定会话发送消息（支持图片与文件附件）。"""
     import attachments as att_mod
     prompt_blocks, att_metas = att_mod.build_agy_prompt_blocks(content, attachments)
@@ -3000,8 +3182,10 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
                 "title": first_line or draft.get("title") or "新会话",
             })
             _draft_delete("agy", cid, replaced_by=real_cid)
+            _turn_q().transfer_session("agy", cid, real_cid)
             replaced_id = cid
             cid = real_cid
+            _turn_clear_interrupted("agy", cid)
             _emit_bus_event("session.created", subject=f"agy:{cid}", agent="agy", sessionId=cid, cwd=cwd)
             state, first_done_ev, first_res, accepted_ev, driver = _start_acp_prompt(
                 cid, app_dir, proc, stdin_lock, msg_q, stderr_lines, next_id, mode=prefs.get("mode", ""), cwd=cwd, prefs=prefs,
@@ -3024,8 +3208,9 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
                         existing = None
                         evicted_dead = True
                 if existing and not existing.get("cancel_sent"):
+                    _turn_clear_interrupted("agy", cid)
                     queued_pub_item, queued_list_snap = _turn_q().enqueue(
-                        "agy", cid, text=content, attachments=attachments, att_metas=att_metas, mid=mid, front=bool(interrupt),
+                        "agy", cid, text=content, raw_text=raw_text, contexts=contexts, attachments=attachments, att_metas=att_metas, mid=mid, front=bool(interrupt),
                     )
                     if wait:
                         queued_ev = threading.Event()
@@ -3048,7 +3233,7 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
                 _turn_mark_done("agy", cid)
             if queued_pub_item is None and (not interrupt) and (not wait) and _agy_is_externally_running(cid):
                 queued_pub_item, queued_list_snap = _turn_q().enqueue(
-                    "agy", cid, text=content, attachments=attachments, att_metas=att_metas, mid=mid, front=False,
+                    "agy", cid, text=content, raw_text=raw_text, contexts=contexts, attachments=attachments, att_metas=att_metas, mid=mid, front=False,
                 )
                 app_dir = _agy_app_data_dir(cid)
                 _emit_queue_state("agy", cid, "queue_updated")
@@ -3060,9 +3245,10 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
                     "app_data_dir": app_dir,
                     "queued": True,
                     "queueItem": queued_pub_item,
-                    "queuedMessages": queued_list_snap,
+                    **_queue_state_dict("agy", cid),
                 }
             if queued_pub_item is None:
+                _turn_clear_interrupted("agy", cid)
                 app_dir = _agy_app_data_dir(cid)
                 cwd = _agy_session_cwd(cid)
                 prefs = _agy_prefs_get(cid)
@@ -3106,6 +3292,7 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
                 "interrupted": steer_interrupted,
                 "queueItem": queued_pub_item,
                 "queuedMessages": q_snap_emit,
+                "queuePaused": _turn_q().is_paused("agy", cid),
                 **extra,
             }
         if not queued_ev.wait(timeout):
@@ -3130,7 +3317,7 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
 
 
 def agy_stop(cid):
-    """中断正在通过桥接 ACP 运行的 Antigravity 会话。"""
+    """中断正在通过桥接 ACP 运行的 Antigravity 会话（保留草稿及局部输出并自动暂停未发队列）。"""
     cid = _draft_resolve_id(cid)
     with _agy_turns_lock:
         state = _agy_active_turns.get(cid)
@@ -3147,8 +3334,12 @@ def agy_stop(cid):
                 "error": "该会话没有通过桥接运行的任务（若正在 Antigravity 桌面端运行，请在桌面客户端中停止）",
             }
         state["cancel_sent"] = True
+        state["cancel_by_user"] = True
         state["cancel_ts"] = time.monotonic()
         leftover = dict(state.pop("waiters", {}) or {})
+    if _turn_q().list_items("agy", cid):
+        _turn_q().set_paused("agy", cid, True)
+        _emit_queue_state("agy", cid, "queue_updated")
     for q_ev, q_res in leftover.values():
         if not q_ev.is_set():
             q_res.update({"ok": False, "error": "会话已中断"})
@@ -3167,14 +3358,15 @@ def agy_stop(cid):
                 _agy_acp_close_proc(state["proc"], state.get("stdin_lock"))
 
         threading.Thread(target=_force_close_if_hung, daemon=True).start()
-        return {"ok": True, "note": "已发送中断指令"}
+        return {"ok": True, "note": "已发送中断指令", **_queue_state_dict("agy", cid)}
     except Exception as e:
         with _agy_turns_lock:
             if _agy_active_turns.get(cid) is state:
                 _agy_active_turns.pop(cid, None)
         _agy_acp_close_proc(state["proc"], state.get("stdin_lock"))
         _turn_mark_done("agy", cid)
-        return {"ok": False, "error": f"发送中断指令失败: {e}"}
+        _turn_mark_interrupted("agy", cid, "已手动暂停当前回合，可随时继续或输入新指令", user_stopped=True)
+        return {"ok": True, "note": f"已终止进程 ({e})", **_queue_state_dict("agy", cid)}
 
 
 def agy_health(force=False):
@@ -5563,22 +5755,36 @@ def _codex_drive_turn(tid, state):
                 continue
             if "id" in o and "method" not in o:
                 requeued_pub = None
+                need_steer_interrupt = False
+                steer_turn_id = ""
+                steer_int_rid = 0
                 with _codex_turns_lock:
                     steer_item = (state.get("pending_steers") or {}).pop(o.get("id"), None)
                     if steer_item and "error" in o and not state.get("cancel_sent"):
                         if isinstance(steer_item, dict):
-                            _, requeued_pub = _turn_q().enqueue(
-                                "codex",
-                                tid,
-                                text=steer_item.get("text", ""),
-                                attachments=steer_item.get("attachments") or [],
-                                att_metas=steer_item.get("att_metas") or [],
-                                mid=steer_item.get("mid", ""),
-                                prefs=steer_item.get("prefs") or {},
-                                front=True,
-                            )
+                            _, requeued_pub = _turn_q().restore_front("codex", tid, steer_item)
+                            state["steer_cancel"] = True
+                            if state.get("turn_id"):
+                                state["next_id"] += 1
+                                steer_int_rid = state["next_id"]
+                                steer_turn_id = state["turn_id"]
+                                need_steer_interrupt = True
+                            else:
+                                state["interrupt_on_turn_started"] = True
                 if requeued_pub is not None:
-                    _codex_stream_emit(tid, {"type": "queue_updated", "queuedMessages": requeued_pub})
+                    _emit_queue_state("codex", tid, "queue_updated")
+                if need_steer_interrupt and steer_turn_id:
+                    try:
+                        with stdin_lock:
+                            proc.stdin.write(json.dumps({
+                                "jsonrpc": "2.0",
+                                "id": steer_int_rid,
+                                "method": "turn/interrupt",
+                                "params": {"threadId": tid, "turnId": steer_turn_id},
+                            }) + "\n")
+                            proc.stdin.flush()
+                    except Exception:
+                        pass
                 continue
             method = o.get("method", "")
             params = o.get("params") or {}
@@ -5588,10 +5794,29 @@ def _codex_drive_turn(tid, state):
                 turn_obj = params.get("turn") or {}
                 if turn_obj.get("id"):
                     state["turn_id"] = turn_obj["id"]
+                deferred_int_tid = ""
+                deferred_int_rid = 0
                 deferred_steer = None
                 with _codex_turns_lock:
-                    if state.pop("steer_on_turn_started", False) and state.get("turn_id") and not state.get("cancel_sent"):
+                    if (state.pop("interrupt_on_turn_started", False) or state.get("cancel_sent") or state.get("steer_cancel")) and state.get("turn_id"):
+                        state["next_id"] += 1
+                        deferred_int_rid = state["next_id"]
+                        deferred_int_tid = state["turn_id"]
+                    elif state.pop("steer_on_turn_started", False) and state.get("turn_id") and not state.get("cancel_sent"):
                         deferred_steer, _ = _turn_q().pop_next("codex", tid)
+                if deferred_int_tid:
+                    try:
+                        with stdin_lock:
+                            proc.stdin.write(json.dumps({
+                                "jsonrpc": "2.0",
+                                "id": deferred_int_rid,
+                                "method": "turn/interrupt",
+                                "params": {"threadId": tid, "turnId": deferred_int_tid},
+                            }) + "\n")
+                            proc.stdin.flush()
+                    except Exception:
+                        pass
+                    continue
                 if deferred_steer:
                     s_blocks, s_metas, _ = _codex_build_input_blocks(deferred_steer.get("text", ""), deferred_steer.get("attachments") or [])
                     if s_blocks:
@@ -5605,11 +5830,8 @@ def _codex_drive_turn(tid, state):
                             state["next_id"] += 1
                             steer_rid = state["next_id"]
                             state.setdefault("pending_steers", {})[steer_rid] = {
-                                "text": deferred_steer.get("text", ""),
-                                "attachments": deferred_steer.get("attachments") or [],
-                                "att_metas": s_metas,
-                                "prefs": deferred_steer.get("prefs") or {},
-                                "mid": deferred_steer.get("mid", ""),
+                                **copy.deepcopy(deferred_steer),
+                                "attMetas": s_metas or deferred_steer.get("attMetas") or [],
                             }
                             cur_turn_id = state["turn_id"]
                         try:
@@ -5625,50 +5847,66 @@ def _codex_drive_turn(tid, state):
                         except Exception:
                             with _codex_turns_lock:
                                 state.get("pending_steers", {}).pop(steer_rid, None)
-                            _turn_q().enqueue(
-                                "codex", tid,
-                                text=deferred_steer.get("text", ""),
-                                attachments=deferred_steer.get("attachments") or [],
-                                att_metas=s_metas,
-                                mid=deferred_steer.get("mid", ""),
-                                prefs=deferred_steer.get("prefs") or {},
-                                front=True,
-                            )
+                            _turn_q().restore_front("codex", tid, deferred_steer)
                             _emit_queue_state("codex", tid, "queue_updated")
             elif method == "turn/completed" or (method == "error" and not params.get("willRetry")):
-                is_err = method == "error" or ((params.get("turn") or {}).get("status") == "failed")
+                was_steer_cancel = bool(state.pop("steer_cancel", False))
+                by_user = bool(state.get("cancel_by_user"))
+                raw_err = (method == "error" or ((params.get("turn") or {}).get("status") == "failed"))
+                is_err = bool(raw_err and not was_steer_cancel and not state.get("cancel_sent"))
+                if state.get("cancel_sent"):
+                    if by_user:
+                        _turn_mark_interrupted("codex", tid, "已手动暂停当前回合，可随时继续或输入新指令", wal_rec=_snapshot_codex_wal(), started_ms=turn_started_ms, user_stopped=True)
+                        interrupted_recorded = True
+                    with _codex_turns_lock:
+                        if _codex_active_turns.get(tid) is state:
+                            _codex_active_turns.pop(tid, None)
+                    _codex_stream_emit(tid, {"type": "done", "interrupted": True, "userStopped": by_user, **_queue_state_dict("codex", tid)})
+                    break
                 if is_err:
                     err_info = params.get("error") or (params.get("turn") or {}).get("error") or {}
                     turn_error_msg = str(err_info.get("message") if isinstance(err_info, dict) else err_info or "Codex turn failed")[:300]
-                    if not state.get("cancel_sent"):
-                        _turn_mark_interrupted("codex", tid, turn_error_msg, wal_rec=_snapshot_codex_wal(), started_ms=turn_started_ms)
-                        interrupted_recorded = True
+                    _turn_mark_interrupted("codex", tid, turn_error_msg, wal_rec=_snapshot_codex_wal(), started_ms=turn_started_ms, user_stopped=False)
+                    interrupted_recorded = True
+                    with _codex_turns_lock:
+                        if _codex_active_turns.get(tid) is state:
+                            _codex_active_turns.pop(tid, None)
                     _codex_stream_emit(tid, {
                         "type": "error",
-                        "interrupted": not state.get("cancel_sent"),
+                        "interrupted": True,
                         "error": turn_error_msg,
                         "err": err_response(RuntimeError(turn_error_msg), agent="codex")["err"],
                     })
                     _emit_bus_event("session.turn.failed", subject=f"codex:{tid}", agent="codex", sessionId=tid, error=turn_error_msg)
-                else:
-                    turn_completed_clean = True
-                    _wal.clear("codex", tid)
-                    _codex_stream_emit(tid, {"type": "done"})
-                    _emit_bus_event("session.turn.completed", subject=f"codex:{tid}", agent="codex", sessionId=tid,
-                                    durationMs=int(time.time() * 1000) - turn_started_ms)
+                    break
 
                 next_raw = None
                 with _codex_turns_lock:
-                    if not state["cancel_sent"]:
-                        next_raw, _ = _turn_q().pop_next("codex", tid)
+                    next_raw, _ = _turn_q().pop_next("codex", tid) if was_steer_cancel else _turn_q().pop_next_if_unpaused("codex", tid)
                     if next_raw is None and _codex_active_turns.get(tid) is state:
                         _codex_active_turns.pop(tid, None)
                 _COLLECT_CACHE["ts"] = 0
                 if next_raw is None:
+                    turn_completed_clean = True
+                    _wal.clear("codex", tid)
+                    _codex_stream_emit(tid, {"type": "done", "interrupted": bool(was_steer_cancel), **_queue_state_dict("codex", tid)})
+                    if not was_steer_cancel:
+                        _emit_bus_event("session.turn.completed", subject=f"codex:{tid}", agent="codex", sessionId=tid,
+                                        durationMs=int(time.time() * 1000) - turn_started_ms)
                     break
-                next_blocks, next_metas, _ = _codex_build_input_blocks(next_raw.get("text", ""), next_raw.get("attachments") or [])
-                if not next_blocks:
-                    continue
+
+                next_blocks = []
+                next_metas = []
+                while next_raw is not None:
+                    next_blocks, next_metas, _ = _codex_build_input_blocks(next_raw.get("text", ""), next_raw.get("attachments") or [])
+                    if next_blocks:
+                        break
+                    next_raw, _ = _turn_q().pop_next("codex", tid) if was_steer_cancel else _turn_q().pop_next_if_unpaused("codex", tid)
+                if next_raw is None:
+                    turn_completed_clean = True
+                    _wal.clear("codex", tid)
+                    _codex_stream_emit(tid, {"type": "done", "interrupted": bool(was_steer_cancel), **_queue_state_dict("codex", tid)})
+                    break
                 if next_metas:
                     try:
                         import attachments as att_mod
@@ -5676,8 +5914,9 @@ def _codex_drive_turn(tid, state):
                     except Exception:
                         pass
                 next_prefs = dict(next_raw.get("prefs") or _codex_prefs_get(tid) or {})
+                pub_nxt = _turn_q().to_public(next_raw)
                 _emit_queue_state("codex", tid, "queue_updated")
-                _emit_queue_state("codex", tid, "queued_dispatched", item=_turn_q().to_public(next_raw))
+                _codex_stream_emit(tid, {"type": "turn_handoff", "steered": bool(was_steer_cancel), "item": pub_nxt, **_queue_state_dict("codex", tid)})
                 turn_completed_clean = False
                 interrupted_recorded = False
                 turn_error_msg = ""
@@ -5686,6 +5925,7 @@ def _codex_drive_turn(tid, state):
                 with _codex_stream_lock:
                     _codex_live_state[tid] = {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": turn_started_ms, "turnTs": turn_started_ms, "seq": 0}
                 _wal.clear("codex", tid)
+                _turn_clear_interrupted("codex", tid)
                 state["next_id"] += 1
                 rid = state["next_id"]
                 t_params = {
@@ -5708,20 +5948,33 @@ def _codex_drive_turn(tid, state):
                     state["turn_id"] = ""
                     state.setdefault("pending_steers", {}).clear()
                     _emit_bus_event("session.turn.started", subject=f"codex:{tid}", agent="codex", sessionId=tid)
-                except Exception:
+                except Exception as send_err:
+                    _turn_q().restore_front("codex", tid, next_raw)
+                    _emit_queue_state("codex", tid, "queue_updated")
+                    turn_error_msg = f"发送排队消息失败: {send_err}"
                     break
     finally:
         final_codex_snap = _snapshot_codex_wal()
+        unacked_steers = []
         with _codex_turns_lock:
+            if not state.get("cancel_sent"):
+                unacked_steers = list((state.get("pending_steers") or {}).values())
+            (state.get("pending_steers") or {}).clear()
             if _codex_active_turns.get(tid) is state:
                 _codex_active_turns.pop(tid, None)
             _codex_live_steps.pop(tid, None)
             _codex_live_ts.pop(tid, None)
+        for st_it in reversed(unacked_steers):
+            if isinstance(st_it, dict):
+                _turn_q().restore_front("codex", tid, st_it)
         with _codex_stream_lock:
             _codex_live_state.pop(tid, None)
         _ix_mgr().expire_session("codex", tid)
         _turn_mark_done("codex", tid)
-        if not turn_completed_clean and not state.get("cancel_sent"):
+        if state.get("cancel_by_user") and not interrupted_recorded:
+            _turn_mark_interrupted("codex", tid, "已手动暂停当前回合，可随时继续或输入新指令", wal_rec=final_codex_snap, started_ms=turn_started_ms, user_stopped=True)
+            _codex_stream_emit(tid, {"type": "done", "interrupted": True, "userStopped": True, **_queue_state_dict("codex", tid)})
+        elif not turn_completed_clean and not state.get("cancel_sent"):
             if not interrupted_recorded:
                 _turn_mark_interrupted("codex", tid, turn_error_msg or "Codex 进程提前结束，已保留执行进度", wal_rec=final_codex_snap, started_ms=turn_started_ms)
         else:
@@ -6101,7 +6354,7 @@ def codex_transcript(tid, limit=100, full=False):
         h.close()
 
 
-def codex_send(tid, content, attachments=None, steer=False, mid=""):
+def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=None, contexts=None):
     input_blocks, att_metas, augmented = _codex_build_input_blocks(content, attachments)
     if not input_blocks:
         raise RuntimeError("消息内容为空")
@@ -6121,8 +6374,10 @@ def codex_send(tid, content, attachments=None, steer=False, mid=""):
             first_line = raw_content.strip().splitlines()[0][:40] if raw_content.strip() else ""
             _codex_prefs_set(real_tid, {**prefs, "cwd": cwd, "title": first_line or draft.get("title") or "新会话"})
             _draft_delete("codex", tid, replaced_by=real_tid)
+            _turn_q().transfer_session("codex", tid, real_tid)
             replaced_id = tid
             tid = real_tid
+            _turn_clear_interrupted("codex", tid)
             _COLLECT_CACHE["ts"] = 0
             _emit_bus_event("session.created", subject=f"codex:{tid}", agent="codex", sessionId=tid, cwd=cwd)
             res = {"id": tid, "replaced_id": replaced_id, "turn": turn_id, "transport": transport, "accepted": True}
@@ -6134,14 +6389,17 @@ def codex_send(tid, content, attachments=None, steer=False, mid=""):
             with _codex_turns_lock:
                 existing = _codex_active_turns.get(tid)
                 if existing and not existing.get("cancel_sent"):
+                    _turn_clear_interrupted("codex", tid)
                     if steer:
                         if existing.get("turn_id"):
                             existing["next_id"] += 1
                             steer_rid = existing["next_id"]
                             steer_rec = {
                                 "text": raw_content,
+                                "rawText": str(raw_text if raw_text is not None else raw_content),
+                                "contexts": copy.deepcopy(list(contexts or [])),
                                 "attachments": list(attachments or []),
-                                "att_metas": att_metas,
+                                "attMetas": att_metas,
                                 "prefs": prefs,
                                 "mid": mid,
                             }
@@ -6165,15 +6423,16 @@ def codex_send(tid, content, attachments=None, steer=False, mid=""):
                                 existing["pending_steers"].pop(steer_rid, None)
                                 q_pub, q_snap = _turn_q().enqueue(
                                     "codex", tid,
-                                    text=raw_content, attachments=attachments, att_metas=att_metas, mid=mid, prefs=prefs, front=True,
+                                    text=raw_content, raw_text=raw_text, contexts=contexts, attachments=attachments, att_metas=att_metas, mid=mid, prefs=prefs, front=True,
                                 )
+                                existing["steer_cancel"] = True
                                 record_atts_now = False
                                 res = {"id": tid, "transport": transport, "queued": True, "queueItem": q_pub, "queuedMessages": q_snap}
                                 emit_ev = "queue_updated"
                         else:
                             q_pub, q_snap = _turn_q().enqueue(
                                 "codex", tid,
-                                text=raw_content, attachments=attachments, att_metas=att_metas, mid=mid, prefs=prefs, front=True,
+                                text=raw_content, raw_text=raw_text, contexts=contexts, attachments=attachments, att_metas=att_metas, mid=mid, prefs=prefs, front=True,
                             )
                             existing["steer_on_turn_started"] = True
                             record_atts_now = False
@@ -6182,7 +6441,7 @@ def codex_send(tid, content, attachments=None, steer=False, mid=""):
                     else:
                         q_pub, q_snap = _turn_q().enqueue(
                             "codex", tid,
-                            text=raw_content, attachments=attachments, att_metas=att_metas, mid=mid, prefs=prefs, front=False,
+                            text=raw_content, raw_text=raw_text, contexts=contexts, attachments=attachments, att_metas=att_metas, mid=mid, prefs=prefs, front=False,
                         )
                         record_atts_now = False
                         res = {"id": tid, "transport": transport, "queued": True, "queueItem": q_pub, "queuedMessages": q_snap}
@@ -6191,7 +6450,9 @@ def codex_send(tid, content, attachments=None, steer=False, mid=""):
                     existing = None
             if emit_ev:
                 res["queuedMessages"] = _emit_queue_state("codex", tid, emit_ev)
+                res["queuePaused"] = _turn_q().is_paused("codex", tid)
             if existing is None:
+                _turn_clear_interrupted("codex", tid)
                 cwd = prefs.get("cwd") or ""
                 if not cwd:
                     try:
@@ -6246,29 +6507,54 @@ def codex_create_session(cwd="", model="", effort="", mode=""):
 
 
 def codex_stop(tid):
-    """停止会话：优先中断桥接直连的 app-server 回合，否则临时 app-server RPC 中断；桌面持锁给出提示。"""
+    """停止 Codex 会话：支持转场窗口期延迟中断、自动暂停未发队列及僵尸进程兜底。"""
     tid = _draft_resolve_id(tid)
     with _codex_turns_lock:
         state = _codex_active_turns.get(tid)
         if state:
             state["cancel_sent"] = True
+            state["cancel_by_user"] = True
+            state["cancel_ts"] = time.monotonic()
             turn_id = state.get("turn_id") or ""
-            rid = state["next_id"] + 1
-            state["next_id"] = rid
-            if turn_id:
-                try:
-                    with state["stdin_lock"]:
-                        state["proc"].stdin.write(json.dumps({
-                            "jsonrpc": "2.0", "id": rid, "method": "turn/interrupt",
-                            "params": {"threadId": tid, "turnId": turn_id},
-                        }) + "\n")
-                        state["proc"].stdin.flush()
-                    return {"ok": True, "method": "bridge-rpc", "turn": turn_id, "note": "已发送中断"}
-                except Exception as e:
-                    return {"ok": False, "error": f"中断失败: {e}"}
+            state["next_id"] += 1
+            rid = state["next_id"]
+            if not turn_id:
+                state["interrupt_on_turn_started"] = True
+            proc = state.get("proc")
+            stdin_lock = state.get("stdin_lock")
+    if state:
+        if _turn_q().list_items("codex", tid):
+            _turn_q().set_paused("codex", tid, True)
+            _emit_queue_state("codex", tid, "queue_updated")
+
+        def _force_close_codex_if_hung():
+            time.sleep(5.0)
+            with _codex_turns_lock:
+                cur_st = _codex_active_turns.get(tid)
+            if cur_st is state and proc and proc.poll() is None:
+                _codex_close_proc(proc, stdin_lock)
+
+        threading.Thread(target=_force_close_codex_if_hung, daemon=True).start()
+        if not turn_id:
+            return {"ok": True, "method": "bridge-deferred", "note": "已发送中断", **_queue_state_dict("codex", tid)}
+        try:
+            with stdin_lock:
+                proc.stdin.write(json.dumps({
+                    "jsonrpc": "2.0", "id": rid, "method": "turn/interrupt",
+                    "params": {"threadId": tid, "turnId": turn_id},
+                }) + "\n")
+                proc.stdin.flush()
+            return {"ok": True, "method": "bridge-rpc", "turn": turn_id, "note": "已发送中断", **_queue_state_dict("codex", tid)}
+        except Exception as e:
+            _codex_close_proc(proc, stdin_lock)
+            _turn_mark_interrupted("codex", tid, "已手动暂停当前回合，可随时继续或输入新指令", user_stopped=True)
+            return {"ok": True, "note": f"已强制停止进程 ({e})", **_queue_state_dict("codex", tid)}
     try:
         r = codex_interrupt(tid)
-        return {"ok": True, "method": "rpc", **r}
+        if _turn_q().list_items("codex", tid):
+            _turn_q().set_paused("codex", tid, True)
+        _turn_mark_interrupted("codex", tid, "已手动暂停当前回合，可随时继续或输入新指令", user_stopped=True)
+        return {"ok": True, "method": "rpc", **r, **_queue_state_dict("codex", tid)}
     except Exception as e:
         msg = str(e)
         if "already has an active writer" in msg or "thread-writer-locks" in msg or "Access is denied" in msg or "thread not found" in msg:
@@ -8394,7 +8680,7 @@ class Handler(BaseHTTPRequestHandler):
                             "steps": bundle["liveSteps"],
                             "planSteps": bundle["livePlanSteps"],
                             "pendingInteractions": bundle["pendingInteractions"],
-                            "queuedMessages": _turn_q().list_items(agent, sid),
+                            **_queue_state_dict(agent, sid),
                         }
                         psig = json.dumps(ev_snap, ensure_ascii=False, sort_keys=True)
                         if psig != last_payload_sig:
@@ -8436,7 +8722,7 @@ class Handler(BaseHTTPRequestHandler):
                     "planSteps": snap_plan,
                     "planReview": (snap or {}).get("planReview"),
                     "pendingInteractions": _ix_mgr().list_pending(session_id=sid, agent=agent),
-                    "queuedMessages": _turn_q().list_items(agent, sid),
+                    **_queue_state_dict(agent, sid),
                 })
             elif not is_running_fn(sid):
                 _write_ev({"type": "idle"})
@@ -8904,7 +9190,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 ag = (q.get("agent", ["agy"])[0] or "agy").strip().lower()
                 sid = _draft_resolve_id(unquote(q.get("id", [""])[0]))
-                self._json({"ok": True, "queuedMessages": _turn_q().list_items(ag, sid)})
+                self._json({"ok": True, **_queue_state_dict(ag, sid)})
             except Exception as e:
                 self._err_json(e)
             return
@@ -9066,7 +9352,7 @@ class Handler(BaseHTTPRequestHandler):
                     "lastTurnPlanSteps": bundle.get("lastTurnPlanSteps") or [],
                     "lastTurnPlanExplanation": bundle.get("lastTurnPlanExplanation") or "",
                     "pendingInteractions": bundle["pendingInteractions"],
-                    "queuedMessages": _turn_q().list_items("agy", cid),
+                    **_queue_state_dict("agy", cid),
                     "subagents": info.get("subagents", []),
                     "goal": agy_goal(cid),
                     "totalCount": len(bundle["allMessages"]),
@@ -9146,6 +9432,10 @@ class Handler(BaseHTTPRequestHandler):
                     d["totalCount"] = total_cnt
                     d["delta"] = is_delta
                     d["messages"] = apply_brief(sliced, q) if (is_idx or "brief" in q) else sliced
+                    wb_inter = _turn_interrupted_info("workbuddy", tid) if d.get("live") not in ("inProgress", "running", "streaming", "pending") else None
+                    d["interruptedInfo"] = wb_inter
+                    d["interruptedReason"] = (wb_inter or {}).get("reason", "")
+                    d.update(_queue_state_dict("workbuddy", tid))
                 self._json(d)
             except Exception as e:
                 self._err_json(e, agent="workbuddy")
@@ -9228,7 +9518,7 @@ class Handler(BaseHTTPRequestHandler):
                 d["totalCount"] = len(all_msgs)
                 d["delta"] = is_delta
                 d["interruptedInfo"] = _turn_interrupted_info("codex", cid) if d.get("live") != "running" else None
-                d["queuedMessages"] = _turn_q().list_items("codex", cid)
+                d.update(_queue_state_dict("codex", cid))
                 d["ok"] = True
                 self._json(d)
             except Exception as e:
@@ -9591,13 +9881,39 @@ class Handler(BaseHTTPRequestHandler):
                 if op == "send":
                     tid, text = data.get("id", ""), data.get("content", "")
                     atts = data.get("attachments") or []
+                    mid_val = str(data.get("mid") or "")
+                    steer_flag = bool(data.get("steer") or data.get("interrupt"))
+                    raw_text_val = data.get("rawText") if "rawText" in data else None
+                    ctxs_val = data.get("contexts") if isinstance(data.get("contexts"), list) else None
                     if not tid or (not text and not atts):
                         self._err_json(ValueError("缺少 id 或 content"), agent="workbuddy")
                         return
-                    r = idempotent(data.get("mid", ""),
-                                   lambda: wb_api.send(tid, text, data.get("mid", ""), attachments=atts), agent="workbuddy")
-                    if r.get("ok"):
-                        _emit_bus_event("session.turn.started", subject=f"workbuddy:{tid}", agent="workbuddy", sessionId=tid)
+
+                    def _do_wb_send():
+                        _turn_clear_interrupted("workbuddy", tid)
+                        if wb_api.is_running(tid):
+                            if steer_flag:
+                                try:
+                                    wb_api.stop(tid)
+                                    time.sleep(0.35)
+                                except Exception:
+                                    pass
+                            else:
+                                import attachments as att_mod
+                                att_metas = [att_mod._compact_meta(m) for m, _ in att_mod._resolve_ids(atts)]
+                                q_pub, _ = _turn_q().enqueue(
+                                    "workbuddy", tid,
+                                    text=text, raw_text=raw_text_val, contexts=ctxs_val,
+                                    attachments=atts, att_metas=att_metas, mid=mid_val, front=False,
+                                )
+                                _ensure_external_queue_watcher("workbuddy", tid)
+                                return {"ok": True, "id": tid, "queued": True, "queueItem": q_pub, **_queue_state_dict("workbuddy", tid)}
+                        res = wb_api.send(tid, text, mid_val, attachments=atts)
+                        if res.get("ok"):
+                            _emit_bus_event("session.turn.started", subject=f"workbuddy:{tid}", agent="workbuddy", sessionId=tid)
+                        return {**res, "steered": bool(steer_flag and res.get("ok")), **_queue_state_dict("workbuddy", tid)}
+
+                    r = idempotent(mid_val, _do_wb_send, agent="workbuddy")
                     self._json(r)
                 elif op == "create":
                     r = wb_api.create(data.get("project", ""))
@@ -9607,7 +9923,13 @@ class Handler(BaseHTTPRequestHandler):
                 elif op == "read":
                     self._json(wb_api.mark_read(data.get("id", "")))
                 elif op == "stop":
-                    self._json(wb_api.stop(data.get("id", "")))
+                    tid = data.get("id", "")
+                    if tid and _turn_q().list_items("workbuddy", tid):
+                        _turn_q().set_paused("workbuddy", tid, True)
+                    r = wb_api.stop(tid)
+                    if r.get("ok") and tid:
+                        _turn_mark_interrupted("workbuddy", tid, "已手动暂停当前回合，可随时继续或输入新指令", user_stopped=True)
+                    self._json({**r, **(_queue_state_dict("workbuddy", tid) if tid else {})})
                 elif op == "status/refresh":
                     wb_api.reset_status_cache()
                     self._json(wb_api.status(force=True))
@@ -9642,7 +9964,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/queue":
             try:
                 ag = str(data.get("agent") or "agy").strip().lower()
-                if ag not in ("agy", "codex"):
+                if ag not in ("agy", "codex", "workbuddy"):
                     self._err_json(ValueError(f"不支持队列操作的 Agent: {ag}"))
                     return
                 sid = _draft_resolve_id(str(data.get("id") or "").strip())
@@ -9652,58 +9974,87 @@ class Handler(BaseHTTPRequestHandler):
                 action = str(data.get("action") or "").strip().lower()
                 if action == "reorder":
                     order = data.get("order") if isinstance(data.get("order"), list) else []
-                    q_snap = _turn_q().reorder(ag, sid, order)
+                    _turn_q().reorder(ag, sid, order)
                     _emit_queue_state(ag, sid, "queue_updated")
-                    self._json({"ok": True, "queuedMessages": q_snap})
+                    self._json({"ok": True, **_queue_state_dict(ag, sid)})
                 elif action == "remove":
                     item_id = str(data.get("itemId") or "").strip()
-                    _, q_snap = _turn_q().extract(ag, sid, item_id)
+                    _turn_q().extract(ag, sid, item_id)
                     _emit_queue_state(ag, sid, "queue_updated")
-                    self._json({"ok": True, "queuedMessages": q_snap})
-                elif action == "clear":
-                    q_snap = _turn_q().clear(ag, sid)
-                    _emit_queue_state(ag, sid, "queue_updated")
-                    self._json({"ok": True, "queuedMessages": q_snap})
-                elif action == "edit":
+                    self._json({"ok": True, **_queue_state_dict(ag, sid)})
+                elif action == "recall":
                     item_id = str(data.get("itemId") or "").strip()
-                    content = str(data.get("content") or "").strip()
-                    if not item_id or not content:
-                        self._err_json(ValueError("缺少 itemId 或 content"), agent=ag)
-                        return
-                    upd, q_snap = _turn_q().update_text(ag, sid, item_id, content)
-                    if not upd:
-                        self._err_json(ValueError("排队消息不存在"), agent=ag)
-                        return
-                    _emit_queue_state(ag, sid, "queue_updated")
-                    self._json({"ok": True, "item": upd, "queuedMessages": q_snap})
-                elif action == "steer":
-                    item_id = str(data.get("itemId") or "").strip()
-                    extracted, q_snap = _turn_q().extract(ag, sid, item_id)
+                    extracted, _ = _turn_q().extract(ag, sid, item_id)
                     if not extracted:
                         self._err_json(ValueError("排队消息已发送或不存在"), agent=ag)
                         return
                     _emit_queue_state(ag, sid, "queue_updated")
-                    if ag == "agy":
-                        s_res = agy_send(
-                            sid,
-                            extracted.get("text", ""),
-                            attachments=extracted.get("attachments") or [],
-                            interrupt=True,
-                            mid="",
-                        )
-                    else:
-                        s_res = codex_send(
-                            sid,
-                            extracted.get("text", ""),
-                            attachments=extracted.get("attachments") or [],
-                            steer=True,
-                            mid="",
-                        )
+                    self._json({"ok": True, "item": _turn_q().to_public(extracted), **_queue_state_dict(ag, sid)})
+                elif action == "clear":
+                    _turn_q().clear(ag, sid)
+                    _emit_queue_state(ag, sid, "queue_updated")
+                    self._json({"ok": True, **_queue_state_dict(ag, sid)})
+                elif action == "pause":
+                    _turn_q().set_paused(ag, sid, True)
+                    _emit_queue_state(ag, sid, "queue_updated")
+                    self._json({"ok": True, **_queue_state_dict(ag, sid)})
+                elif action == "resume":
+                    _turn_q().set_paused(ag, sid, False)
+                    if _is_agent_busy(ag, sid):
+                        _emit_queue_state(ag, sid, "queue_updated")
+                        if not ((ag == "agy" and _agy_is_running(sid)) or (ag == "codex" and _codex_is_running(sid))):
+                            _ensure_external_queue_watcher(ag, sid)
+                        self._json({"ok": True, "dispatched": False, **_queue_state_dict(ag, sid)})
+                        return
+                    nxt, _ = _turn_q().pop_next(ag, sid)
+                    if not nxt:
+                        _emit_queue_state(ag, sid, "queue_updated")
+                        self._json({"ok": True, "dispatched": False, **_queue_state_dict(ag, sid)})
+                        return
+                    pub_nxt = _turn_q().to_public(nxt)
+                    try:
+                        s_res = _dispatch_queued_item(ag, sid, nxt, steer=False)
+                    except Exception:
+                        _turn_q().restore_front(ag, sid, nxt)
+                        _turn_q().set_paused(ag, sid, True)
+                        _emit_queue_state(ag, sid, "queue_updated")
+                        raise
+                    _emit_queue_state(ag, sid, "queued_dispatched", item=pub_nxt)
+                    self._json({"ok": True, "dispatched": True, "item": pub_nxt, "sendResult": s_res, **_queue_state_dict(ag, sid)})
+                elif action == "edit":
+                    item_id = str(data.get("itemId") or "").strip()
+                    content = str(data.get("content") or "").strip()
+                    raw_text_val = data.get("rawText") if "rawText" in data else None
+                    ctxs_val = data.get("contexts") if isinstance(data.get("contexts"), list) else None
+                    if not item_id or (not content and not (raw_text_val and str(raw_text_val).strip())):
+                        self._err_json(ValueError("缺少 itemId 或 content"), agent=ag)
+                        return
+                    upd, _ = _turn_q().update_item(ag, sid, item_id, text=content, raw_text=raw_text_val, contexts=ctxs_val)
+                    if not upd:
+                        self._err_json(ValueError("排队消息不存在"), agent=ag)
+                        return
+                    _emit_queue_state(ag, sid, "queue_updated")
+                    self._json({"ok": True, "item": upd, **_queue_state_dict(ag, sid)})
+                elif action == "steer":
+                    item_id = str(data.get("itemId") or "").strip()
+                    extracted, _ = _turn_q().extract(ag, sid, item_id)
+                    if not extracted:
+                        self._err_json(ValueError("排队消息已发送或不存在"), agent=ag)
+                        return
+                    pub_ext = _turn_q().to_public(extracted)
+                    _emit_queue_state(ag, sid, "queue_updated")
+                    try:
+                        s_res = _dispatch_queued_item(ag, sid, extracted, steer=True)
+                    except Exception:
+                        _turn_q().restore_front(ag, sid, extracted)
+                        _emit_queue_state(ag, sid, "queue_updated")
+                        raise
                     self._json({
                         "ok": True,
                         "steered": bool(s_res.get("steered", True)),
-                        "queuedMessages": _turn_q().list_items(ag, sid),
+                        "item": pub_ext,
                         "sendResult": s_res,
+                        **_queue_state_dict(ag, sid),
                     })
                 else:
                     self._err_json(ValueError(f"未知队列操作: {action}"), agent=ag)
@@ -9727,26 +10078,34 @@ class Handler(BaseHTTPRequestHandler):
                         self._err_json(ValueError("缺少 id"), agent="codex")
                         return
                     r = codex_stop(tid)
-                    self._json({"ok": bool(r.get("ok")), "result": r, **({"error": r.get("error", ""), "err": err_response(RuntimeError(r["error"]), agent="codex")["err"]} if not r.get("ok") and r.get("error") else {})})
+                    self._json({
+                        "ok": bool(r.get("ok")),
+                        "result": r,
+                        **_queue_state_dict("codex", tid),
+                        **({"error": r.get("error", ""), "err": err_response(RuntimeError(r["error"]), agent="codex")["err"]} if not r.get("ok") and r.get("error") else {}),
+                    })
                     return
                 tid, text = data.get("id", ""), data.get("content", "")
                 atts = data.get("attachments") or []
                 mid_val = str(data.get("mid") or "")
                 steer_flag = bool(data.get("steer") or data.get("interrupt"))
+                raw_text_val = data.get("rawText") if "rawText" in data else None
+                ctxs_val = data.get("contexts") if isinstance(data.get("contexts"), list) else None
                 if not tid or (not text and not atts):
                     self._err_json(ValueError("缺少 id 或 content"), agent="codex")
                     return
 
                 def _do_codex_send():
-                    res = codex_send(tid, text, attachments=atts, steer=steer_flag, mid=mid_val)
+                    res = codex_send(tid, text, attachments=atts, steer=steer_flag, mid=mid_val, raw_text=raw_text_val, contexts=ctxs_val)
+                    real_id = res.get("id", tid)
                     return {
                         "ok": True,
-                        "id": res.get("id", tid),
+                        "id": real_id,
                         "replaced_id": res.get("replaced_id", ""),
                         "queued": bool(res.get("queued")),
                         "steered": bool(res.get("steered")),
                         "queueItem": res.get("queueItem"),
-                        "queuedMessages": res.get("queuedMessages") or _turn_q().list_items("codex", res.get("id", tid)),
+                        **_queue_state_dict("codex", real_id),
                         "result": res,
                     }
 
@@ -9842,7 +10201,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._err_json(ValueError("缺少 id"), agent="agy")
                     return
                 r = agy_stop(cid)
-                self._json({"ok": bool(r.get("ok")), "result": r, "error": r.get("error", "")})
+                self._json({"ok": bool(r.get("ok")), "result": r, "error": r.get("error", ""), **_queue_state_dict("agy", cid)})
             except Exception as e:
                 self._err_json(e, agent="agy")
             return
@@ -9854,9 +10213,11 @@ class Handler(BaseHTTPRequestHandler):
             atts = data.get("attachments") or []
             intr = bool(data.get("interrupt") or data.get("steer"))
             mid_val = str(data.get("mid") or "")
+            raw_text_val = data.get("rawText") if "rawText" in data else None
+            ctxs_val = data.get("contexts") if isinstance(data.get("contexts"), list) else None
 
             def _do_send():
-                return agy_send(cid, content, attachments=atts, interrupt=intr, mid=mid_val)
+                return agy_send(cid, content, attachments=atts, interrupt=intr, mid=mid_val, raw_text=raw_text_val, contexts=ctxs_val)
 
             if not cid or (not content and not atts):
                 self._err_json(ValueError("缺少 id 或 content"), agent="agy")
