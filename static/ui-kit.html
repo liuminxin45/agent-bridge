@@ -24,8 +24,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=5.9">
-  <link rel="stylesheet" href="/static/app/theme.css?v=5.9">
+  <link rel="stylesheet" href="/static/app/ui.css?v=6.0">
+  <link rel="stylesheet" href="/static/app/theme.css?v=6.0">
   <style>
     html, body {
       height: auto;
@@ -520,8 +520,8 @@
 
   <div id="toast" class="toast"></div>
 
-  <script src="/static/app/ui.js?v=5.9"></script>
-  <script src="/static/app/cards.js?v=5.9"></script>
+  <script src="/static/app/ui.js?v=6.0"></script>
+  <script src="/static/app/cards.js?v=6.0"></script>
   <script>
     (function () {
       'use strict';
@@ -664,7 +664,9 @@
           UI.menuItem({ variant: 'more', icon: 'sliders', label: '切换模型与深度', sub: 'Gemini 2.5 Pro' }) +
           UI.menuItem({ variant: 'more', icon: 'split', label: '开启分屏对照', className: 'uk-demo-hover' }) +
           UI.menuItem({ variant: 'more', icon: 'pin', label: '置顶此会话' }) +
-          UI.menuItem({ variant: 'more', icon: 'bell', label: '事件与 Webhook' });
+          UI.menuItem({ variant: 'more', icon: 'bell', label: '事件与 Webhook' }) +
+          UI.menuDivider() +
+          UI.menuItem({ variant: 'more', icon: 'trash', danger: true, label: '删除会话' });
 
         document.getElementById('ukMenuMode').innerHTML =
           UI.menuItem({ icon: 'exec', label: '执行', active: true, checkSlot: true }) +
@@ -746,7 +748,7 @@
         `<div class="ab-card-head"><span class="dd-opt-row">${UI.icon('warn', { size: 15, color: 'var(--warn)' })}<span>连接异常恢复卡片 (.ab-err-card)</span></span><span class="ab-err-code">RPC_TIMEOUT</span></div>` +
         `<div class="ab-err-detail">与本地 Agent 服务通信超时，可一键重试或切回本机节点。</div>` +
         `<div class="ab-card-acts">${UI.iconButton({ variant: 'primary', icon: 'refresh', iconSize: 14, title: '立即重试' })}${UI.iconButton({ icon: 'home', iconSize: 14, title: '切换至本机节点' })}</div></div>` +
-        `<div class="web-card"><div class="web-card-top"><div class="web-card-ico"><span class="web-card-mono" style="display:flex;background:linear-gradient(135deg,#1a73e8,#0b57d0)">C</span></div><div class="web-card-acts">${UI.iconButton({ size: 'sm', icon: 'external', iconSize: 14, title: '新标签直连' })}${UI.iconButton({ size: 'sm', icon: 'edit', iconSize: 14, title: '编辑' })}${UI.iconButton({ size: 'sm', variant: 'danger', icon: 'close', iconSize: 14, title: '删除' })}</div></div><div class="web-card-title">ComfyUI Studio<span class="web-live-dot" title="运行中"></span></div><div class="web-card-url">127.0.0.1:8188 · 直连</div><div class="web-card-foot"><span class="web-card-node">Home</span></div></div>`;
+        `<div class="web-card"><div class="web-card-ico"><span class="web-card-mono" style="display:flex;background:linear-gradient(135deg,#1a73e8,#0b57d0)">C</span></div><div class="web-card-body"><div class="web-card-title"><span class="web-card-name">ComfyUI Studio</span><span class="web-live-dot" title="标签页运行中"></span></div><div class="web-card-sub"><span class="web-card-node">Home</span><div class="web-card-url">127.0.0.1:8188</div></div></div><div class="web-card-acts" style="opacity:1">${UI.iconButton({ size: 'sm', icon: 'moreH', iconSize: 15, className: 'web-card-more', title: '更多操作' })}</div></div>`;
       const ukPlanCard = window.BridgeCards.renderPlanStepsCard(buildDemoPlanSteps(ukPlanDone), { live: true });
       if (ukPlanCard) document.getElementById('ukPlanSlot').appendChild(ukPlanCard);
       window.ukAdvancePlanDemo = function () {

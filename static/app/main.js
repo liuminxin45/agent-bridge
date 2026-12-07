@@ -4780,6 +4780,7 @@
     ['nodeSel', 'sideMoreBtn', 'attBtn', 'compModeBtn', 'hdrModelBtn', 'moreBtn'].forEach((id) => {
       document.getElementById(id)?.classList.remove('open');
     });
+    if (window.BridgeMounts && BridgeMounts.closeMenus) BridgeMounts.closeMenus();
   };
   window.pickAttachment = function (kind) {
     closePopMenus();
@@ -6398,6 +6399,9 @@
       if (!t.closest('#chatMorePop') && !t.closest('#moreBtn')) {
         document.getElementById('chatMorePop')?.classList.remove('on');
         document.getElementById('moreBtn')?.classList.remove('open');
+      }
+      if (!t.closest('#webHomeMorePop') && !t.closest('#webHomeMoreBtn') && !t.closest('#webViewerMorePop') && !t.closest('#webViewerMoreBtn') && !t.closest('#webCardMorePop') && !t.closest('.web-card-more')) {
+        if (window.BridgeMounts && BridgeMounts.closeMenus) BridgeMounts.closeMenus();
       }
     });
 

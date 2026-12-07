@@ -18,10 +18,12 @@
   let loading = false;
   let filterNode = 'all';
   let searchQ = '';
+  let searchOpen = false;
   let activeTabKey = '';
   let viewMode = 'home'; // 'home' | 'viewer'
   let editingTarget = null; // { nodeId, mount } | null
   let isFullscreen = false;
+  let activeCardMenuBtn = null;
   const openTabs = new Map(); // `${nodeId}:${mountId}` -> tabObj
 
   function app() { return window.BridgeApp || {}; }
@@ -104,6 +106,80 @@
     return n.mounts.find((m) => m.id === mountId) || null;
   }
 
+  function closeMenus() {
+    ['webHomeMorePop', 'webViewerMorePop', 'webCardMorePop'].forEach((id) => {
+      document.getElementById(id)?.classList.remove('on');
+    });
+    ['webHomeMoreBtn', 'webViewerMoreBtn'].forEach((id) => {
+      document.getElementById(id)?.classList.remove('open');
+    });
+    if (activeCardMenuBtn) {
+      activeCardMenuBtn.closest('.web-card-acts')?.classList.remove('open');
+      activeCardMenuBtn = null;
+    }
+  }
+
+  function syncSearchUI() {
+    const wrap = document.getElementById('webSearchWrap');
+    const btn = document.getElementById('webSearchBtn');
+    const head = document.getElementById('webHomeHead');
+    if (wrap) wrap.classList.toggle('open', searchOpen);
+    if (btn) btn.style.display = searchOpen ? 'none' : '';
+    if (head) head.classList.toggle('search-open', searchOpen);
+  }
+
+  function openSearch() {
+    closeMenus();
+    searchOpen = true;
+    syncSearchUI();
+    const inp = document.getElementById('webSearchInput');
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+  }
+
+  function clearOrCloseSearch() {
+    const inp = document.getElementById('webSearchInput');
+    if (inp && inp.value.trim()) {
+      inp.value = '';
+      searchQ = '';
+      renderGrid();
+      inp.focus();
+      return;
+    }
+    if (inp) inp.value = '';
+    searchQ = '';
+    searchOpen = false;
+    syncSearchUI();
+    renderGrid();
+  }
+
+  function onSearchBlur() {
+    const inp = document.getElementById('webSearchInput');
+    if (!searchOpen || (inp && inp.value.trim())) return;
+    setTimeout(() => {
+      const el = document.getElementById('webSearchInput');
+      if (searchOpen && !searchQ && (!el || (!el.value.trim() && document.activeElement !== el))) {
+        searchOpen = false;
+        syncSearchUI();
+      }
+    }, 120);
+  }
+
+  function onSearchKey(ev) {
+    if (!ev || ev.key !== 'Escape') return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const inp = document.getElementById('webSearchInput');
+    if (inp) inp.value = '';
+    searchQ = '';
+    searchOpen = false;
+    syncSearchUI();
+    renderGrid();
+    if (inp) inp.blur();
+  }
+
   function syncViews() {
     const home = document.getElementById('webHomeView');
     const viewer = document.getElementById('webViewerView');
@@ -112,7 +188,12 @@
     if (viewer) viewer.style.display = viewMode === 'viewer' ? 'flex' : 'none';
     if (pane) pane.classList.toggle('fullscreen', isFullscreen && viewMode === 'viewer');
     const fsBtn = document.getElementById('webFsBtn');
-    if (fsBtn) fsBtn.classList.toggle('active', isFullscreen);
+    if (fsBtn) {
+      fsBtn.classList.toggle('active', isFullscreen);
+      fsBtn.title = isFullscreen ? '退出全屏 (Esc)' : '全屏专注';
+      fsBtn.setAttribute('aria-label', fsBtn.title);
+      if (ui().icon) fsBtn.innerHTML = ui().icon(isFullscreen ? 'minimize' : 'fullscreen', { size: 15 });
+    }
   }
 
   function renderNodeFilter() {
@@ -212,26 +293,29 @@
           ? `<span class="web-card-node">${esc(node.name || node.id)}</span>`
           : '';
         const flags = [];
-        if (mount.useSystemProxy) flags.push('系统代理');
         if (!mount.proxyExternal) flags.push('仅站内');
         const subMeta = [hostSummary(mount.url), ...flags].filter(Boolean).join(' · ');
+        const moreBtn = ui().iconButton({
+          size: 'sm',
+          icon: 'moreH',
+          iconSize: 15,
+          className: 'web-card-more',
+          title: '更多操作',
+          ariaLabel: '应用操作',
+          onclick: `BridgeMounts.toggleCardMenu(event,'${esc(node.id)}','${esc(mount.id)}')`,
+        });
 
         return (
-          `<div class="web-card${isLive ? ' is-open' : ''}" role="button" tabindex="0" onclick="BridgeMounts.openTab('${esc(node.id)}','${esc(mount.id)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();BridgeMounts.openTab('${esc(node.id)}','${esc(mount.id)}');}">` +
-          `<div class="web-card-top">` +
+          `<div class="web-card${isLive ? ' is-open' : ''}" role="button" tabindex="0" onclick="BridgeMounts.openTab('${esc(node.id)}','${esc(mount.id)}')" oncontextmenu="BridgeMounts.openCardMenuAt(event,'${esc(node.id)}','${esc(mount.id)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();BridgeMounts.openTab('${esc(node.id)}','${esc(mount.id)}');}">` +
           `<div class="web-card-ico">` +
           `<img src="${esc(fav)}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">` +
           `<span class="web-card-mono" style="display:none;background:linear-gradient(135deg,${c1},${c2})">${letter}</span>` +
           `</div>` +
-          `<div class="web-card-acts" onclick="event.stopPropagation()">` +
-          ui().iconButton({ size: 'sm', icon: 'external', iconSize: 14, title: '新标签直连打开', ariaLabel: '新标签直连', onclick: `BridgeMounts.openCardExternal('${esc(node.id)}','${esc(mount.id)}')` }) +
-          ui().iconButton({ size: 'sm', icon: 'edit', iconSize: 14, title: '编辑', ariaLabel: '编辑', onclick: `BridgeMounts.openModal('${esc(node.id)}','${esc(mount.id)}')` }) +
-          ui().iconButton({ size: 'sm', variant: 'danger', icon: 'close', iconSize: 14, strokeWidth: 2.2, title: '删除', ariaLabel: '删除', onclick: `BridgeMounts.removeMount('${esc(node.id)}','${esc(mount.id)}')` }) +
+          `<div class="web-card-body">` +
+          `<div class="web-card-title"><span class="web-card-name">${esc(mount.name || mount.id)}</span>${isLive ? '<span class="web-live-dot" title="标签页运行中"></span>' : ''}</div>` +
+          `<div class="web-card-sub">${nodeChip}<div class="web-card-url" title="${esc(mount.url)}">${esc(subMeta)}</div></div>` +
           `</div>` +
-          `</div>` +
-          `<div class="web-card-title">${esc(mount.name || mount.id)}${isLive ? '<span class="web-live-dot" title="标签页运行中"></span>' : ''}</div>` +
-          `<div class="web-card-url" title="${esc(mount.url)}">${esc(subMeta)}</div>` +
-          (nodeChip ? `<div class="web-card-foot">${nodeChip}</div>` : '') +
+          `<div class="web-card-acts" onclick="event.stopPropagation()">${moreBtn}</div>` +
           `</div>`
         );
       }).join('');
@@ -253,33 +337,272 @@
 
   function renderViewerBar() {
     const strip = document.getElementById('webTabStrip');
-    const pathBadge = document.getElementById('webPathBadge');
     if (strip) {
       const items = Array.from(openTabs.values());
       strip.innerHTML = items.map((t) => {
         const on = t.key === activeTabKey;
         const label = t.liveTitle || t.mount.name || t.mount.id;
         const nodePrefix = nodesData.length > 1 ? `${t.nodeName} · ` : '';
+        const fav = `${embedPrefix(t.nodeId, t.mount.id)}/favicon.ico`;
+        const letter = esc((t.mount.name || t.mount.id || '?').trim().charAt(0).toUpperCase());
+        const [c1, c2] = monoColors(t.mount.id + (t.mount.name || ''));
         return (
-          `<div class="web-tab${on ? ' active' : ''}" onclick="BridgeMounts.activateTab('${esc(t.key)}')">` +
+          `<div class="web-tab${on ? ' active' : ''}" onclick="BridgeMounts.activateTab('${esc(t.key)}')" onauxclick="if(event.button===1){event.preventDefault();BridgeMounts.closeTab('${esc(t.key)}');}">` +
+          `<span class="web-tab-ico">` +
+          `<img src="${esc(fav)}" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">` +
+          `<span style="display:none;width:100%;height:100%;align-items:center;justify-content:center;background:linear-gradient(135deg,${c1},${c2})">${letter}</span>` +
+          `</span>` +
           `<span class="web-tab-lbl" title="${esc(nodePrefix + label)}">${esc(nodePrefix + label)}</span>` +
           `<button type="button" class="web-tab-x" title="关闭标签" aria-label="关闭" onclick="event.stopPropagation();BridgeMounts.closeTab('${esc(t.key)}')">${ui().icon('close', { size: 11, strokeWidth: 2.4 })}</button>` +
           `</div>`
         );
       }).join('');
     }
-    if (pathBadge) {
-      const active = openTabs.get(activeTabKey);
-      if (active) {
-        const pref = embedPrefix(active.nodeId, active.mount.id);
-        let displaySub = active.livePath || '/';
-        if (displaySub.startsWith(pref)) displaySub = displaySub.slice(pref.length) || '/';
-        pathBadge.textContent = displaySub;
-        pathBadge.style.display = 'inline-flex';
-      } else {
-        pathBadge.style.display = 'none';
+    const vPop = document.getElementById('webViewerMorePop');
+    if (vPop && vPop.classList.contains('on')) vPop.innerHTML = renderViewerMoreHtml();
+  }
+
+  function renderHomeMoreHtml() {
+    let html = '';
+    if (openTabs.size > 0) {
+      const active = openTabs.get(activeTabKey) || Array.from(openTabs.values()).pop();
+      const subLabel = openTabs.size > 1
+        ? `${openTabs.size} 个标签`
+        : ((active && (active.liveTitle || active.mount.name || active.mount.id)) || '');
+      html += ui().menuItem({
+        variant: 'more',
+        icon: 'grid',
+        label: '返回运行中应用',
+        sub: subLabel,
+        onclick: 'BridgeMounts.closeMenus();BridgeMounts.resumeViewer()',
+      });
+    }
+    html += ui().menuItem({
+      variant: 'more',
+      icon: 'refresh',
+      label: loading ? '正在刷新列表…' : '刷新应用列表',
+      onclick: 'BridgeMounts.closeMenus();BridgeMounts.load(true)',
+    });
+    if (nodesData.length > 1) {
+      html += ui().menuDivider();
+      html += ui().menuSection('节点筛选');
+      html += ui().menuItem({
+        variant: 'opt',
+        label: '全部节点',
+        active: filterNode === 'all',
+        checkSlot: true,
+        onclick: "BridgeMounts.closeMenus();BridgeMounts.setFilter('all')",
+      });
+      nodesData.forEach((n) => {
+        const stDot = n.online ? (n.supported ? 'ok' : 'warn') : 'bad';
+        const tip = !n.online ? '节点离线' : (!n.supported ? '节点版本较旧，尚未支持应用' : '在线');
+        html += ui().menuItem({
+          variant: 'opt',
+          iconHtml: ui().statusDot(stDot),
+          label: n.name || n.id,
+          title: tip,
+          active: filterNode === n.id,
+          checkSlot: true,
+          onclick: `BridgeMounts.closeMenus();BridgeMounts.setFilter('${esc(n.id)}')`,
+        });
+      });
+    }
+    if (openTabs.size > 0) {
+      html += ui().menuDivider();
+      html += ui().menuItem({
+        variant: 'more',
+        icon: 'cancelCircle',
+        danger: true,
+        label: '关闭全部运行标签',
+        onclick: 'BridgeMounts.closeMenus();BridgeMounts.closeAllTabs()',
+      });
+    }
+    return html;
+  }
+
+  function toggleHomeMore(ev) {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    const pop = document.getElementById('webHomeMorePop');
+    const btn = document.getElementById('webHomeMoreBtn');
+    if (!pop) return;
+    const willOpen = !pop.classList.contains('on');
+    if (window.closePopMenus) window.closePopMenus();
+    closeMenus();
+    if (willOpen) {
+      pop.innerHTML = renderHomeMoreHtml();
+      pop.classList.add('on');
+      if (btn) btn.classList.add('open');
+    }
+  }
+
+  function renderViewerMoreHtml() {
+    const active = openTabs.get(activeTabKey);
+    if (!active) return '';
+    const title = active.liveTitle || active.mount.name || active.mount.id;
+    const headTitle = nodesData.length > 1 ? `${active.nodeName} · ${title}` : title;
+    const directUrl = directNodeUrl(active.nodeId, active.mount, active.livePath);
+    let html =
+      `<div class="more-meta-box">` +
+      `<div class="more-meta-proj">${ui().icon('grid', { size: 13 })}<span>${esc(headTitle)}</span></div>` +
+      `<div class="more-meta-path-row">` +
+      `<span class="more-meta-path" title="${esc(directUrl)}">${esc(directUrl)}</span>` +
+      ui().iconButton({
+        size: 'xs',
+        icon: 'copy',
+        iconSize: 12,
+        className: 'more-meta-copy',
+        title: '复制直连地址',
+        ariaLabel: '复制直连地址',
+        onclick: 'BridgeMounts.copyDirectUrl()',
+      }) +
+      `</div>` +
+      `</div>`;
+    html += ui().menuItem({
+      variant: 'more',
+      icon: 'external',
+      label: '新标签直连打开',
+      onclick: 'BridgeMounts.closeMenus();BridgeMounts.openExternal()',
+    });
+    html += ui().menuItem({
+      variant: 'more',
+      icon: 'chevLeft',
+      label: '网页后退',
+      onclick: "BridgeMounts.closeMenus();BridgeMounts.nav('back')",
+    });
+    html += ui().menuItem({
+      variant: 'more',
+      icon: 'chevRight',
+      label: '网页前进',
+      onclick: "BridgeMounts.closeMenus();BridgeMounts.nav('forward')",
+    });
+    html += ui().menuDivider();
+    html += ui().menuItem({
+      variant: 'more',
+      icon: 'edit',
+      label: '编辑应用配置',
+      onclick: 'BridgeMounts.closeMenus();BridgeMounts.editActive()',
+    });
+    if (openTabs.size > 1) {
+      html += ui().menuItem({
+        variant: 'more',
+        icon: 'close',
+        label: '关闭其他标签',
+        onclick: 'BridgeMounts.closeMenus();BridgeMounts.closeOtherTabs()',
+      });
+    }
+    html += ui().menuItem({
+      variant: 'more',
+      icon: 'cancelCircle',
+      danger: true,
+      label: '关闭当前标签',
+      onclick: 'BridgeMounts.closeMenus();BridgeMounts.closeActiveTab()',
+    });
+    return html;
+  }
+
+  function toggleViewerMore(ev) {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    const pop = document.getElementById('webViewerMorePop');
+    const btn = document.getElementById('webViewerMoreBtn');
+    if (!pop) return;
+    const willOpen = !pop.classList.contains('on');
+    if (window.closePopMenus) window.closePopMenus();
+    closeMenus();
+    if (willOpen) {
+      const h = renderViewerMoreHtml();
+      if (!h) return;
+      pop.innerHTML = h;
+      pop.classList.add('on');
+      if (btn) btn.classList.add('open');
+    }
+  }
+
+  function openCardMenuFloating(nodeId, mountId, anchorBtn, clientPt) {
+    const pop = document.getElementById('webCardMorePop');
+    if (!pop) return;
+    const isLive = openTabs.has(tabKey(nodeId, mountId));
+    const nArg = esc(nodeId);
+    const mArg = esc(mountId);
+    const keyArg = esc(tabKey(nodeId, mountId));
+    let html =
+      ui().menuItem({
+        variant: 'more',
+        icon: 'external',
+        label: '新标签直连打开',
+        onclick: `BridgeMounts.closeMenus();BridgeMounts.openCardExternal('${nArg}','${mArg}')`,
+      }) +
+      ui().menuItem({
+        variant: 'more',
+        icon: 'copy',
+        label: '复制直连地址',
+        onclick: `BridgeMounts.closeMenus();BridgeMounts.copyCardDirectUrl('${nArg}','${mArg}')`,
+      });
+    if (isLive) {
+      html += ui().menuItem({
+        variant: 'more',
+        icon: 'cancelCircle',
+        label: '关闭运行标签',
+        onclick: `BridgeMounts.closeMenus();BridgeMounts.closeTab('${keyArg}')`,
+      });
+    }
+    html += ui().menuItem({
+      variant: 'more',
+      icon: 'edit',
+      label: '编辑配置',
+      onclick: `BridgeMounts.closeMenus();BridgeMounts.openModal('${nArg}','${mArg}')`,
+    });
+    html += ui().menuDivider();
+    html += ui().menuItem({
+      variant: 'more',
+      icon: 'trash',
+      danger: true,
+      label: '删除应用',
+      onclick: `BridgeMounts.closeMenus();BridgeMounts.removeMount('${nArg}','${mArg}')`,
+    });
+    pop.innerHTML = html;
+    pop.style.left = '-9999px';
+    pop.style.top = '-9999px';
+    pop.classList.add('on');
+    if (anchorBtn) {
+      activeCardMenuBtn = anchorBtn;
+      anchorBtn.closest('.web-card-acts')?.classList.add('open');
+    }
+    const pr = pop.getBoundingClientRect();
+    let x = clientPt ? clientPt.x : 0;
+    let y = clientPt ? clientPt.y : 0;
+    if (!clientPt && anchorBtn) {
+      const r = anchorBtn.getBoundingClientRect();
+      x = r.right - pr.width;
+      y = r.bottom + 6;
+      if (y + pr.height > window.innerHeight - 8 && r.top - pr.height - 6 >= 8) {
+        y = r.top - pr.height - 6;
       }
     }
+    x = Math.max(8, Math.min(window.innerWidth - pr.width - 8, x));
+    y = Math.max(8, Math.min(window.innerHeight - pr.height - 8, y));
+    pop.style.left = Math.round(x) + 'px';
+    pop.style.top = Math.round(y) + 'px';
+  }
+
+  function toggleCardMenu(ev, nodeId, mountId) {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    const btn = ev && ev.currentTarget;
+    const pop = document.getElementById('webCardMorePop');
+    const sameOpen = Boolean(pop && pop.classList.contains('on') && activeCardMenuBtn === btn);
+    if (window.closePopMenus) window.closePopMenus();
+    closeMenus();
+    if (!sameOpen) openCardMenuFloating(nodeId, mountId, btn, null);
+  }
+
+  function openCardMenuAt(ev, nodeId, mountId) {
+    if (ev && ev.preventDefault) ev.preventDefault();
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    const card = ev && ev.currentTarget;
+    const btn = card ? card.querySelector('.web-card-more') : null;
+    if (window.closePopMenus) window.closePopMenus();
+    closeMenus();
+    const pt = ev && typeof ev.clientX === 'number' ? { x: ev.clientX, y: ev.clientY } : null;
+    openCardMenuFloating(nodeId, mountId, btn, pt);
   }
 
   function ensureFrameCurtain(host) {
@@ -297,6 +620,7 @@
   function activateTabInternal(key, pushHistory = true) {
     const tab = openTabs.get(key);
     if (!tab) return;
+    closeMenus();
     activeTabKey = key;
     tab.lastUsed = Date.now();
     viewMode = 'viewer';
@@ -336,8 +660,8 @@
   async function load(force = false) {
     if (loading && !force) return;
     loading = true;
-    const btn = document.getElementById('webRefreshBtn');
-    if (btn) btn.classList.add('spinning');
+    const hPop = document.getElementById('webHomeMorePop');
+    if (hPop && hPop.classList.contains('on')) hPop.innerHTML = renderHomeMoreHtml();
     if (!loadedOnce) renderGrid();
     try {
       const j = await fetch('/api/mounts/all').then((r) => r.json());
@@ -349,9 +673,10 @@
       if (!loadedOnce) toast('加载应用列表失败');
     } finally {
       loading = false;
-      if (btn) setTimeout(() => btn.classList.remove('spinning'), 250);
       renderGrid();
       renderViewerBar();
+      const hPopEnd = document.getElementById('webHomeMorePop');
+      if (hPopEnd && hPopEnd.classList.contains('on')) hPopEnd.innerHTML = renderHomeMoreHtml();
     }
   }
 
@@ -438,6 +763,7 @@
   }
 
   function showHome(pushHistory = true) {
+    closeMenus();
     viewMode = 'home';
     isFullscreen = false;
     syncViews();
@@ -445,6 +771,38 @@
     if (pushHistory && app().syncWebHash) {
       app().syncWebHash('', '', true);
     }
+  }
+
+  function resumeViewer() {
+    const active = openTabs.get(activeTabKey) || Array.from(openTabs.values()).pop();
+    if (active) activateTabInternal(active.key, true);
+  }
+
+  function closeActiveTab() {
+    if (activeTabKey) closeTab(activeTabKey);
+  }
+
+  function closeOtherTabs() {
+    const keep = activeTabKey;
+    Array.from(openTabs.keys()).forEach((k) => {
+      if (k !== keep) {
+        const t = openTabs.get(k);
+        if (t && t.iframe && t.iframe.parentNode) t.iframe.parentNode.removeChild(t.iframe);
+        openTabs.delete(k);
+      }
+    });
+    renderViewerBar();
+    renderGrid();
+  }
+
+  function closeAllTabs() {
+    Array.from(openTabs.values()).forEach((t) => {
+      if (t && t.iframe && t.iframe.parentNode) t.iframe.parentNode.removeChild(t.iframe);
+    });
+    openTabs.clear();
+    activeTabKey = '';
+    if (viewMode === 'viewer') showHome(true);
+    else renderGrid();
   }
 
   async function open(nodeId = '', mountId = '', pushHistory = false) {
@@ -701,6 +1059,13 @@
     window.open(directNodeUrl(nodeId, m, ''), '_blank', 'noopener');
   }
 
+  function copyCardDirectUrl(nodeId, mountId) {
+    const m = findMount(nodeId, mountId);
+    if (!m) return;
+    const url = directNodeUrl(nodeId, m, '');
+    if (app().copyPlainText) app().copyPlainText(url, '直连地址已复制');
+  }
+
   function toggleFullscreen(force) {
     isFullscreen = typeof force === 'boolean' ? force : !isFullscreen;
     syncViews();
@@ -752,6 +1117,16 @@
       if (d.path) matched.livePath = String(d.path);
       if (matched.key === activeTabKey) renderViewerBar();
     });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+      const pane = document.getElementById('webPane');
+      if (!pane || !pane.classList.contains('on') || viewMode !== 'home') return;
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return;
+      if (document.querySelector('.ab-modal.on')) return;
+      e.preventDefault();
+      openSearch();
+    });
     load(false);
   }
 
@@ -762,7 +1137,11 @@
     openTab,
     activateTab: (key) => activateTabInternal(key, true),
     closeTab,
+    closeActiveTab,
+    closeOtherTabs,
+    closeAllTabs,
     showHome,
+    resumeViewer,
     openModal: openModalFor,
     testModalUrl,
     saveModal,
@@ -771,12 +1150,22 @@
     openExternal,
     openCardExternal,
     copyDirectUrl,
+    copyCardDirectUrl,
     toggleFullscreen,
     editActive,
+    toggleHomeMore,
+    toggleViewerMore,
+    toggleCardMenu,
+    openCardMenuAt,
+    closeMenus,
     handleBack,
     getAllMountsForCmd,
     isFullscreen: () => isFullscreen,
     setFilter: (nid) => { filterNode = nid || 'all'; renderGrid(); },
+    openSearch,
+    clearOrCloseSearch,
+    onSearchBlur,
+    onSearchKey,
     onSearch: () => {
       const inp = document.getElementById('webSearchInput');
       searchQ = ((inp && inp.value) || '').trim();

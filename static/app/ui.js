@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '5.9';
+  const VERSION = '6.0';
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
@@ -71,6 +71,10 @@
     bell: { body: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>' },
     refresh: { body: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>' },
     grid: { body: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>' },
+    search: { body: '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>' },
+    minimize: { body: '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>' },
+    panelLeftOpen: { body: '<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><polyline points="13 9 16 12 13 15"/>' },
+    panelLeftClose: { body: '<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><polyline points="15 15 12 12 15 9"/>' },
     info: { body: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>' },
     play: { fill: 'currentColor', sw: 0, body: '<polygon points="6 4 20 12 6 20 6 4"/>' },
     pause: { body: '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>' },
@@ -165,7 +169,7 @@
     const o = opts || {};
     const variant = o.variant || 'opt';
     const baseCls = variant === 'more' ? 'hm-more-item' : (variant === 'pop' ? 'pop-item' : 'mp-opt');
-    const cls = [baseCls, o.active ? 'active' : '', o.className || ''].filter(Boolean).join(' ');
+    const cls = [baseCls, o.active ? 'active' : '', o.danger ? 'danger' : '', o.className || ''].filter(Boolean).join(' ');
     const parts = ['type="button"', `class="${esc(cls)}"`];
     if (o.id) parts.push(`id="${esc(o.id)}"`);
     if (o.title) parts.push(`title="${esc(o.title)}"`);
