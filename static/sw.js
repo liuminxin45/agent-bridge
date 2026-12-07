@@ -1,4 +1,4 @@
-const CACHE_NAME = 'agent-bridge-shell-v5.6';
+const CACHE_NAME = 'agent-bridge-shell-v5.8';
 const PRECACHE_URLS = [
   '/',
   '/static/manifest.json',
@@ -6,16 +6,18 @@ const PRECACHE_URLS = [
   '/static/marked.min.js',
   '/static/fonts/PlusJakartaSans-latin.woff2',
   '/static/fonts/JetBrainsMono-latin.woff2',
-  '/static/brands/antigravity.svg?v=5.6',
-  '/static/brands/codex.png?v=5.6',
-  '/static/brands/workbuddy.svg?v=5.6',
-  '/static/app/theme.css?v=5.6',
-  '/static/app/idb.js?v=5.6',
-  '/static/app/cards.js?v=5.6',
-  '/static/app/webhooks.js?v=5.6',
-  '/static/app/mounts.js?v=5.6',
-  '/static/app/updater.js?v=5.6',
-  '/static/app/main.js?v=5.6',
+  '/static/brands/antigravity.svg?v=5.8',
+  '/static/brands/codex.png?v=5.8',
+  '/static/brands/workbuddy.svg?v=5.8',
+  '/static/app/ui.css?v=5.8',
+  '/static/app/theme.css?v=5.8',
+  '/static/app/idb.js?v=5.8',
+  '/static/app/ui.js?v=5.8',
+  '/static/app/cards.js?v=5.8',
+  '/static/app/webhooks.js?v=5.8',
+  '/static/app/mounts.js?v=5.8',
+  '/static/app/updater.js?v=5.8',
+  '/static/app/main.js?v=5.8',
 ];
 
 self.addEventListener('install', (event) => {

@@ -350,14 +350,8 @@
     return fallback || '';
   }
 
-  let toastTimer = null;
   function toast(m) {
-    const t = document.getElementById('toast');
-    if (!t) return;
-    t.textContent = m;
-    t.classList.add('show');
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.remove('show'), 2400);
+    if (window.ABUI) ABUI.toast(m);
   }
 
   function copyPlainText(text, okMsg) {
@@ -488,88 +482,83 @@
     return base * mult;
   }
 
-  // ---------- 4. Theme ----------
+  // ---------- 4. Theme & Internal UI Registry ----------
+  const UI = window.ABUI;
   function applyThemeUI() {
-    const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    const dark = UI.theme.get() === 'dark';
     const btn = document.getElementById('themeBtn');
     const meta = document.getElementById('metaThemeColor');
     if (meta) meta.setAttribute('content', dark ? '#1e1f20' : '#f0f4f9');
-    if (btn) {
-      btn.innerHTML = dark
-        ? '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>'
-        : '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
-    }
+    if (btn) btn.innerHTML = UI.icon(dark ? 'sun' : 'moon', { size: 16 });
   }
 
   window.toggleTheme = function () {
-    const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', next);
-    try { localStorage.setItem('bridge_theme', next); } catch (e) {}
+    UI.theme.toggle();
     applyThemeUI();
     const smp = document.getElementById('sideMorePop');
     if (smp && smp.classList.contains('on')) smp.innerHTML = renderSideMorePopHtml();
   };
 
-  const ICON_SEND_UP = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>';
-  const ICON_STOP_SQ = '<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>';
-  const ICON_COPY = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
-  const ICON_CHECK = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
-  const ICON_CHECK_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
-  const ICON_CLOCK_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>';
-  const ICON_CHEV_R_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>';
-  const ICON_CHEV_D_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
-  const ICON_CHEV_U_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>';
-  const ICON_SLIDERS = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>';
-  const ICON_SPLIT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>';
-  const ICON_TARGET = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/></svg>';
-  const ICON_MORE_H = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>';
-  const ICON_ARROW_UP_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="6 11 12 5 18 11"/></svg>';
-  const ICON_ARROW_DOWN_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="6 13 12 19 18 13"/></svg>';
-  const ICON_SUN = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>';
-  const ICON_GRIP = '<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><circle cx="9" cy="6" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="18" r="1.5"/></svg>';
-  const ICON_EDIT_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
-  const ICON_TRASH_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
-  const ICON_QUOTE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
-  const ICON_FULL = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
-  const ICON_DL = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
-  const ICON_EXEC = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>';
-  const ICON_PLAN = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>';
-  const ICON_FOLDER = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
-  const ICON_FOLDER_CLOSED = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
-  const ICON_FOLDER_OPEN = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>';
-  const ICON_PIN_GROUP = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>';
-  const ICON_INBOX_GROUP = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
-  const ICON_CHECK_ALL = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>';
-  const ICON_PLUS_SM = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
-  const ICON_CLOSE_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-  const ICON_PIN = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>';
-  const ICON_ARCHIVE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5" rx="1"/><line x1="10" y1="12" x2="14" y2="12"/></svg>';
-  const ICON_UNARCHIVE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 11 12 6 7 11"/><line x1="12" y1="6" x2="12" y2="18"/><rect x="3" y="3" width="18" height="18" rx="2" opacity="0.35"/></svg>';
-  const ICON_CLIP = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
-  const ICON_FILE = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
-  const ICON_IMG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
-  const ICON_CMD = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>';
-  const ICON_TOOL = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
-  const ICON_THOUGHT = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L14.8 8.2L21 11L14.8 13.8L12 20L9.2 13.8L3 11L9.2 8.2L12 2Z"/></svg>';
-  const ICON_CODE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>';
-  const ICON_NEW_CHAT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="12" y1="7" x2="12" y2="13"/><line x1="9" y1="10" x2="15" y2="10"/></svg>';
-  const ICON_BELL = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>';
-  const ICON_REFRESH = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
-  const ICON_REFRESH_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
-  const ICON_PLUS = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
-  const ICON_GRID = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>';
-  const ICON_MOON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
-  const ICON_CLOCK = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>';
-  const ICON_INFO_SM = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>';
-  const ICON_BRAND_AGY = '<img class="brand-logo sm" src="/static/brands/antigravity.svg?v=5.6" alt="" draggable="false">';
-  const ICON_BRAND_CODEX = '<img class="brand-logo sm" src="/static/brands/codex.png?v=5.6" alt="" draggable="false">';
-  const ICON_BRAND_WB = '<img class="brand-logo sm" src="/static/brands/workbuddy.svg?v=5.6" alt="" draggable="false">';
-  const BADGE_SVG_OFFLINE = '<svg viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="2.5" y1="6" x2="9.5" y2="6"/></svg>';
-  const BADGE_SVG_ATTN = '<svg viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="6" y1="2.5" x2="6" y2="6.6"/><circle cx="6" cy="9.4" r="0.6" fill="currentColor" stroke="none"/></svg>';
-  const ICON_PLAY = '<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
-  const ICON_SPIN = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
+  const ICON_SEND_UP = UI.icon('sendUp', { size: 16, strokeWidth: 2.2 });
+  const ICON_STOP_SQ = UI.icon('stopSq', { size: 13 });
+  const ICON_COPY = UI.icon('copy', { size: 14 });
+  const ICON_CHECK = UI.icon('check', { size: 14, strokeWidth: 2.4 });
+  const ICON_CHECK_SM = UI.icon('check', { size: 12, strokeWidth: 2.4 });
+  const ICON_CLOCK_SM = UI.icon('clock', { size: 12, strokeWidth: 2.1 });
+  const ICON_CHEV_R_SM = UI.icon('chevRight', { size: 12, strokeWidth: 2.3 });
+  const ICON_CHEV_D_SM = UI.icon('chevDown', { size: 12, strokeWidth: 2.3 });
+  const ICON_CHEV_U_SM = UI.icon('chevUp', { size: 12, strokeWidth: 2.3 });
+  const ICON_SLIDERS = UI.icon('sliders', { size: 14 });
+  const ICON_SPLIT = UI.icon('split', { size: 14 });
+  const ICON_TARGET = UI.icon('target', { size: 14 });
+  const ICON_MORE_H = UI.icon('moreH', { size: 14 });
+  const ICON_ARROW_UP_SM = UI.icon('arrowUp', { size: 12, strokeWidth: 2.2 });
+  const ICON_ARROW_DOWN_SM = UI.icon('arrowDown', { size: 12, strokeWidth: 2.2 });
+  const ICON_SUN = UI.icon('sun', { size: 14 });
+  const ICON_GRIP = UI.icon('grip', { size: 13 });
+  const ICON_EDIT_SM = UI.icon('edit', { size: 12 });
+  const ICON_TRASH_SM = UI.icon('trash', { size: 12 });
+  const ICON_QUOTE = UI.icon('quote', { size: 14 });
+  const ICON_FULL = UI.icon('fullscreen', { size: 14 });
+  const ICON_DL = UI.icon('download', { size: 14 });
+  const ICON_EXEC = UI.icon('exec', { size: 13, strokeWidth: 2.1 });
+  const ICON_PLAN = UI.icon('plan', { size: 13 });
+  const ICON_FOLDER = UI.icon('folder', { size: 13 });
+  const ICON_FOLDER_CLOSED = UI.icon('folderClosed', { size: 15, strokeWidth: 1.75 });
+  const ICON_FOLDER_OPEN = UI.icon('folderOpen', { size: 15, strokeWidth: 1.75 });
+  const ICON_PIN_GROUP = UI.icon('pin', { size: 14, strokeWidth: 1.75 });
+  const ICON_INBOX_GROUP = UI.icon('inboxGroup', { size: 15, strokeWidth: 1.75 });
+  const ICON_CHECK_ALL = UI.icon('checkAll', { size: 13 });
+  const ICON_PLUS_SM = UI.icon('plus', { size: 13, strokeWidth: 2.1 });
+  const ICON_CLOSE_SM = UI.icon('close', { size: 12, strokeWidth: 2.3 });
+  const ICON_PIN = UI.icon('pin', { size: 14 });
+  const ICON_ARCHIVE = UI.icon('archive', { size: 14 });
+  const ICON_UNARCHIVE = UI.icon('unarchive', { size: 14 });
+  const ICON_CLIP = UI.icon('clip', { size: 14 });
+  const ICON_FILE = UI.icon('file', { size: 13 });
+  const ICON_IMG = UI.icon('image', { size: 13 });
+  const ICON_CMD = UI.icon('cmd', { size: 13 });
+  const ICON_TOOL = UI.icon('tool', { size: 13 });
+  const ICON_THOUGHT = UI.icon('thought', { size: 13 });
+  const ICON_CODE = UI.icon('code', { size: 14 });
+  const ICON_NEW_CHAT = UI.icon('newChat', { size: 14 });
+  const ICON_BELL = UI.icon('bell', { size: 14 });
+  const ICON_REFRESH = UI.icon('refresh', { size: 14 });
+  const ICON_REFRESH_SM = UI.icon('refresh', { size: 12 });
+  const ICON_PLUS = UI.icon('plus', { size: 14, strokeWidth: 2.2 });
+  const ICON_GRID = UI.icon('grid', { size: 14 });
+  const ICON_MOON = UI.icon('moon', { size: 14 });
+  const ICON_CLOCK = UI.icon('clock', { size: 14 });
+  const ICON_INFO_SM = UI.icon('info', { size: 12 });
+  const ICON_BRAND_AGY = UI.brandLogo('agy', { size: 'sm' });
+  const ICON_BRAND_CODEX = UI.brandLogo('codex', { size: 'sm' });
+  const ICON_BRAND_WB = UI.brandLogo('workbuddy', { size: 'sm' });
+  const BADGE_SVG_OFFLINE = UI.icon('badgeOffline', { size: 7, strokeWidth: 2.2 });
+  const BADGE_SVG_ATTN = UI.icon('badgeAttn', { size: 7, strokeWidth: 2.2 });
+  const ICON_PLAY = UI.icon('play', { size: 13 });
+  const ICON_SPIN = UI.icon('spin', { size: 13, strokeWidth: 2.2 });
   function agentBrandLogo(tab) {
-    return tab === 'codex' ? ICON_BRAND_CODEX : (tab === 'workbuddy' ? ICON_BRAND_WB : ICON_BRAND_AGY);
+    return UI.brandLogo(tab, { size: 'sm' });
   }
 
   // ---------- 5. Markdown & Code Highlighting ----------
@@ -782,7 +771,12 @@
   function renderNodeMenuHtml() {
     return getSwitchableNodes().map((n) => {
       const on = n.id === curNode;
-      return `<button type="button" class="mp-opt${on ? ' active' : ''}" onclick="pickNodeOption('${esc(n.id)}')"><span class="mp-opt-name">${esc(nodeSelLabel(n))}</span><span class="mp-check">${on ? ICON_CHECK_SM : ''}</span></button>`;
+      return UI.menuItem({
+        label: nodeSelLabel(n),
+        active: on,
+        checkSlot: true,
+        onclick: `pickNodeOption('${esc(n.id)}')`,
+      });
     }).join('');
   }
 
@@ -1220,16 +1214,21 @@
     const installed = getInstalledAgents();
     const visible = getVisibleBarAgents();
     const hiddenAgents = installed.filter((t) => !visible.includes(t));
-    const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    const dark = UI.theme.get() === 'dark';
     const updDot = document.getElementById('updateDot');
     const hasUpd = !!(updDot && updDot.classList.contains('on'));
     let html = '';
     if (hasKnownRunningSnapshot(curNode) && visible.length === 0 && installed.length > 0) {
-      html += `<button type="button" class="mp-opt active" onclick="openZeroAgentGuide()">` +
-        `<span class="dd-opt-row">${ICON_PLAY}<span>去打开 Agent（引导页）</span></span>` +
-        `${ICON_CHEV_R_SM}</button><div class="sm-divider"></div>`;
+      html += UI.menuItem({
+        iconHtml: ICON_PLAY,
+        label: '去打开 Agent（引导页）',
+        active: true,
+        checkIcon: false,
+        trailingHtml: ICON_CHEV_R_SM,
+        onclick: 'openZeroAgentGuide()',
+      }) + UI.menuDivider('side');
     } else if (hiddenAgents.length) {
-      html += `<div class="sm-section-label">未启动的 Agent</div>`;
+      html += UI.menuSection('未启动的 Agent', '', 'side');
       hiddenAgents.forEach((t) => {
         const st = getClientState(t, curNode);
         const busy = launchingClients.has(`${curNode}|${t}`);
@@ -1240,20 +1239,30 @@
           `<span class="sm-launch-ico" title="${esc(tip)}" aria-label="${esc(tip)}">${busy ? ICON_SPIN : ICON_PLAY}</span>` +
           `</button>`;
       });
-      html += `<div class="sm-divider"></div>`;
+      html += UI.menuDivider('side');
     }
-    html += `<button type="button" class="mp-opt" onclick="closePopMenus();manualRefresh()">` +
-      `<span class="dd-opt-row">${ICON_REFRESH}<span>手动刷新</span></span></button>`;
-    html += `<button type="button" class="mp-opt" onclick="closePopMenus();toggleArchivedFilter()">` +
-      `<span class="dd-opt-row">${showArchived ? ICON_UNARCHIVE : ICON_ARCHIVE}<span>${showArchived ? '返回常规会话列表' : '查看已归档会话'}</span></span>` +
-      `<span class="mp-check">${showArchived ? ICON_CHECK_SM : ''}</span></button>`;
-    html += `<button type="button" class="mp-opt" onclick="closePopMenus();openEventsModal()">` +
-      `<span class="dd-opt-row">${ICON_BELL}<span>事件与 Webhook</span></span></button>`;
-    html += `<button type="button" class="mp-opt" onclick="closePopMenus();openUpdateModal()">` +
-      `<span class="dd-opt-row">${ICON_DL}<span>版本与自动更新</span></span>` +
-      `${hasUpd ? '<span class="sm-upd-badge" title="发现可用更新"></span>' : ''}</button>`;
-    html += `<button type="button" class="mp-opt" onclick="toggleTheme()">` +
-      `<span class="dd-opt-row">${dark ? ICON_SUN : ICON_MOON}<span>${dark ? '切换为浅色主题' : '切换为深色主题'}</span></span></button>`;
+    html += UI.menuItem({ iconHtml: ICON_REFRESH, label: '手动刷新', checkIcon: false, onclick: 'closePopMenus();manualRefresh()' });
+    html += UI.menuItem({
+      iconHtml: showArchived ? ICON_UNARCHIVE : ICON_ARCHIVE,
+      label: showArchived ? '返回常规会话列表' : '查看已归档会话',
+      active: showArchived,
+      checkSlot: true,
+      onclick: 'closePopMenus();toggleArchivedFilter()',
+    });
+    html += UI.menuItem({ iconHtml: ICON_BELL, label: '事件与 Webhook', checkIcon: false, onclick: 'closePopMenus();openEventsModal()' });
+    html += UI.menuItem({
+      iconHtml: ICON_DL,
+      label: '版本与自动更新',
+      checkIcon: false,
+      trailingHtml: hasUpd ? '<span class="sm-upd-badge" title="发现可用更新"></span>' : '',
+      onclick: 'closePopMenus();openUpdateModal()',
+    });
+    html += UI.menuItem({
+      iconHtml: dark ? ICON_SUN : ICON_MOON,
+      label: dark ? '切换为浅色主题' : '切换为深色主题',
+      checkIcon: false,
+      onclick: 'toggleTheme()',
+    });
     return html;
   }
 
@@ -1682,9 +1691,9 @@
     const hasUnread = items.some(isUnread);
     body.innerHTML =
       `<div class="ab-sheet-title">${esc(label || key)}</div>` +
-      `<button type="button" class="ab-sheet-btn" id="gaMarkRead"><span class="dd-opt-row">${ICON_CHECK_ALL}<span>${hasUnread ? '全部标为已读' : '全部置为已读'}</span></span></button>` +
-      (iconType === 'project' && key.startsWith('p_') ? `<button type="button" class="ab-sheet-btn" id="gaNewChat"><span class="dd-opt-row">${ICON_PLUS_SM}<span>在此项目新建对话</span></span></button>` : '') +
-      `<button type="button" class="ab-sheet-btn" id="gaToggle"><span class="dd-opt-row">${isOpen ? ICON_FOLDER_CLOSED : ICON_FOLDER_OPEN}<span>${isOpen ? '收起分组' : '展开分组'}</span></span></button>`;
+      UI.sheetItem({ id: 'gaMarkRead', iconHtml: ICON_CHECK_ALL, label: hasUnread ? '全部标为已读' : '全部置为已读', chevron: false }) +
+      (iconType === 'project' && key.startsWith('p_') ? UI.sheetItem({ id: 'gaNewChat', iconHtml: ICON_PLUS_SM, label: '在此项目新建对话', chevron: false }) : '') +
+      UI.sheetItem({ id: 'gaToggle', iconHtml: isOpen ? ICON_FOLDER_CLOSED : ICON_FOLDER_OPEN, label: isOpen ? '收起分组' : '展开分组', chevron: false });
     document.getElementById('gaMarkRead').onclick = () => { closeSheet('msgActionSheet'); markGroupAllRead(key, label); };
     const nc = document.getElementById('gaNewChat');
     if (nc) nc.onclick = () => { closeSheet('msgActionSheet'); openNewChatForProject(key.slice(2)); };
@@ -1772,11 +1781,7 @@
   }
 
   function renderSideSkeletonHtml() {
-    const widths = ['74%', '60%', '82%', '67%'];
-    return `<div class="side-skeleton" aria-busy="true" aria-label="加载会话列表">` +
-      `<div class="sk-group-bar"></div>` +
-      widths.map((w) => `<div class="sk-item"><span class="sk-line title" style="max-width:${w}"></span><span class="sk-line meta"></span></div>`).join('') +
-      `</div>`;
+    return UI.skeletonList();
   }
 
   function renderGroups() {
@@ -2054,8 +2059,8 @@
     const nextArchived = !meta.archived;
     body.innerHTML =
       `<div class="ab-sheet-title">${esc(meta.title)}</div>` +
-      `<button type="button" class="ab-sheet-btn" id="saPin"><span class="dd-opt-row">${ICON_PIN}<span>${meta.pinned ? '取消置顶' : '置顶会话'}</span></span></button>` +
-      `<button type="button" class="ab-sheet-btn ${nextArchived ? 'danger' : ''}" id="saArch"><span class="dd-opt-row">${nextArchived ? ICON_ARCHIVE : ICON_UNARCHIVE}<span>${nextArchived ? '归档会话' : '恢复到会话列表'}</span></span></button>`;
+      UI.sheetItem({ id: 'saPin', iconHtml: ICON_PIN, label: meta.pinned ? '取消置顶' : '置顶会话', chevron: false }) +
+      UI.sheetItem({ id: 'saArch', danger: nextArchived, iconHtml: nextArchived ? ICON_ARCHIVE : ICON_UNARCHIVE, label: nextArchived ? '归档会话' : '恢复到会话列表', chevron: false });
     document.getElementById('saPin').onclick = () => { closeSheet('msgActionSheet'); performSessionPin(sid, nextPinned); };
     document.getElementById('saArch').onclick = () => { closeSheet('msgActionSheet'); performSessionArchive(sid, nextArchived); };
     sheet.classList.add('on');
@@ -2549,9 +2554,9 @@
     const body = document.getElementById('msgActionBody');
     if (!body) return;
     body.innerHTML =
-      `<button type="button" class="ab-sheet-btn" id="maCopyAll"><span class="dd-opt-row">${ICON_COPY}<span>复制全文</span></span></button>` +
-      (codeText ? `<button type="button" class="ab-sheet-btn" id="maCopyCode"><span class="dd-opt-row">${ICON_CODE}<span>复制代码块</span></span></button>` : '') +
-      `<button type="button" class="ab-sheet-btn" id="maQuote"><span class="dd-opt-row">${ICON_QUOTE}<span>引用到输入框</span></span></button>`;
+      UI.sheetItem({ id: 'maCopyAll', iconHtml: ICON_COPY, label: '复制全文', chevron: false }) +
+      (codeText ? UI.sheetItem({ id: 'maCopyCode', iconHtml: ICON_CODE, label: '复制代码块', chevron: false }) : '') +
+      UI.sheetItem({ id: 'maQuote', iconHtml: ICON_QUOTE, label: '引用到输入框', chevron: false });
     document.getElementById('maCopyAll').onclick = () => { closeSheet('msgActionSheet'); copyPlainText(text, '消息已复制'); };
     if (codeText) document.getElementById('maCopyCode').onclick = () => { closeSheet('msgActionSheet'); copyPlainText(codeText, '代码已复制'); };
     document.getElementById('maQuote').onclick = () => {
@@ -3577,19 +3582,26 @@
     const activeObj = list.find((m) => m.id === activeId) || null;
     const efforts = (activeObj && activeObj.efforts) || [];
     const mHtml = list.length
-      ? list.map((m) => {
-          const on = m.id === activeId;
-          return `<button type="button" class="mp-opt${on ? ' active' : ''}" onclick="pickModelOption('${esc(m.id)}')"><span class="mp-opt-name">${esc(m.name || m.id)}</span><span class="mp-check">${on ? ICON_CHECK_SM : ''}</span></button>`;
-        }).join('')
-      : '<div class="side-empty">当前会话无可选模型</div>';
+      ? list.map((m) => UI.menuItem({
+          label: m.name || m.id,
+          active: m.id === activeId,
+          checkSlot: true,
+          onclick: `pickModelOption('${esc(m.id)}')`,
+        })).join('')
+      : UI.emptyState({ title: '当前会话无可选模型' });
     const eHtml = efforts.length
-      ? `<div class="mp-div"></div><div class="mp-head">思考深度</div><div class="mp-seg">${efforts.map((e) => {
-          const val = String(e.value || '');
-          const on = val === curEffortVal || (!curEffortVal && e === efforts[0]);
-          return `<button type="button" class="mp-seg-btn${on ? ' active' : ''}" onclick="pickEffortOption('${esc(val)}')">${esc(val)}</button>`;
-        }).join('')}</div>`
+      ? UI.menuDivider() + UI.menuSection('思考深度') + UI.segmented({
+          items: efforts.map((e) => {
+            const val = String(e.value || '');
+            return {
+              label: val,
+              active: val === curEffortVal || (!curEffortVal && e === efforts[0]),
+              onclick: `pickEffortOption('${esc(val)}')`,
+            };
+          }),
+        })
       : '';
-    return `<div class="mp-head">切换模型<span>${esc((AGENTS[curTab] && AGENTS[curTab].name) || '')}</span></div><div class="mp-list">${mHtml}</div>${eHtml}`;
+    return UI.menuSection('切换模型', (AGENTS[curTab] && AGENTS[curTab].name) || '') + UI.menuList(mHtml) + eHtml;
   }
 
   function renderSessionMetaBoxHtml() {
@@ -3618,28 +3630,30 @@
       `<button type="button" class="ws-quick-btn${wsActive('artifacts') ? ' active' : ''}" onclick="openWsTabFromMenu('artifacts')">产物</button>` +
       `</div>`;
     const modeSeg =
-      `<div class="mp-head">执行模式<span>${isPlan ? '先规划' : '全权限'}</span></div>` +
-      `<div class="mp-seg">` +
-      `<button type="button" class="mp-seg-btn${!isPlan ? ' active' : ''}" onclick="pickModeOption('${execModeVal}')"><span class="dd-opt-row">${ICON_EXEC}<span>执行</span></span></button>` +
-      `<button type="button" class="mp-seg-btn${isPlan ? ' active' : ''}" onclick="pickModeOption('plan')"><span class="dd-opt-row">${ICON_PLAN}<span>Plan</span></span></button>` +
-      `</div>`;
+      UI.menuSection('执行模式', isPlan ? '先规划' : '全权限') +
+      UI.segmented({
+        items: [
+          { iconHtml: ICON_EXEC, label: '执行', active: !isPlan, onclick: `pickModeOption('${execModeVal}')` },
+          { iconHtml: ICON_PLAN, label: 'Plan', active: isPlan, onclick: "pickModeOption('plan')" },
+        ],
+      });
     const modelDisp = getModelDisplayName(getActiveModelId());
     const items =
-      `<button type="button" class="hm-more-item" onclick="closePopMenus();toggleModelMenu()"><span class="dd-opt-row">${ICON_SLIDERS}<span>切换模型与深度</span></span><span class="hm-more-sub">${esc(modelDisp)}${curEffortVal ? ' · ' + esc(curEffortVal) : ''}</span></button>` +
-      `<button type="button" class="hm-more-item" onclick="closePopMenus();toggleSplitPane()"><span class="dd-opt-row">${ICON_SPLIT}<span>${splitOn ? '关闭分屏对照' : '开启分屏对照'}</span></span><span class="hm-more-sub">${splitOn ? '已开' : ''}</span></button>` +
-      `<button type="button" class="hm-more-item" onclick="closePopMenus();manualRefresh()"><span class="dd-opt-row">${ICON_REFRESH}<span>刷新当前对话</span></span></button>` +
-      `<button type="button" class="hm-more-item" onclick="closePopMenus();setGoal()"><span class="dd-opt-row">${ICON_TARGET}<span>将输入设为目标</span></span></button>` +
-      (cur ? `<button type="button" class="hm-more-item" onclick="closePopMenus();togglePinCurrent()"><span class="dd-opt-row">${ICON_PIN}<span>${meta.pinned ? '取消置顶会话' : '置顶此会话'}</span></span></button>` : '') +
-      (cur ? `<button type="button" class="hm-more-item" onclick="closePopMenus();toggleArchiveCurrent()"><span class="dd-opt-row">${meta.archived ? ICON_UNARCHIVE : ICON_ARCHIVE}<span>${meta.archived ? '取消归档' : '归档此会话'}</span></span></button>` : '') +
-      `<button type="button" class="hm-more-item" onclick="closePopMenus();openEventsModal()"><span class="dd-opt-row">${ICON_BELL}<span>事件与 Webhook</span></span></button>`;
-    return `${metaBox}${modeSeg}<div class="mp-div"></div><div class="mp-head">工作区</div>${wsGrid}<div class="mp-div"></div>${items}`;
+      UI.menuItem({ variant: 'more', iconHtml: ICON_SLIDERS, label: '切换模型与深度', sub: `${modelDisp}${curEffortVal ? ' · ' + curEffortVal : ''}`, onclick: 'closePopMenus();toggleModelMenu()' }) +
+      UI.menuItem({ variant: 'more', iconHtml: ICON_SPLIT, label: splitOn ? '关闭分屏对照' : '开启分屏对照', sub: splitOn ? '已开' : '', onclick: 'closePopMenus();toggleSplitPane()' }) +
+      UI.menuItem({ variant: 'more', iconHtml: ICON_REFRESH, label: '刷新当前对话', onclick: 'closePopMenus();manualRefresh()' }) +
+      UI.menuItem({ variant: 'more', iconHtml: ICON_TARGET, label: '将输入设为目标', onclick: 'closePopMenus();setGoal()' }) +
+      (cur ? UI.menuItem({ variant: 'more', iconHtml: ICON_PIN, label: meta.pinned ? '取消置顶会话' : '置顶此会话', onclick: 'closePopMenus();togglePinCurrent()' }) : '') +
+      (cur ? UI.menuItem({ variant: 'more', iconHtml: meta.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, label: meta.archived ? '取消归档' : '归档此会话', onclick: 'closePopMenus();toggleArchiveCurrent()' }) : '') +
+      UI.menuItem({ variant: 'more', iconHtml: ICON_BELL, label: '事件与 Webhook', onclick: 'closePopMenus();openEventsModal()' });
+    return `${metaBox}${modeSeg}${UI.menuDivider()}${UI.menuSection('工作区')}${wsGrid}${UI.menuDivider()}${items}`;
   }
 
   function renderModePopHtml() {
     const isPlan = curSessionMode === 'plan';
     const execModeVal = curTab === 'workbuddy' ? 'craft' : 'default';
-    return `<button type="button" class="mp-opt${!isPlan ? ' active' : ''}" onclick="pickModeOption('${execModeVal}')"><span class="dd-opt-row">${ICON_EXEC}<span>执行</span></span><span class="mp-check">${!isPlan ? ICON_CHECK_SM : ''}</span></button>` +
-      `<button type="button" class="mp-opt${isPlan ? ' active' : ''}" onclick="pickModeOption('plan')"><span class="dd-opt-row">${ICON_PLAN}<span>Plan</span></span><span class="mp-check">${isPlan ? ICON_CHECK_SM : ''}</span></button>`;
+    return UI.menuItem({ iconHtml: ICON_EXEC, label: '执行', active: !isPlan, checkSlot: true, onclick: `pickModeOption('${execModeVal}')` }) +
+      UI.menuItem({ iconHtml: ICON_PLAN, label: 'Plan', active: isPlan, checkSlot: true, onclick: "pickModeOption('plan')" });
   }
 
   function refreshOpenModelViews() {
@@ -4409,9 +4423,9 @@
     const body = document.getElementById('queueBody');
     if (!body) return;
     body.innerHTML = !q.length
-      ? '<div class="side-empty">待发送队列为空</div>'
-      : `<div style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center"><span style="font-size:12px;color:var(--ink-muted)">共 ${q.length} 条待发</span><button type="button" class="icon-btn" title="立即重发" aria-label="立即重发" onclick="flushSendQueue().then(openQueueModal)"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button></div>` +
-        q.map((it, idx) => `<div class="queue-row"><div style="min-width:0;flex:1"><div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.text || '（仅附件）')}</div><div style="font-size:11px;color:var(--ink-muted)">会话 ${esc(String(it.cid || '').slice(0, 8))} · 附件 ${(it.attachments || []).length}</div></div><button type="button" class="icon-btn" title="移除" aria-label="移除" onclick="removeQueueItem(${idx})"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>`).join('');
+      ? UI.emptyState({ title: '待发送队列为空' })
+      : `<div style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center"><span style="font-size:12px;color:var(--ink-muted)">共 ${q.length} 条待发</span>${UI.iconButton({ icon: 'refresh', iconSize: 15, title: '立即重发', ariaLabel: '立即重发', onclick: 'flushSendQueue().then(openQueueModal)' })}</div>` +
+        UI.listStack(q.map((it, idx) => `<div class="queue-row"><div style="min-width:0;flex:1"><div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.text || '（仅附件）')}</div><div style="font-size:11px;color:var(--ink-muted)">会话 ${esc(String(it.cid || '').slice(0, 8))} · 附件 ${(it.attachments || []).length}</div></div>${UI.iconButton({ icon: 'close', iconSize: 14, strokeWidth: 2, title: '移除', ariaLabel: '移除', onclick: `removeQueueItem(${idx})` })}</div>`).join(''));
     openModal('queueModal');
   };
   window.removeQueueItem = async function (idx) {
@@ -4841,7 +4855,7 @@
     const pop = document.getElementById('slashPop');
     if (!pop) return;
     if (!items.length) { pop.classList.remove('on'); return; }
-    pop.innerHTML = items.map((it, i) => `<button type="button" class="pop-item" data-idx="${i}"><span>${esc(it.label)}</span><span class="pop-sub">${esc(it.sub || '')}</span></button>`).join('');
+    pop.innerHTML = items.map((it, i) => UI.menuItem({ variant: 'pop', label: it.label, sub: it.sub || '', attrs: `data-idx="${i}"` })).join('');
     pop.querySelectorAll('.pop-item').forEach((btn, i) => {
       btn.onclick = () => { if (items[i] && items[i].onSelect) items[i].onSelect(); pop.classList.remove('on'); };
     });
@@ -4916,10 +4930,12 @@
     st.textContent = GOAL_LABEL[g.status] || g.status;
     let acts = '';
     if (curTab === 'codex') {
-      if (g.status === 'active') acts += '<button type="button" class="icon-btn" title="暂停目标" aria-label="暂停目标" onclick="goalAct(\'pause\')"><svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg></button>';
-      else if (g.status !== 'complete') acts += '<button type="button" class="icon-btn" title="继续目标" aria-label="继续目标" onclick="goalAct(\'resume\')"><svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg></button>';
-      acts += '<button type="button" class="icon-btn" title="清除目标" aria-label="清除目标" onclick="goalAct(\'clear\')"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>';
-    } else if (g.status === 'active') acts += '<button type="button" class="icon-btn" title="取消目标" aria-label="取消目标" onclick="goalAct(\'clear\')"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>';
+      if (g.status === 'active') acts += UI.iconButton({ icon: 'pause', iconSize: 13, title: '暂停目标', ariaLabel: '暂停目标', onclick: "goalAct('pause')" });
+      else if (g.status !== 'complete') acts += UI.iconButton({ icon: 'play', iconSize: 13, title: '继续目标', ariaLabel: '继续目标', onclick: "goalAct('resume')" });
+      acts += UI.iconButton({ icon: 'close', iconSize: 13, strokeWidth: 2.2, title: '清除目标', ariaLabel: '清除目标', onclick: "goalAct('clear')" });
+    } else if (g.status === 'active') {
+      acts += UI.iconButton({ icon: 'close', iconSize: 13, strokeWidth: 2.2, title: '取消目标', ariaLabel: '取消目标', onclick: "goalAct('clear')" });
+    }
     document.getElementById('goalActs').innerHTML = acts;
   }
 
@@ -5152,28 +5168,9 @@
       svg.style.display = 'none';
       return;
     }
-    const nowMs = Date.now();
     const usedPct = Math.max(0, Math.min(100, Number(m.usedPercent != null ? m.usedPercent : 0)));
-    const remPct = Math.max(0, Math.min(100, 100 - usedPct));
-    const pacePct = computeQuotaPacePercent(m, nowMs);
-    const cls = usedPct >= 90 ? 'crit' : (usedPct >= 70 ? 'warn' : '');
-
-    const r = 11.75;
-    const c = Math.round(2 * Math.PI * r * 1000) / 1000;
-    const offset = Math.round((c * (1 - remPct / 100)) * 1000) / 1000;
-    let tickSvg = '';
-    if (pacePct != null) {
-      const ang = -Math.PI / 2 + (pacePct / 100) * Math.PI * 2;
-      const x1 = (14 + Math.cos(ang) * 9.3).toFixed(2);
-      const y1 = (14 + Math.sin(ang) * 9.3).toFixed(2);
-      const x2 = (14 + Math.cos(ang) * 14.0).toFixed(2);
-      const y2 = (14 + Math.sin(ang) * 14.0).toFixed(2);
-      tickSvg = `<line class="qring-tick" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" />`;
-    }
-    svg.innerHTML =
-      `<circle class="qring-track" cx="14" cy="14" r="${r}" />` +
-      `<circle class="qring-fill ${cls}" cx="14" cy="14" r="${r}" transform="rotate(-90 14 14)" stroke-dasharray="${c}" stroke-dashoffset="${offset}" />` +
-      tickSvg;
+    const pacePct = computeQuotaPacePercent(m, Date.now());
+    svg.innerHTML = UI.quotaRingInnerSvg({ usedPct, pacePct });
     svg.style.display = 'block';
   }
 
@@ -5285,8 +5282,8 @@
         if (!j.ok) { body.innerHTML = `<div class="side-empty">${esc(j.error || '读取失败')}</div>`; return; }
         if (!j.is_git) { body.innerHTML = '<div class="side-empty">当前目录非 Git 仓库，请切换「文件」浏览</div>'; return; }
         const files = j.files || [];
-        body.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px"><span class="tag">${esc(j.branch || 'HEAD')}</span><button type="button" class="icon-btn" title="查看全部 Diff" aria-label="查看全部 Diff" onclick="loadWsDiff('')"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></button></div>` +
-          (files.length ? files.map((f) => `<div class="ws-file-row" onclick="loadWsDiff('${esc(f.path)}')"><span class="ws-file-path">${esc(f.path)}</span><span style="font-size:11px"><span class="ws-stat-add">+${f.added || 0}</span> <span class="ws-stat-del">-${f.deleted || 0}</span></span></div>`).join('') : '<div class="side-empty">工作区干净，暂无未提交变更</div>') +
+        body.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">${UI.badge({ text: j.branch || 'HEAD' })}${UI.iconButton({ icon: 'code', iconSize: 15, title: '查看全部 Diff', ariaLabel: '查看全部 Diff', onclick: "loadWsDiff('')" })}</div>` +
+          (files.length ? UI.listStack(files.map((f) => `<div class="ws-file-row" onclick="loadWsDiff('${esc(f.path)}')"><span class="ws-file-path">${esc(f.path)}</span><span style="font-size:11px"><span class="ws-stat-add">+${f.added || 0}</span> <span class="ws-stat-del">-${f.deleted || 0}</span></span></div>`).join('')) : UI.emptyState({ title: '工作区干净，暂无未提交变更' })) +
           `<div id="wsDiffView"></div>`;
       } catch (e) { if (!stale()) body.innerHTML = '<div class="side-empty">读取失败</div>'; }
     } else if (wsTab === 'files') {
@@ -5301,12 +5298,12 @@
         if (stale() || wsTab !== 'artifacts' || tabSnap !== curTab) return;
         const items = (j && j.ok && j.items) || [];
         if (!items.length) { body.innerHTML = '<div class="side-empty">暂无产物文件</div>'; return; }
-        body.innerHTML = items.map((it) => {
+        body.innerHTML = UI.listStack(items.map((it) => {
           const url = nodeApiPath(nodeSnap, it.url);
           return `<div class="ws-file-row" onclick="openArtifactItem('${esc(it.rel_path)}','${esc(it.kind)}','${esc(url)}')">` +
             `<span class="ws-file-path"><span class="dd-opt-row">${it.kind === 'image' ? ICON_IMG : ICON_FILE}<span>${esc(it.rel_path)}</span></span></span>` +
             `<a class="icon-btn" href="${esc(url + (url.includes('?') ? '&' : '?') + 'download=1')}" onclick="event.stopPropagation()" target="_blank" title="下载产物" aria-label="下载产物">${ICON_DL}</a></div>`;
-        }).join('') + `<div id="wsArtView"></div>`;
+        }).join('')) + `<div id="wsArtView"></div>`;
       } catch (e) { if (!stale()) body.innerHTML = '<div class="side-empty">读取失败</div>'; }
     }
   };
@@ -5320,7 +5317,7 @@
       const j = await api('/api/fs/git-diff?ws=' + encodeURIComponent(wsSnap) + '&file=' + encodeURIComponent(file || ''), { nodeId: nodeSnap, signal: sig });
       if (epochSnap !== nodeEpoch || nodeSnap !== curNode || cidSnap !== cur || !box.isConnected) return;
       if (!j.ok || !j.diff) { box.innerHTML = `<div class="side-empty">${esc(j.error || '无 Diff 内容')}</div>`; return; }
-      box.innerHTML = `<div class="ws-preview-box"><div class="ws-preview-head"><span>${esc(file || '全量 Diff')}</span>${file ? `<button type="button" class="copy-code-btn" title="引用路径" aria-label="引用路径" onclick="BridgeApp.focusComposerWith('@${esc(file)} ')"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"/></svg></button>` : ''}</div><pre>${highlightCode(j.diff, 'diff')}</pre></div>`;
+      box.innerHTML = `<div class="ws-preview-box"><div class="ws-preview-head"><span>${esc(file || '全量 Diff')}</span>${file ? `<button type="button" class="copy-code-btn" title="引用路径" aria-label="引用路径" onclick="BridgeApp.focusComposerWith('@${esc(file)} ')">${UI.icon('at', { size: 13 })}</button>` : ''}</div><pre>${highlightCode(j.diff, 'diff')}</pre></div>`;
     } catch (e) { if (epochSnap === nodeEpoch && nodeSnap === curNode && cidSnap === cur && box.isConnected) box.innerHTML = '<div class="side-empty">加载失败</div>'; }
   };
   let wsSearchDeb = null;
@@ -5334,7 +5331,9 @@
       const j = await api('/api/fs/files?ws=' + encodeURIComponent(wsSnap) + '&q=' + encodeURIComponent(wsFileFilter) + '&limit=50', { nodeId: nodeSnap, signal: sig });
       if (epochSnap !== nodeEpoch || nodeSnap !== curNode || cidSnap !== cur || !box.isConnected) return;
       const files = (j && j.ok && j.files) || [];
-      box.innerHTML = files.map((fp) => `<div class="ws-file-row" onclick="loadWsFilePreview('${esc(fp)}')"><span class="ws-file-path">${esc(fp)}</span><button type="button" class="msg-tool-btn" title="在输入框中 @引用" aria-label="引用文件" onclick="event.stopPropagation();BridgeApp.focusComposerWith('@${esc(fp)} ')"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"/></svg></button></div>`).join('') || '<div class="side-empty">未匹配到文件</div>';
+      box.innerHTML = files.length
+        ? UI.listStack(files.map((fp) => `<div class="ws-file-row" onclick="loadWsFilePreview('${esc(fp)}')"><span class="ws-file-path">${esc(fp)}</span><button type="button" class="msg-tool-btn" title="在输入框中 @引用" aria-label="引用文件" onclick="event.stopPropagation();BridgeApp.focusComposerWith('@${esc(fp)} ')">${UI.icon('at', { size: 13 })}</button></div>`).join(''))
+        : UI.emptyState({ title: '未匹配到文件' });
     } catch (e) { if (epochSnap === nodeEpoch && nodeSnap === curNode && cidSnap === cur && box.isConnected) box.innerHTML = '<div class="side-empty">加载失败</div>'; }
   }
   window.loadWsFilePreview = async function (fp) {
@@ -5348,7 +5347,7 @@
       if (epochSnap !== nodeEpoch || nodeSnap !== curNode || cidSnap !== cur || !box.isConnected) return;
       if (!j.ok) { box.innerHTML = `<div class="side-empty">${esc(j.error || '')}</div>`; return; }
       if (j.binary) { box.innerHTML = `<div class="side-empty">二进制文件 (${fmtBytes(j.size)})</div>`; return; }
-      box.innerHTML = `<div class="ws-preview-box"><div class="ws-preview-head"><span>${esc(fp)} (${j.lines} 行)</span><button type="button" class="copy-code-btn" title="在输入框中 @引用" aria-label="引用文件" onclick="BridgeApp.focusComposerWith('@${esc(fp)} ')"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"/></svg></button></div><pre>${highlightCode(j.content || '', fp.split('.').pop())}</pre></div>`;
+      box.innerHTML = `<div class="ws-preview-box"><div class="ws-preview-head"><span>${esc(fp)} (${j.lines} 行)</span><button type="button" class="copy-code-btn" title="在输入框中 @引用" aria-label="引用文件" onclick="BridgeApp.focusComposerWith('@${esc(fp)} ')">${UI.icon('at', { size: 13 })}</button></div><pre>${highlightCode(j.content || '', fp.split('.').pop())}</pre></div>`;
     } catch (e) { if (epochSnap === nodeEpoch && nodeSnap === curNode && cidSnap === cur && box.isConnected) box.innerHTML = '<div class="side-empty">读取失败</div>'; }
   };
   window.openArtifactItem = async function (rel, kind, url) {
@@ -5609,7 +5608,9 @@
         if (!q || hay.includes(q)) items.push({ label: s.title || s.id, sub: `${AGENTS[t].name}${s.project ? ' · ' + s.project : ''}`, fn: () => jumpToSession(curNode, t, s.id) });
       });
     });
-    list.innerHTML = items.slice(0, 30).map((it, i) => `<button type="button" class="pop-item" data-ci="${i}"><span class="dd-opt-row">${it.icon || ''}<span>${esc(it.label)}</span></span><span class="pop-sub">${esc(it.sub)}</span></button>`).join('') || '<div class="side-empty">无匹配项</div>';
+    list.innerHTML = items.length
+      ? items.slice(0, 30).map((it, i) => UI.menuItem({ variant: 'pop', iconHtml: it.icon || '', label: it.label, sub: it.sub, attrs: `data-ci="${i}"` })).join('')
+      : UI.emptyState({ title: '无匹配项' });
     list.querySelectorAll('.pop-item').forEach((btn, i) => { btn.onclick = items[i].fn; });
   };
 
@@ -5622,14 +5623,17 @@
     const meta = cur ? findSessionMeta(cur) : { pinned: false, archived: false };
     const metaBox = renderSessionMetaBoxHtml();
     const modeSec =
-      `<div class="mp-head">执行模式<span>${isPlan ? '先规划' : '全权限'}</span></div>` +
-      `<div class="mp-seg">` +
-      `<button type="button" class="mp-seg-btn${!isPlan ? ' active' : ''}" onclick="pickModeOption('${execModeVal}')"><span class="dd-opt-row">${ICON_EXEC}<span>执行</span></span></button>` +
-      `<button type="button" class="mp-seg-btn${isPlan ? ' active' : ''}" onclick="pickModeOption('plan')"><span class="dd-opt-row">${ICON_PLAN}<span>Plan</span></span></button>` +
-      `</div>`;
+      UI.menuSection('执行模式', isPlan ? '先规划' : '全权限') +
+      UI.segmented({
+        items: [
+          { iconHtml: ICON_EXEC, label: '执行', active: !isPlan, onclick: `pickModeOption('${execModeVal}')` },
+          { iconHtml: ICON_PLAN, label: 'Plan', active: isPlan, onclick: "pickModeOption('plan')" },
+        ],
+      });
     const modelSub = `${getModelDisplayName(getActiveModelId())}${curEffortVal ? ' · ' + curEffortVal : ''}`;
     const wsSec =
-      `<div class="mp-head">工作区</div><div class="ws-quick-grid">` +
+      UI.menuSection('工作区') +
+      `<div class="ws-quick-grid">` +
       `<button type="button" class="ws-quick-btn" onclick="openWsTabFromMenu('git')">Git</button>` +
       `<button type="button" class="ws-quick-btn" onclick="openWsTabFromMenu('files')">文件</button>` +
       `<button type="button" class="ws-quick-btn" onclick="openWsTabFromMenu('artifacts')">产物</button>` +
@@ -5637,23 +5641,23 @@
     body.innerHTML =
       metaBox +
       modeSec +
-      `<div class="mp-div"></div>` +
-      `<button type="button" class="ab-sheet-btn" onclick="openModelSheet()"><span class="dd-opt-row">${ICON_SLIDERS}<span>切换模型与深度</span></span><span class="dd-opt-row" style="font-size:12px;color:var(--ink-muted)"><span>${esc(modelSub)}</span>${ICON_CHEV_R_SM}</span></button>` +
-      `<div class="mp-div"></div>` +
+      UI.menuDivider() +
+      UI.sheetItem({ iconHtml: ICON_SLIDERS, label: '切换模型与深度', sub: modelSub, onclick: 'openModelSheet()' }) +
+      UI.menuDivider() +
       wsSec +
-      `<div class="mp-div"></div>` +
-      `<button type="button" class="ab-sheet-btn" onclick="closeSheet('mobileSheet');manualRefresh()"><span class="dd-opt-row">${ICON_REFRESH}<span>刷新当前对话</span></span>${ICON_CHEV_R_SM}</button>` +
-      `<button type="button" class="ab-sheet-btn" onclick="closeSheet('mobileSheet');setGoal()"><span class="dd-opt-row">${ICON_TARGET}<span>将输入设为持久目标</span></span>${ICON_CHEV_R_SM}</button>` +
-      (cur ? `<button type="button" class="ab-sheet-btn" onclick="closeSheet('mobileSheet');togglePinCurrent()"><span class="dd-opt-row">${ICON_PIN}<span>${meta.pinned ? '取消置顶会话' : '置顶此会话'}</span></span>${ICON_CHEV_R_SM}</button>` : '') +
-      (cur ? `<button type="button" class="ab-sheet-btn" onclick="closeSheet('mobileSheet');toggleArchiveCurrent()"><span class="dd-opt-row">${meta.archived ? ICON_UNARCHIVE : ICON_ARCHIVE}<span>${meta.archived ? '取消归档' : '归档此会话'}</span></span>${ICON_CHEV_R_SM}</button>` : '') +
-      `<button type="button" class="ab-sheet-btn" onclick="closeSheet('mobileSheet');openEventsModal()"><span class="dd-opt-row">${ICON_BELL}<span>事件与 Webhook</span></span>${ICON_CHEV_R_SM}</button>`;
-    document.getElementById('mobileSheet').classList.add('on');
+      UI.menuDivider() +
+      UI.sheetItem({ iconHtml: ICON_REFRESH, label: '刷新当前对话', onclick: "closeSheet('mobileSheet');manualRefresh()" }) +
+      UI.sheetItem({ iconHtml: ICON_TARGET, label: '将输入设为持久目标', onclick: "closeSheet('mobileSheet');setGoal()" }) +
+      (cur ? UI.sheetItem({ iconHtml: ICON_PIN, label: meta.pinned ? '取消置顶会话' : '置顶此会话', onclick: "closeSheet('mobileSheet');togglePinCurrent()" }) : '') +
+      (cur ? UI.sheetItem({ iconHtml: meta.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, label: meta.archived ? '取消归档' : '归档此会话', onclick: "closeSheet('mobileSheet');toggleArchiveCurrent()" }) : '') +
+      UI.sheetItem({ iconHtml: ICON_BELL, label: '事件与 Webhook', onclick: "closeSheet('mobileSheet');openEventsModal()" });
+    UI.sheet.open('mobileSheet');
   };
 
-  window.openModal = (id) => { const el = document.getElementById(id); if (el) el.classList.add('on'); };
-  window.closeModal = (id) => { const el = document.getElementById(id); if (el) el.classList.remove('on'); };
-  window.closeSheet = (id) => { const el = document.getElementById(id); if (el) el.classList.remove('on'); };
-  window.openLightbox = (src) => { const box = document.getElementById('imgLightbox'), img = document.getElementById('imgLightboxEl'); if (box && img && src) { img.src = src; box.classList.add('on'); } };
+  window.openModal = (id) => UI.modal.open(id);
+  window.closeModal = (id) => UI.modal.close(id);
+  window.closeSheet = (id) => UI.sheet.close(id);
+  window.openLightbox = (src) => UI.lightbox.open(src);
   window.toggleSidebarCollapsed = function (force) {
     const sb = document.getElementById('sidebar');
     if (!sb) return;
@@ -5807,146 +5811,7 @@
   }
 
   function initGlobalTooltips() {
-    if (window.__abTooltipInit) return;
-    window.__abTooltipInit = true;
-    const fineHover = window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
-    if (!fineHover) return;
-
-    const TIP_SEL = [
-      'button[title]',
-      'a[title]',
-      '[role="button"][title]',
-      '[data-tip]',
-      '.qt-grip[title]',
-      '.udot[title]',
-      '.s-run-dot[title]',
-      '.s-int-dot[title]',
-      '.tab-quota-ring[title]',
-      '.mirror-act[title]',
-      '.sm-upd-badge[title]',
-      '.sm-launch-ico[title]',
-      '.group-header[title]',
-      '.session-item[title]',
-      '[data-ab-orig-title]',
-    ].join(',');
-
-    const tip = document.createElement('div');
-    tip.id = 'abTooltip';
-    tip.className = 'ab-tooltip';
-    tip.setAttribute('role', 'tooltip');
-    document.body.appendChild(tip);
-
-    let activeEl = null;
-    let showTimer = null;
-    let hideTimer = null;
-    let lastHideTs = 0;
-
-    function restoreNativeTitle(el) {
-      if (!el || !el.dataset || el.dataset.abOrigTitle == null) return;
-      if (!el.hasAttribute('title') && el.dataset.abOrigTitle) {
-        el.setAttribute('title', el.dataset.abOrigTitle);
-      }
-      delete el.dataset.abOrigTitle;
-    }
-
-    function suppressNativeTitle(el) {
-      if (!el || !el.getAttribute) return '';
-      if (el.dataset && el.dataset.abOrigTitle) {
-        if (el.hasAttribute('title')) {
-          const fresh = el.getAttribute('title') || '';
-          el.dataset.abOrigTitle = fresh;
-          el.removeAttribute('title');
-          return fresh;
-        }
-        return el.dataset.abOrigTitle;
-      }
-      const dataTip = el.getAttribute('data-tip');
-      const nativeTitle = el.getAttribute('title');
-      if (nativeTitle) {
-        el.dataset.abOrigTitle = nativeTitle;
-        el.removeAttribute('title');
-        return dataTip || nativeTitle;
-      }
-      return dataTip || '';
-    }
-
-    function positionTip(target) {
-      const r = target.getBoundingClientRect();
-      if (!r || (r.width === 0 && r.height === 0)) return false;
-      tip.style.left = '-9999px';
-      tip.style.top = '-9999px';
-      const tr = tip.getBoundingClientRect();
-      const gap = 7;
-      let top = r.bottom + gap;
-      if (top + tr.height > window.innerHeight - 8 && r.top - tr.height - gap >= 8) {
-        top = r.top - tr.height - gap;
-      }
-      let left = r.left + (r.width - tr.width) / 2;
-      left = Math.max(8, Math.min(window.innerWidth - tr.width - 8, left));
-      tip.style.left = Math.round(left) + 'px';
-      tip.style.top = Math.round(top) + 'px';
-      return true;
-    }
-
-    function hideNow() {
-      if (showTimer) { clearTimeout(showTimer); showTimer = null; }
-      if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
-      if (tip.classList.contains('show')) {
-        tip.classList.remove('show');
-        lastHideTs = Date.now();
-      }
-      if (activeEl) {
-        restoreNativeTitle(activeEl);
-        activeEl = null;
-      }
-    }
-
-    function showFor(target) {
-      if (!target || !target.isConnected) { hideNow(); return; }
-      if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
-      if (activeEl && activeEl !== target) restoreNativeTitle(activeEl);
-      activeEl = target;
-      const text = suppressNativeTitle(target).trim();
-      if (!text) { hideNow(); return; }
-      if (showTimer) { clearTimeout(showTimer); showTimer = null; }
-      const delay = (Date.now() - lastHideTs < 200 || tip.classList.contains('show')) ? 80 : 240;
-      showTimer = setTimeout(() => {
-        showTimer = null;
-        if (!activeEl || activeEl !== target || !target.isConnected) return;
-        tip.textContent = text;
-        if (positionTip(target)) tip.classList.add('show');
-      }, delay);
-    }
-
-    document.addEventListener('pointerover', (e) => {
-      if (e.pointerType && e.pointerType !== 'mouse') { hideNow(); return; }
-      const rawTarget = e.target && e.target.closest ? e.target.closest(TIP_SEL) : null;
-      if (!rawTarget) {
-        if (activeEl) hideNow();
-        return;
-      }
-      if (activeEl === rawTarget) return;
-      showFor(rawTarget);
-    }, true);
-
-    document.addEventListener('pointerout', (e) => {
-      if (!activeEl) return;
-      const rel = e.relatedTarget;
-      if (rel && activeEl.contains(rel)) return;
-      if (e.target === activeEl || (e.target && activeEl.contains(e.target))) {
-        hideNow();
-      }
-    }, true);
-
-    document.addEventListener('focusin', (e) => {
-      const t = e.target && e.target.closest ? e.target.closest(TIP_SEL) : null;
-      if (t && t.matches && t.matches(':focus-visible')) showFor(t);
-    }, true);
-    document.addEventListener('focusout', () => hideNow(), true);
-    ['pointerdown', 'click', 'keydown'].forEach((ev) => document.addEventListener(ev, hideNow, true));
-    window.addEventListener('scroll', hideNow, true);
-    window.addEventListener('resize', hideNow, { passive: true });
-    window.addEventListener('blur', hideNow);
+    if (window.ABUI) ABUI.tooltip.init();
   }
 
   window.addEventListener('DOMContentLoaded', async () => {

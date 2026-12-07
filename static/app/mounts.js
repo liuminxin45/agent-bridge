@@ -2,12 +2,7 @@
   'use strict';
 
   const MAX_LIVE_TABS = 6;
-  const ICO_APPS = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>';
-  const ICO_PLUS = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
-  const ICO_EXT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
-  const ICO_EDIT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
-  const ICO_DEL = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-  const ICO_CLOSE_SM = '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+  function ui() { return window.ABUI || {}; }
   const MONO_GRADIENTS = [
     ['#1a73e8', '#0b57d0'],
     ['#0f9d58', '#0b8043'],
@@ -139,7 +134,7 @@
       const tip = !n.online ? '节点离线' : (!n.supported ? '节点版本较旧，尚未支持应用' : '在线');
       pills.push(
         `<button type="button" class="web-filter-chip${filterNode === n.id ? ' active' : ''}" title="${esc(tip)}" onclick="BridgeMounts.setFilter('${esc(n.id)}')">` +
-        `<span class="health-dot ${stDot}"></span>` +
+        ui().statusDot(stDot) +
         `<span>${esc(n.name || n.id)}</span>` +
         `<span>${cnt}</span>` +
         `</button>`
@@ -154,7 +149,7 @@
     renderNodeFilter();
 
     if (loading && !loadedOnce) {
-      host.innerHTML = '<div class="side-empty">正在聚合各节点应用…</div>';
+      host.innerHTML = ui().emptyState({ title: '正在聚合各节点应用…' });
       return;
     }
 
@@ -187,14 +182,14 @@
       if (q) {
         host.innerHTML = `<div class="web-empty"><div>未找到匹配 “${esc(searchQ)}” 的应用</div>${note}</div>`;
       } else {
-        host.innerHTML =
-          `<div class="web-empty">` +
-          `<div class="web-empty-ico">${ICO_APPS}</div>` +
-          `<div class="web-empty-title">还没有添加任何应用</div>` +
-          `<div class="web-empty-sub">添加本地开发服务（如 <code>http://127.0.0.1:8188</code>）、路由器/NAS 内网面板，或需经节点网络访问的公网页面，即可在任意 Tailscale 设备内嵌打开。</div>` +
-          note +
-          `<button type="button" class="icon-btn tonal" title="添加应用" aria-label="添加应用" onclick="BridgeMounts.openModal()">${ICO_PLUS}</button>` +
-          `</div>`;
+        host.innerHTML = ui().emptyState({
+          icon: 'grid',
+          title: '还没有添加任何应用',
+          subtitleHtml: '添加本地开发服务（如 <code>http://127.0.0.1:8188</code>）、路由器/NAS 内网面板，或需经节点网络访问的公网页面，即可在任意 Tailscale 设备内嵌打开。',
+          note: unsupportedOfflineNotes.length ? `提示：${unsupportedOfflineNotes.join('、')}` : '',
+          actionHtml: ui().iconButton({ icon: 'plus', iconSize: 16, strokeWidth: 2.2, variant: 'tonal', title: '添加应用', ariaLabel: '添加应用', onclick: 'BridgeMounts.openModal()' }),
+          compact: false,
+        });
       }
       return;
     }
@@ -232,9 +227,9 @@
           `<span class="web-card-mono" style="display:none;background:linear-gradient(135deg,${c1},${c2})">${letter}</span>` +
           `</div>` +
           `<div class="web-card-acts" onclick="event.stopPropagation()">` +
-          `<button type="button" class="icon-btn sm" title="新标签直连打开" aria-label="新标签直连" onclick="BridgeMounts.openCardExternal('${esc(node.id)}','${esc(mount.id)}')">${ICO_EXT}</button>` +
-          `<button type="button" class="icon-btn sm" title="编辑" aria-label="编辑" onclick="BridgeMounts.openModal('${esc(node.id)}','${esc(mount.id)}')">${ICO_EDIT}</button>` +
-          `<button type="button" class="icon-btn sm danger" title="删除" aria-label="删除" onclick="BridgeMounts.removeMount('${esc(node.id)}','${esc(mount.id)}')">${ICO_DEL}</button>` +
+          ui().iconButton({ size: 'sm', icon: 'external', iconSize: 14, title: '新标签直连打开', ariaLabel: '新标签直连', onclick: `BridgeMounts.openCardExternal('${esc(node.id)}','${esc(mount.id)}')` }) +
+          ui().iconButton({ size: 'sm', icon: 'edit', iconSize: 14, title: '编辑', ariaLabel: '编辑', onclick: `BridgeMounts.openModal('${esc(node.id)}','${esc(mount.id)}')` }) +
+          ui().iconButton({ size: 'sm', variant: 'danger', icon: 'close', iconSize: 14, strokeWidth: 2.2, title: '删除', ariaLabel: '删除', onclick: `BridgeMounts.removeMount('${esc(node.id)}','${esc(mount.id)}')` }) +
           `</div>` +
           `</div>` +
           `<div class="web-card-title">${esc(mount.name || mount.id)}${isLive ? '<span class="web-live-dot" title="标签页运行中"></span>' : ''}</div>` +
@@ -271,7 +266,7 @@
         return (
           `<div class="web-tab${on ? ' active' : ''}" onclick="BridgeMounts.activateTab('${esc(t.key)}')">` +
           `<span class="web-tab-lbl" title="${esc(nodePrefix + label)}">${esc(nodePrefix + label)}</span>` +
-          `<button type="button" class="web-tab-x" title="关闭标签" aria-label="关闭" onclick="event.stopPropagation();BridgeMounts.closeTab('${esc(t.key)}')">${ICO_CLOSE_SM}</button>` +
+          `<button type="button" class="web-tab-x" title="关闭标签" aria-label="关闭" onclick="event.stopPropagation();BridgeMounts.closeTab('${esc(t.key)}')">${ui().icon('close', { size: 11, strokeWidth: 2.4 })}</button>` +
           `</div>`
         );
       }).join('');

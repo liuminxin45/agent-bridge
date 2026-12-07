@@ -2,22 +2,23 @@
   'use strict';
 
   function app() { return window.BridgeApp || {}; }
-  function esc(s) { return app().esc ? app().esc(s) : String(s == null ? '' : s); }
+  function ui() { return window.ABUI || {}; }
+  function esc(s) { return app().esc ? app().esc(s) : (ui().esc ? ui().esc(s) : String(s == null ? '' : s)); }
 
-  const ICO_WARN = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--warn)"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
-  const ICO_LIST = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--plan)"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>';
-  const ICO_HELP = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--accent)"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
-  const ICO_PLAN = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--plan)"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>';
-  const ICO_DONE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="color:var(--ok);flex-shrink:0"><polyline points="20 6 9 17 4 12"/></svg>';
-  const ICO_RUN = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" style="color:var(--accent);flex-shrink:0;animation:spin 0.9s linear infinite"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
-  const ICO_WAIT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--ink-faint);flex-shrink:0"><circle cx="12" cy="12" r="8"/></svg>';
-  const ICO_SKIP = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--ink-muted);flex-shrink:0"><polyline points="13 17 18 12 13 7"/><polyline points="6 17 11 12 6 7"/></svg>';
-  const ICO_FAIL = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" style="color:var(--danger);flex-shrink:0"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-  const ICO_PLAY = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
-  const ICO_RETRY = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
-  const ICO_CLOSE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-  const ICO_EDIT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
-  const ICO_HOME = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg>';
+  const ICO_WARN = ui().icon('warn', { size: 15, color: 'var(--warn)' });
+  const ICO_LIST = ui().icon('list', { size: 15, color: 'var(--plan)' });
+  const ICO_HELP = ui().icon('help', { size: 15, color: 'var(--accent)' });
+  const ICO_PLAN = ui().icon('plan', { size: 15, color: 'var(--plan)' });
+  const ICO_DONE = ui().icon('check', { size: 14, strokeWidth: 2.4, style: 'color:var(--ok);flex-shrink:0' });
+  const ICO_RUN = ui().icon('spin', { size: 14, strokeWidth: 2.2, style: 'color:var(--accent);flex-shrink:0;animation:spin 0.9s linear infinite' });
+  const ICO_WAIT = ui().icon('waitCircle', { size: 14, style: 'color:var(--ink-faint);flex-shrink:0' });
+  const ICO_SKIP = ui().icon('skip', { size: 14, style: 'color:var(--ink-muted);flex-shrink:0' });
+  const ICO_FAIL = ui().icon('close', { size: 14, strokeWidth: 2.2, style: 'color:var(--danger);flex-shrink:0' });
+  const ICO_PLAY = ui().icon('play', { size: 14 });
+  const ICO_RETRY = ui().icon('refresh', { size: 14 });
+  const ICO_CLOSE = ui().icon('close', { size: 14, strokeWidth: 2.2 });
+  const ICO_EDIT = ui().icon('edit', { size: 14 });
+  const ICO_HOME = ui().icon('home', { size: 14 });
 
   function runAction(act, retryFn, btn) {
     const a = app();
@@ -103,9 +104,9 @@
       `<div class="ab-card-head"><span class="dd-opt-row">${ICO_WARN}<span>执行已中断</span></span></div>` +
       `<div class="ab-err-detail">${esc(reason || '连接或服务中断，可恢复继续。')}</div>` +
       `<div class="ab-card-acts">` +
-      `<button type="button" class="icon-btn primary" title="继续执行" aria-label="继续" data-act="continue">${ICO_PLAY}</button>` +
-      `<button type="button" class="icon-btn" title="重试" aria-label="重试" data-act="retry">${ICO_RETRY}</button>` +
-      `<button type="button" class="icon-btn" title="忽略" aria-label="忽略" data-act="dismiss">${ICO_CLOSE}</button>` +
+      ui().iconButton({ icon: 'play', iconSize: 14, variant: 'primary', title: '继续执行', ariaLabel: '继续', attrs: 'data-act="continue"' }) +
+      ui().iconButton({ icon: 'refresh', iconSize: 14, title: '重试', ariaLabel: '重试', attrs: 'data-act="retry"' }) +
+      ui().iconButton({ icon: 'close', iconSize: 14, strokeWidth: 2.2, title: '忽略', ariaLabel: '忽略', attrs: 'data-act="dismiss"' }) +
       `</div>`;
 
     card.querySelectorAll('button[data-act]').forEach((btn) => {
@@ -150,7 +151,7 @@
     const startCollapsed = Boolean(collapsible && done === total);
     const ico = { completed: ICO_DONE, in_progress: ICO_RUN, pending: ICO_WAIT, skipped: ICO_SKIP, failed: ICO_FAIL };
     const chev = collapsible
-      ? '<span class="ab-steps-chev"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></span>'
+      ? `<span class="ab-steps-chev">${ui().icon('chevDown', { size: 13, strokeWidth: 2.3 })}</span>`
       : '';
 
     const card = document.createElement('div');
@@ -158,9 +159,9 @@
     card.innerHTML =
       `<div class="ab-card-head">` +
       `<span class="dd-opt-row">${ICO_LIST}<span>计划进度</span></span>` +
-      `<span class="dd-opt-row"><span class="tag plan">${done}/${total} (${pct}%)</span>${chev}</span>` +
+      `<span class="dd-opt-row">${ui().badge({ text: `${done}/${total} (${pct}%)`, variant: 'plan' })}${chev}</span>` +
       `</div>` +
-      `<div class="ab-progress-track"><div class="ab-progress-fill" style="width:${pct}%"></div></div>` +
+      ui().progressBar(pct) +
       (explanation ? `<div class="ab-pstep-expl">${esc(explanation)}</div>` : '') +
       `<div class="ab-pstep-list">` +
       planSteps.map((s) => (
@@ -190,7 +191,7 @@
     card.dataset.iid = iid;
 
     const badge = isResolved
-      ? '<span class="icon-btn" style="width:22px;height:22px;color:var(--ok);pointer-events:none" title="已提交"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><polyline points="20 6 9 17 4 12"/></svg></span>'
+      ? `<span class="icon-btn" style="width:22px;height:22px;color:var(--ok);pointer-events:none" title="已提交">${ui().icon('check', { size: 14, strokeWidth: 2.4 })}</span>`
       : (isExpired ? `<span class="icon-btn" style="width:22px;height:22px;color:var(--ink-muted);pointer-events:none" title="已结束">${ICO_CLOSE}</span>` : '');
 
     card.innerHTML =
@@ -327,10 +328,10 @@
     const card = document.createElement('div');
     card.className = 'ab-card ab-plan-card';
     const badge = isResolved
-      ? '<span class="icon-btn" style="width:22px;height:22px;color:var(--ok);pointer-events:none" title="已确认"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><polyline points="20 6 9 17 4 12"/></svg></span>'
+      ? `<span class="icon-btn" style="width:22px;height:22px;color:var(--ok);pointer-events:none" title="已确认">${ui().icon('check', { size: 14, strokeWidth: 2.4 })}</span>`
       : '';
-    const iconExp = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
-    const iconCol = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>';
+    const iconExp = ui().icon('chevDown', { size: 14, strokeWidth: 2 });
+    const iconCol = ui().icon('chevUp', { size: 14, strokeWidth: 2 });
     card.innerHTML =
       `<div class="ab-card-head">` +
       `<span class="dd-opt-row">${ICO_PLAN}<span>实施计划</span></span>` +
@@ -339,8 +340,8 @@
       `<div class="ab-plan-body bubble" style="width:100%;max-width:100%;padding:12px 14px">${a.md ? a.md(pr.plan) : esc(pr.plan)}</div>` +
       (!isResolved && pr.interactionId
         ? `<div class="ab-card-acts">` +
-          `<button type="button" class="ab-btn primary" data-approve="1">批准</button>` +
-          `<button type="button" class="icon-btn" title="修改计划" aria-label="修改计划" data-revise="1">${ICO_EDIT}</button>` +
+          ui().button({ label: '批准', variant: 'primary', attrs: 'data-approve="1"' }) +
+          ui().iconButton({ icon: 'edit', iconSize: 14, title: '修改计划', ariaLabel: '修改计划', attrs: 'data-revise="1"' }) +
           `</div>`
         : '');
 

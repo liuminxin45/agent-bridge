@@ -2,7 +2,7 @@
   'use strict';
 
   const NOTIFY_KEY = 'ab_desktop_notify_v3';
-  const ICO_SPIN = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
+  function ui() { return window.ABUI || {}; }
   let evSource = null;
   let lastSeq = 0;
   let liveEvents = [];
@@ -122,13 +122,13 @@
       `<option value="node."${typeFilter === 'node.' ? ' selected' : ''}>节点状态</option>` +
       `</select>` +
       `<div style="display:flex;gap:4px;align-items:center">` +
-      `<button type="button" class="icon-btn${notifyOn ? ' active' : ''}" id="evDeskNotifBtn" title="${notifyOn ? '桌面通知已开启（点击关闭）' : '开启桌面通知'}" aria-label="桌面通知"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></button>` +
-      `<button type="button" class="icon-btn" id="evRefreshBtn" title="拉取最新事件" aria-label="刷新事件"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button>` +
+      ui().iconButton({ id: 'evDeskNotifBtn', variant: notifyOn ? 'active' : '', icon: 'bell', iconSize: 15, title: notifyOn ? '桌面通知已开启（点击关闭）' : '开启桌面通知', ariaLabel: '桌面通知' }) +
+      ui().iconButton({ id: 'evRefreshBtn', icon: 'refresh', iconSize: 15, title: '拉取最新事件', ariaLabel: '刷新事件' }) +
       `</div></div>` +
       `<div id="evRowsWrap">${filtered.map((e, idx) => {
         const d = e.data || {};
         const jumpBtn = (d.agent && d.sessionId)
-          ? `<button type="button" class="msg-tool-btn" title="跳转会话" aria-label="跳转会话" data-jump="${idx}"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg></button>` : '';
+          ? `<button type="button" class="msg-tool-btn" title="跳转会话" aria-label="跳转会话" data-jump="${idx}">${ui().icon('external', { size: 13 })}</button>` : '';
         return `<div class="ev-card">` +
           `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">` +
           `<div><span class="ev-type-pill">${esc(e.type)}</span> <span style="font-size:12px;color:var(--ink-secondary);margin-left:4px">${esc(e.subject || '')}</span></div>` +
@@ -137,7 +137,7 @@
           `<details style="margin-top:6px"><summary style="cursor:pointer;font-size:12px;color:var(--ink-muted)">查看标准 CloudEvents JSON</summary>` +
           `<pre class="ev-json">${esc(JSON.stringify(e, null, 2))}</pre></details>` +
           `</div>`;
-      }).join('') || '<div class="side-empty">暂无历史事件</div>'}</div>`;
+      }).join('') || ui().emptyState({ title: '暂无历史事件' })}</div>`;
 
     document.getElementById('evTypeFilter').onchange = (ev) => {
       typeFilter = ev.target.value;
@@ -193,7 +193,7 @@
       `<div class="ab-field"><label>回调 URL (HTTP / HTTPS)</label><input id="whUrl" placeholder="https://example.com/hook"></div>` +
       `<div class="ab-field"><label>负载协议格式</label><select id="whMode">${modes.map((m) => `<option value="${esc(m)}">${esc(m === 'cloudevents' ? 'cloudevents (CloudEvents 1.0 标准 JSON · 推荐)' : m)}</option>`).join('')}</select></div>` +
       `<div class="ab-field"><label>订阅事件过滤</label><div id="whPresets" style="display:flex;flex-wrap:wrap;gap:8px;font-size:12.5px">${presets.map(([val, lbl], i) => `<label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" value="${esc(val)}" ${i === 0 ? 'checked' : ''}>${esc(lbl)}</label>`).join('')}</div></div>` +
-      `<div class="ab-field"><label>HMAC-SHA256 签名密钥（可选，请求头 X-AgentBridge-Signature-256）</label><div style="display:flex;gap:6px;align-items:center"><input id="whSecret" style="flex:1;font-family:var(--font-mono)" placeholder="留空表示不签名"><button type="button" class="icon-btn" id="whGenSec" title="随机生成密钥" aria-label="随机生成密钥"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg></button></div></div>` +
+      `<div class="ab-field"><label>HMAC-SHA256 签名密钥（可选，请求头 X-AgentBridge-Signature-256）</label><div style="display:flex;gap:6px;align-items:center"><input id="whSecret" style="flex:1;font-family:var(--font-mono)" placeholder="留空表示不签名">${ui().iconButton({ id: 'whGenSec', icon: 'shuffle', iconSize: 15, title: '随机生成密钥', ariaLabel: '随机生成密钥' })}</div></div>` +
       `<button type="button" class="ab-btn-primary" id="whCreateBtn">保存</button>` +
       `</div></details>` +
       `<div id="whListWrap">${hooks.map((h) => {
@@ -201,16 +201,16 @@
         const lastOk = st.last_status != null ? `最近状态 HTTP ${st.last_status}` : '尚无投递记录';
         return `<div class="ev-card" data-whid="${esc(h.id)}">` +
           `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">` +
-          `<div><b>${esc(h.name)}</b> <span class="tag">${esc(h.payload_mode || 'cloudevents')}</span> ${h.enabled ? '<span class="tag run">启用中</span>' : '<span class="tag kill">已停用</span>'}</div>` +
+          `<div><b>${esc(h.name)}</b> ${ui().badge({ text: h.payload_mode || 'cloudevents' })} ${ui().badge({ text: h.enabled ? '启用中' : '已停用', variant: h.enabled ? 'run' : 'kill' })}</div>` +
           `<div style="display:flex;gap:4px;align-items:center">` +
-          `<button type="button" class="icon-btn" title="发送测试事件" aria-label="测试回调" data-test="${esc(h.id)}"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></button>` +
-          `<button type="button" class="icon-btn" title="${h.enabled ? '停用回调' : '启用回调'}" aria-label="${h.enabled ? '停用' : '启用'}" data-toggle="${esc(h.id)}" data-next="${h.enabled ? '0' : '1'}">${h.enabled ? '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>' : '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"/></svg>'}</button>` +
-          `<button type="button" class="icon-btn" style="color:var(--danger)" title="删除回调" aria-label="删除回调" data-del="${esc(h.id)}"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>` +
+          ui().iconButton({ icon: 'exec', iconSize: 15, title: '发送测试事件', ariaLabel: '测试回调', attrs: `data-test="${esc(h.id)}"` }) +
+          ui().iconButton({ icon: h.enabled ? 'pause' : 'play', iconSize: 15, title: h.enabled ? '停用回调' : '启用回调', ariaLabel: h.enabled ? '停用' : '启用', attrs: `data-toggle="${esc(h.id)}" data-next="${h.enabled ? '0' : '1'}"` }) +
+          ui().iconButton({ variant: 'danger', icon: 'trash', iconSize: 15, title: '删除回调', ariaLabel: '删除回调', attrs: `data-del="${esc(h.id)}"` }) +
           `</div></div>` +
           `<div style="font-family:var(--font-mono);font-size:12px;color:var(--ink-secondary);margin-top:5px;word-break:break-all">${esc(h.url)}</div>` +
           `<div style="font-size:11.5px;color:var(--ink-muted);margin-top:5px">事件: ${esc((h.events || ['*']).join(', '))} · 成功 ${st.ok_count || 0} / 失败 ${st.fail_count || 0} · ${esc(lastOk)}${st.last_error ? ' · ' + esc(st.last_error) : ''}</div>` +
           `</div>`;
-      }).join('') || '<div class="side-empty">尚未注册任何 Webhook。任何外部服务都可以通过上方表单或 POST /api/webhooks 订阅事件。</div>'}</div>`;
+      }).join('') || ui().emptyState({ title: '尚未注册任何 Webhook。任何外部服务都可以通过上方表单或 POST /api/webhooks 订阅事件。' })}</div>`;
 
     document.getElementById('whGenSec').onclick = () => {
       document.getElementById('whSecret').value = genSecret();
@@ -250,7 +250,7 @@
       b.onclick = async () => {
         const origHtml = b.innerHTML;
         b.disabled = true;
-        b.innerHTML = ICO_SPIN;
+        b.innerHTML = ui().icon('spin', { size: 15, strokeWidth: 2 });
         b.classList.add('spinning');
         try {
           const j = await fetch('/api/webhooks/test', {

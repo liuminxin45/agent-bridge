@@ -21,7 +21,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/theme.css?v=5.6">
+  <link rel="stylesheet" href="/static/app/ui.css?v=5.8">
+  <link rel="stylesheet" href="/static/app/theme.css?v=5.8">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -33,9 +34,6 @@
         <svg class="dd-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
       </button>
       <div id="nodePop" class="dd-menu node-pop" role="menu"></div>
-      <span class="side-brand" title="Agent Bridge" aria-label="Agent Bridge">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L14.8 8.2L21 11L14.8 13.8L12 20L9.2 13.8L3 11L9.2 8.2L12 2Z"/></svg>
-      </span>
       <div class="side-top-acts">
         <button id="newChatBtn" type="button" class="icon-btn" title="新建会话" aria-label="新建会话" onclick="openNewChatModal()">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="12" y1="7" x2="12" y2="13"/><line x1="9" y1="10" x2="15" y2="10"/></svg>
@@ -58,7 +56,7 @@
       <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
         <span class="tab-logo">
           <svg id="qring-agy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-          <img class="brand-logo" src="/static/brands/antigravity.svg?v=5.6" alt="" draggable="false">
+          <img class="brand-logo" src="/static/brands/antigravity.svg?v=5.8" alt="" draggable="false">
           <span id="dot-agy" class="tab-status" aria-hidden="true"></span>
         </span>
         <span class="tab-single-name">Antigravity</span>
@@ -66,7 +64,7 @@
       <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
         <span class="tab-logo">
           <svg id="qring-codex" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-          <img class="brand-logo" src="/static/brands/codex.png?v=5.6" alt="" draggable="false">
+          <img class="brand-logo" src="/static/brands/codex.png?v=5.8" alt="" draggable="false">
           <span id="dot-codex" class="tab-status" aria-hidden="true"></span>
         </span>
         <span class="tab-single-name">Codex</span>
@@ -74,7 +72,7 @@
       <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
         <span class="tab-logo">
           <svg id="qring-workbuddy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-          <img class="brand-logo" src="/static/brands/workbuddy.svg?v=5.6" alt="" draggable="false">
+          <img class="brand-logo" src="/static/brands/workbuddy.svg?v=5.8" alt="" draggable="false">
           <span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span>
         </span>
         <span class="tab-single-name">WorkBuddy</span>
@@ -379,7 +377,7 @@
       <div class="ab-field">
         <input id="cmdInput" type="search" placeholder="输入命令或切换动作…" oninput="renderCmdPalette()">
       </div>
-      <div id="cmdList"></div>
+      <div id="cmdList" class="ab-menu-list"></div>
     </div>
   </div>
 </div>
@@ -536,14 +534,14 @@
 <div id="mobileSheet" class="ab-sheet" onclick="if(event.target===this)closeSheet('mobileSheet')">
   <div class="ab-sheet-card">
     <div class="ab-sheet-grip"></div>
-    <div id="mobileSheetBody" style="display:flex;flex-direction:column;gap:8px"></div>
+    <div id="mobileSheetBody" class="ab-sheet-body"></div>
   </div>
 </div>
 
 <div id="msgActionSheet" class="ab-sheet" onclick="if(event.target===this)closeSheet('msgActionSheet')">
   <div class="ab-sheet-card">
     <div class="ab-sheet-grip"></div>
-    <div id="msgActionBody" style="display:flex;flex-direction:column;gap:8px"></div>
+    <div id="msgActionBody" class="ab-sheet-body"></div>
   </div>
 </div>
 
@@ -554,11 +552,12 @@
 <div id="toast" class="toast"></div>
 
 <script src="/static/marked.min.js"></script>
-<script src="/static/app/idb.js?v=5.6"></script>
-<script src="/static/app/cards.js?v=5.6"></script>
-<script src="/static/app/webhooks.js?v=5.6"></script>
-<script src="/static/app/mounts.js?v=5.6"></script>
-<script src="/static/app/updater.js?v=5.6"></script>
-<script src="/static/app/main.js?v=5.6"></script>
+<script src="/static/app/idb.js?v=5.8"></script>
+<script src="/static/app/ui.js?v=5.8"></script>
+<script src="/static/app/cards.js?v=5.8"></script>
+<script src="/static/app/webhooks.js?v=5.8"></script>
+<script src="/static/app/mounts.js?v=5.8"></script>
+<script src="/static/app/updater.js?v=5.8"></script>
+<script src="/static/app/main.js?v=5.8"></script>
 </body>
 </html>

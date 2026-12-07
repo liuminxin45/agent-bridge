@@ -6,11 +6,7 @@
   let pollTimer = null;
   let loadSeq = 0;
 
-  const ICO_APPLY = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
-  const ICO_PUSH = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
-  const ICO_CANCEL = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>';
-  const ICO_GH = '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.31.1-2.72 0 0 .84-.28 2.75 1.05A9.38 9.38 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.46.1 2.72.64.72 1.03 1.64 1.03 2.76 0 3.94-2.34 4.81-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.81 0 .27.18.59.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg>';
-  const ICO_TRASH = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
+  function ui() { return window.ABUI || {}; }
 
   function app() { return window.BridgeApp || {}; }
   function esc(s) { return app().esc ? app().esc(s) : String(s == null ? '' : s); }
@@ -84,7 +80,7 @@
     const body = document.getElementById('updateModalBody');
     if (!body) return;
     if (!allData) {
-      body.innerHTML = '<div class="side-empty">加载版本与更新状态中…</div>';
+      body.innerHTML = ui().emptyState({ title: '加载版本与更新状态中…' });
       return;
     }
 
@@ -102,12 +98,12 @@
       let acts = '';
       if (n.online && n.supported) {
         if (st === 'waiting_idle') {
-          acts += `<button type="button" class="icon-btn warn" title="取消等待更新" aria-label="取消等待更新" onclick="BridgeUpdater.cancelNode('${esc(n.id)}')">${ICO_CANCEL}</button>`;
+          acts += ui().iconButton({ variant: 'warn', icon: 'cancelCircle', iconSize: 15, title: '取消等待更新', ariaLabel: '取消等待更新', onclick: `BridgeUpdater.cancelNode('${esc(n.id)}')` });
         } else if (!isGit && n.updateAvailable && !isActiveState(st)) {
-          acts += `<button type="button" class="icon-btn primary" title="立即更新至 ${esc(latV)}" aria-label="立即更新" onclick="BridgeUpdater.applyNode('${esc(n.id)}')">${ICO_APPLY}</button>`;
+          acts += ui().iconButton({ variant: 'primary', icon: 'download', iconSize: 15, strokeWidth: 2.1, title: `立即更新至 ${latV}`, ariaLabel: '立即更新', onclick: `BridgeUpdater.applyNode('${esc(n.id)}')` });
         }
         if (n.remote && (n.updateAvailable || !n.latest) && !isActiveState(st)) {
-          acts += `<button type="button" class="icon-btn accent" title="经本机拉取并推送至此节点" aria-label="推送更新" onclick="BridgeUpdater.pushNode('${esc(n.id)}')">${ICO_PUSH}</button>`;
+          acts += ui().iconButton({ variant: 'accent', icon: 'push', iconSize: 15, title: '经本机拉取并推送至此节点', ariaLabel: '推送更新', onclick: `BridgeUpdater.pushNode('${esc(n.id)}')` });
         }
       }
 
@@ -125,14 +121,14 @@
       return (
         `<div class="upd-node-card">` +
         `<div class="upd-node-head">` +
-        `<div class="upd-node-ident"><span class="health-dot ${n.online ? 'ok' : 'bad'}"></span><strong>${esc(n.name || n.id)}</strong><span class="upd-pill ${badge.cls}">${esc(badge.text)}</span></div>` +
+        `<div class="upd-node-ident">${ui().statusDot(n.online ? 'ok' : 'bad')}<strong>${esc(n.name || n.id)}</strong>${ui().badge({ text: badge.text, variant: badge.cls, pill: true })}</div>` +
         `<div class="upd-node-acts">${acts}</div>` +
         `</div>` +
         `<div class="upd-ver-row">` +
         `<span>当前 <b>${esc(curV)}</b></span>` +
         `<span>最新 <b>${esc(latV)}</b></span>` +
         `<span>${esc(fmtTime(n.lastCheckMs))}${esc(nextStr)}</span>` +
-        (isGit ? '<span class="upd-pill muted">Git 源码</span>' : '') +
+        (isGit ? ui().badge({ text: 'Git 源码', variant: 'muted', pill: true }) : '') +
         unsupportedHint +
         `</div>` +
         waitHint +
@@ -145,7 +141,7 @@
     const lat = primary.latest || (nodes.find((n) => n.latest) || {}).latest;
     const relHtml = lat ? (
       `<div class="upd-section">` +
-      `<div class="upd-sec-title"><span>Release ${esc(lat.tag)}</span>${lat.htmlUrl ? `<a class="icon-btn sm" href="${esc(lat.htmlUrl)}" target="_blank" rel="noopener" title="在 GitHub 查看 Release" aria-label="GitHub Release">${ICO_GH}</a>` : ''}</div>` +
+      `<div class="upd-sec-title"><span>Release ${esc(lat.tag)}</span>${lat.htmlUrl ? ui().iconButton({ tag: 'a', size: 'sm', icon: 'github', iconSize: 15, href: lat.htmlUrl, target: '_blank', rel: 'noopener', title: '在 GitHub 查看 Release', ariaLabel: 'GitHub Release' }) : ''}</div>` +
       (lat.asset ? `<div style="font-size:12px;color:var(--ink-muted);margin-bottom:6px">安装包：<code>${esc(lat.asset.name)}</code> (${Math.round((lat.asset.size || 0) / 1024)} KB)</div>` : '') +
       (lat.body ? `<pre class="upd-notes">${esc(lat.body)}</pre>` : '') +
       `</div>`
@@ -157,10 +153,13 @@
       `<div class="upd-section">` +
       `<div class="upd-sec-title"><span>自动更新设置（当前节点）</span><span style="font-weight:400;font-size:11.5px;color:var(--ink-muted)">认证源：${esc(tokenSrcLabel(cfg.tokenSource))}</span></div>` +
       `<div class="upd-form">` +
-      `<label class="upd-switch-row">` +
-      `<span class="upd-switch-meta"><strong>自动更新</strong><small>开启后每天自动检查 GitHub Release 并在所有任务结束后热更新重启</small></span>` +
-      `<span class="upd-toggle"><input id="updAutoSwitch" type="checkbox"${autoOn ? ' checked' : ''} onchange="BridgeUpdater.onAutoToggle(this.checked)"><span class="upd-slider"></span></span>` +
-      `</label>` +
+      ui().switchRow({
+        id: 'updAutoSwitch',
+        title: '自动更新',
+        desc: '开启后每天自动检查 GitHub Release 并在所有任务结束后热更新重启',
+        checked: autoOn,
+        onchange: 'BridgeUpdater.onAutoToggle(this.checked)',
+      }) +
       `<label class="wm-chk"><input id="updPreRel" type="checkbox"${cfg.includePrerelease ? ' checked' : ''}><span>包含 Pre-release 预发布版本</span></label>` +
       `<div class="upd-form-grid-3">` +
       `<div class="ab-field" style="margin:0"><label for="updRepo">GitHub 仓库 (owner/repo)</label><input id="updRepo" type="text" value="${esc(cfg.repo || 'liuminxin45/agent-bridge')}"></div>` +
@@ -171,7 +170,7 @@
       `<summary>高级选项与私有仓库鉴权</summary>` +
       `<div class="wm-adv-body">` +
       `<div class="ab-field" style="margin:0"><label for="updInterval">检查周期（分钟，1440 = 每天按上方时刻检查）</label><input id="updInterval" type="number" min="5" max="10080" value="${esc(cfg.checkIntervalMin || 1440)}"></div>` +
-      `<div class="ab-field" style="margin:0"><label for="updToken">GitHub Token（私有仓库无 gh CLI 登录时填写，留空保持当前）</label><div style="display:flex;gap:6px;align-items:center"><input id="updToken" type="password" style="flex:1;min-width:0" placeholder="${cfg.hasToken ? '已配置 Token (' + esc(cfg.tokenPreview || '****') + ')，留空保持不变' : 'ghp_... / github_pat_...'}">${cfg.tokenSource === 'config' ? `<button type="button" class="icon-btn danger" title="清除已保存 Token" aria-label="清除 Token" onclick="BridgeUpdater.saveConfig(true)">${ICO_TRASH}</button>` : ''}</div></div>` +
+      `<div class="ab-field" style="margin:0"><label for="updToken">GitHub Token（私有仓库无 gh CLI 登录时填写，留空保持当前）</label><div style="display:flex;gap:6px;align-items:center"><input id="updToken" type="password" style="flex:1;min-width:0" placeholder="${cfg.hasToken ? '已配置 Token (' + esc(cfg.tokenPreview || '****') + ')，留空保持不变' : 'ghp_... / github_pat_...'}">${cfg.tokenSource === 'config' ? ui().iconButton({ variant: 'danger', icon: 'trash', iconSize: 14, title: '清除已保存 Token', ariaLabel: '清除 Token', onclick: 'BridgeUpdater.saveConfig(true)' }) : ''}</div></div>` +
       `</div>` +
       `</details>` +
       `<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">` +

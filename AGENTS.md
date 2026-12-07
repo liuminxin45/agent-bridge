@@ -40,4 +40,5 @@
 
 ## UI 与交互设计规范
 
-所有前端样式、图标、Tooltip 交互、无边界渐变顶栏、M3 柔和动效与静态缓存版本同步要求均记录在 [docs/UI_DESIGN_SPEC.md](docs/UI_DESIGN_SPEC.md)。改动任意 `index.html` / `static/app/*` / 品牌图标前请先阅读并遵守该规范。
+- 全套设计令牌、纯 SVG 图标库、内部 UI 组件库（`static/app/ui.css` + `static/app/ui.js` 导出 `window.ABUI`）、菜单间距、无边界渐变顶栏、M3 Tooltip / 动效及静态缓存版本同步规范均记录在 [docs/UI_DESIGN_SPEC.md](docs/UI_DESIGN_SPEC.md)。
+- 改动任意 `index.html` / `static/app/*` / `static/brands/*` / `static/ui-kit.html` 前请先阅读并遵守该规范：优先复用 `ABUI.*` 组件与图标，同步更新 `index.html`、`static/sw.js`、`static/app/ui.js` 与 `static/ui-kit.html` 的 `?v=X.Y` 版本号，并通过 `/static/ui-kit.html` 与无头回归校验。

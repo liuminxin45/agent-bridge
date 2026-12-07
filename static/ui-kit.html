@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta id="metaThemeColor" name="theme-color" content="#f8fafd">
+  <title>Agent Bridge UI Kit &amp; Design System</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('bridge_theme');
+        if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) t = 'dark';
+        if (t === 'dark') {
+          document.documentElement.setAttribute('data-theme', 'dark');
+          var m = document.getElementById('metaThemeColor');
+          if (m) m.setAttribute('content', '#131314');
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app/ui.css?v=5.8">
+  <link rel="stylesheet" href="/static/app/theme.css?v=5.8">
+  <style>
+    html, body {
+      height: auto;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }
+    .uk-head {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      padding: calc(12px + env(safe-area-inset-top, 0px)) 24px 16px;
+      background: linear-gradient(180deg, var(--hdr-fade-top) 0%, var(--hdr-fade-mid) 72%, transparent 100%);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 80%, transparent 100%);
+      mask-image: linear-gradient(to bottom, #000 0%, #000 80%, transparent 100%);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .uk-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .uk-logo {
+      width: 34px;
+      height: 34px;
+      border-radius: 11px;
+      background: linear-gradient(135deg, #1a73e8, #0b57d0);
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      box-shadow: var(--shadow-xs);
+    }
+    .uk-title {
+      margin: 0;
+      font-size: var(--text-xl);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .uk-sub {
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+    }
+    .uk-nav {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .uk-nav a {
+      text-decoration: none;
+    }
+    .uk-main {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 6px 24px 56px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }
+    .uk-sec {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      scroll-margin-top: 78px;
+    }
+    .uk-sec-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .uk-sec-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+    .uk-sec-desc {
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+    }
+    .uk-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 14px;
+      align-items: start;
+    }
+    .uk-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 14px;
+      align-items: start;
+    }
+    .uk-panel {
+      background: var(--bg-surface);
+      border: 1px solid var(--line-subtle);
+      border-radius: var(--radius-md);
+      padding: 16px;
+      box-shadow: var(--shadow-xs);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .uk-panel-title {
+      font-size: var(--text-sm);
+      font-weight: 700;
+      color: var(--ink-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .uk-panel-title code {
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      color: var(--ink-muted);
+      background: var(--bg-code-inline);
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
+    }
+    .uk-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .uk-swatches {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+      gap: 10px;
+    }
+    .uk-swatch {
+      background: var(--bg-surface);
+      border: 1px solid var(--line-subtle);
+      border-radius: 12px;
+      padding: 8px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .uk-swatch-chip {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      flex-shrink: 0;
+    }
+    .uk-swatch-meta {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .uk-swatch-meta strong {
+      font-size: var(--text-sm);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .uk-swatch-meta code {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink-muted);
+    }
+    .uk-icon-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+      gap: 8px;
+    }
+    .uk-icon-cell {
+      padding: 10px 8px;
+      border-radius: 12px;
+      border: 1px solid var(--line-subtle);
+      background: var(--bg-surface-2);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      color: var(--ink);
+      cursor: default;
+      transition: border-color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard);
+    }
+    .uk-icon-cell:hover {
+      border-color: var(--accent-border);
+      background: var(--bg-hover);
+    }
+    .uk-icon-cell span {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink-muted);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .uk-static-menu {
+      position: static !important;
+      display: flex !important;
+      max-width: 100% !important;
+      max-height: none !important;
+      animation: none !important;
+      margin: 0 !important;
+    }
+    .uk-demo-hover {
+      background: var(--bg-hover) !important;
+    }
+    @media (max-width: 820px) {
+      .uk-head { padding: 10px 14px 12px; }
+      .uk-main { padding: 6px 14px 42px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="uk-head">
+    <div class="uk-brand">
+      <div class="uk-logo" id="ukLogo"></div>
+      <div>
+        <h1 class="uk-title">Agent Bridge Internal UI Kit</h1>
+        <div class="uk-sub" id="ukSub">Design System Tokens &amp; ABUI Component Showcase</div>
+      </div>
+    </div>
+    <nav class="uk-nav" aria-label="组件分区导航">
+      <a class="web-filter-chip" href="#sec-tokens">Tokens</a>
+      <a class="web-filter-chip" href="#sec-icons">Icons</a>
+      <a class="web-filter-chip" href="#sec-buttons">Buttons</a>
+      <a class="web-filter-chip" href="#sec-menus">Menus</a>
+      <a class="web-filter-chip" href="#sec-badges">Status &amp; Quota</a>
+      <a class="web-filter-chip" href="#sec-forms">Forms</a>
+      <a class="web-filter-chip" href="#sec-cards">Cards</a>
+      <a class="web-filter-chip" href="#sec-lists">Lists &amp; Tray</a>
+      <a class="web-filter-chip" href="#sec-overlays">Overlays</a>
+      <span id="ukActions" class="uk-row"></span>
+    </nav>
+  </header>
+
+  <main class="uk-main">
+    <!-- 1. Tokens -->
+    <section id="sec-tokens" class="uk-sec">
+      <div class="uk-sec-head">
+        <h2 class="uk-sec-title">1. 设计令牌（Color, Surface, Spacing, Radius &amp; Typography）</h2>
+        <span class="uk-sec-desc">所有语义变量统一定义于 <code>static/app/ui.css</code></span>
+      </div>
+      <div class="uk-swatches" id="ukSwatches"></div>
+      <div class="uk-grid-2">
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>字体与字号阶梯</span><code>--font-sans / --font-mono</code></div>
+          <div style="display:flex;flex-direction:column;gap:6px">
+            <div style="font-size:var(--text-2xl);font-weight:700">Heading 2XL (20px) · Agent Bridge</div>
+            <div style="font-size:var(--text-xl);font-weight:700">Heading XL (18px) · 应用总览</div>
+            <div style="font-size:var(--text-lg);font-weight:700">Header LG (15.5px) · 会话标题</div>
+            <div style="font-size:var(--text-base)">Body Base (14px) · 对话正文与长段落阅读文本</div>
+            <div style="font-size:var(--text-md)">Control MD (13px) · 菜单项、按钮、侧栏标题</div>
+            <div style="font-size:var(--text-sm);color:var(--ink-secondary)">Caption SM (12px) · 元信息、表单标签</div>
+            <div style="font-size:var(--text-xs);font-family:var(--font-mono);color:var(--ink-muted)">Mono XS (11px) · /api/admin/status · #12</div>
+          </div>
+        </div>
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>间距与圆角尺度</span><code>--menu-item-gap: 4px / --radius-*</code></div>
+          <div style="display:flex;flex-direction:column;gap:8px;font-size:var(--text-md)">
+            <div class="uk-row"><span class="tag accent">--menu-pad: 6px</span><span class="tag accent">--menu-item-gap: 4px</span><span class="tag accent">--radius-menu-item: 10px</span></div>
+            <div class="uk-row"><span class="tag">--list-item-gap: 2px</span><span class="tag">--row-h-group: 30px</span><span class="tag">--row-h-session: 32px</span></div>
+            <div class="uk-row"><span class="tag plan">--ease-standard / --ease-decel</span><span class="tag plan">--dur-fast: 160ms / --dur-med: 240ms</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. SVG Icons & Brand Logos -->
+    <section id="sec-icons" class="uk-sec">
+      <div class="uk-sec-head">
+        <h2 class="uk-sec-title">2. 纯 SVG 图标与品牌资源库（ABUI.ICONS &amp; ABUI.brandLogo）</h2>
+        <span class="uk-sec-desc" id="ukIconCount"></span>
+      </div>
+      <div class="uk-panel">
+        <div class="uk-panel-title"><span>Agent 品牌 Logo</span><code>ABUI.brandLogo(agent)</code></div>
+        <div class="uk-row" id="ukBrands"></div>
+      </div>
+      <div class="uk-icon-grid" id="ukIconGrid"></div>
+    </section>
+
+    <!-- 3. Buttons & Icon Buttons -->
+    <section id="sec-buttons" class="uk-sec">
+      <div class="uk-sec-head">
+        <h2 class="uk-sec-title">3. 按钮与图标阶梯（Buttons &amp; IconButton Ladder）</h2>
+        <span class="uk-sec-desc">工具栏统一图标 + M3 Tooltip；仅关键表单/审批使用简短 2 字胶囊按钮</span>
+      </div>
+      <div class="uk-grid-2">
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>IconButton 尺寸阶梯与变体</span><code>.icon-btn [.xs | .sm | .lg] [.tonal | .primary | .warn | .danger]</code></div>
+          <div class="uk-row" id="ukIconBtns"></div>
+        </div>
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>胶囊操作按钮与发送/停止控件</span><code>.ab-btn / .ab-btn-primary / .send-btn</code></div>
+          <div class="uk-row" id="ukCapsuleBtns"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Dropdown Menus & Popovers -->
+    <section id="sec-menus" class="uk-sec">
+      <div class="uk-sec-head">
+        <h2 class="uk-sec-title">4. 下拉与弹出菜单（统一 4px 间距与同心圆角）</h2>
+        <span class="uk-sec-desc">使用 Flex 列布局 + <code>gap: var(--menu-item-gap)</code>（4px），悬浮与激活胶囊互不贴连</span>
+      </div>
+      <div class="uk-grid-3">
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>节点切换菜单（#nodePop 对照图）</span><code>.dd-menu.on &gt; .mp-opt</code></div>
+          <div id="ukMenuNode" class="dd-menu on node-pop uk-static-menu"></div>
+        </div>
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>侧栏更多菜单（#sideMorePop）</span><code>.dd-menu.on &gt; .sm-agent-row + .mp-opt</code></div>
+          <div id="ukMenuSideMore" class="dd-menu on side-more-pop uk-static-menu"></div>
+        </div>
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>模型与深度切换（#modelPop）</span><code>.mp-list + .mp-seg</code></div>
+          <div id="ukMenuModel" class="dd-menu on hdr-pop uk-static-menu"></div>
+        </div>
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>会话更多动作（#chatMorePop）</span><code>.hm-more-item</code></div>
+          <div id="ukMenuChatMore" class="dd-menu on hdr-pop hdr-more-pop uk-static-menu"></div>
+        </div>
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>运行模式（#modePop）</span><code>.mp-opt</code></div>
+          <div id="ukMenuMode" class="dd-menu on comp-mode-pop uk-static-menu"></div>
+        </div>
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>命令列表（#cmdList / #slashPop）</span><code>.ab-menu-list &gt; .pop-item</code></div>
+          <div id="ukMenuCmd" class="dd-menu on uk-static-menu" style="width:100%"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Segmented Controls, Badges, Status & Quota -->
+    <section id="sec-badges" class="uk-sec">
+      <div class="uk-sec-head">
+        <h2 class="uk-sec-title">5. 分段控件、标签、状态点与周额度圆环</h2>
+        <span class="uk-sec-desc">三端共享状态色阶与仅展示周额度的单环刻度指示器</span>
+      </div>
+      <div class="uk-grid-2">
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>分段控件 &amp; 节点筛选胶囊</span><code>.ev-tabs / .ws-tabs / .web-filter-chip</code></div>
+          <div id="ukSegs" style="display:flex;flex-direction:column;gap:10px"></div>
+        </div>
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>标签、状态点与周额度环</span><code>.tag / .upd-pill / .tab-quota-ring</code></div>
+          <div id="ukBadges" style="display:flex;flex-direction:column;gap:12px"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. Forms & Controls -->
+    <section id="sec-forms" class="uk-sec">
+      <div class="uk-sec-head">
+        <h2 class="uk-sec-title">6. 表单输入、无边界选择器、开关与折叠面板</h2>
+        <span class="uk-sec-desc">统一圆角输入框与 SVG 矢量折叠指示器</span>
+      </div>
+      <div class="uk-grid-2">
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>输入框、搜索框与无边界 Select</span><code>.ab-field / .web-search-wrap / .ctl-select</code></div>
+          <div class="ab-field" style="margin-bottom:0">
+            <label for="ukInp1">工作区目录 (CWD)</label>
+            <input id="ukInp1" type="text" value="D:\Leo\agent-bridge">
+          </div>
+          <div class="uk-row">
+            <div class="web-search-wrap">
+              <svg class="s-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input type="search" placeholder="筛选应用名称或网址…">
+            </div>
+            <select class="ctl-select" aria-label="事件筛选示例">
+              <option>全部事件</option>
+              <option>回合生命周期</option>
+              <option>交互确认</option>
+            </select>
+          </div>
+        </div>
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>开关行与统一 &lt;details&gt; 折叠箭头</span><code>ABUI.switchRow / details &gt; summary</code></div>
+          <div id="ukSwitchHost"></div>
+          <details class="wm-adv" open>
+            <summary>高级转发选项（SVG 矢量 disclosure 箭头）</summary>
+            <div class="wm-adv-body">
+              <label class="wm-chk"><input type="checkbox" checked><span>继承该节点系统代理（本地环回自动直连）</span></label>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. Cards -->
+    <section id="sec-cards" class="uk-sec">
+      <div class="uk-sec-head">
+        <h2 class="uk-sec-title">7. 卡片组件体系（交互卡片、应用卡片与更新卡片）</h2>
+        <span class="uk-sec-desc">源自 <code>cards.js</code>、<code>mounts.js</code>、<code>updater.js</code> 的统一表面容器</span>
+      </div>
+      <div class="uk-grid-2" id="ukCardsHost"></div>
+    </section>
+
+    <!-- 8. Navigation Lists, Queued Tray & States -->
+    <section id="sec-lists" class="uk-sec">
+      <div class="uk-sec-head">
+        <h2 class="uk-sec-title">8. 侧栏项目树、排队托盘、骨架屏与空态</h2>
+        <span class="uk-sec-desc">纯缩进树（无左侧竖线）、固定行高（零加粗抖动）与队列拖拽排序样式</span>
+      </div>
+      <div class="uk-grid-2">
+        <div class="uk-panel" style="background:var(--bg-sidebar)">
+          <div class="uk-panel-title"><span>侧栏项目树（纯缩进 + 固定行高）</span><code>.group-header(30px) / .session-item(32px)</code></div>
+          <div id="ukTreeHost"></div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:14px">
+          <div class="uk-panel">
+            <div class="uk-panel-title"><span>排队托盘（Queued Turns Tray）</span><code>.queued-tray &gt; .qt-list &gt; .qt-item</code></div>
+            <div id="ukQueueHost"></div>
+          </div>
+          <div class="uk-panel">
+            <div class="uk-panel-title"><span>微光骨架屏与空态</span><code>ABUI.skeletonList / ABUI.emptyState</code></div>
+            <div id="ukStatesHost"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 9. Overlays & Feedback -->
+    <section id="sec-overlays" class="uk-sec">
+      <div class="uk-sec-head">
+        <h2 class="uk-sec-title">9. 浮层与反馈组件（Modal, Sheet, Toast &amp; Global M3 Tooltip）</h2>
+        <span class="uk-sec-desc">点击下方触发器实时体验 M3 柔和进场动画与悬浮 Tooltip 避让防重</span>
+      </div>
+      <div class="uk-panel">
+        <div class="uk-row" id="ukOverlayTriggers"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Live Showcase Modal -->
+  <div id="ukModal" class="ab-modal" onclick="if(event.target===this)ABUI.modal.close('ukModal')">
+    <div class="ab-dialog">
+      <div class="ab-dialog-head">
+        <span>Modal 对话框规范示例</span>
+        <div class="ab-dialog-head-acts" id="ukModalCloseHost"></div>
+      </div>
+      <div class="ab-dialog-body">
+        <p style="margin-top:0;color:var(--ink-secondary)">采用 <code>22px</code> 圆角、柔和 <code>abDialogIn (240ms)</code> 动效以及单行防换行标题栏。</p>
+        <div style="display:flex;justify-content:flex-end;gap:8px" id="ukModalFoot"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Live Showcase Bottom Sheet -->
+  <div id="ukSheet" class="ab-sheet" onclick="if(event.target===this)ABUI.sheet.close('ukSheet')">
+    <div class="ab-sheet-card">
+      <div class="ab-sheet-grip"></div>
+      <div class="ab-sheet-title">移动端 / 快捷底部面板</div>
+      <div class="ab-sheet-body" id="ukSheetBody"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script src="/static/app/ui.js?v=5.8"></script>
+  <script>
+    (function () {
+      'use strict';
+      const UI = window.ABUI;
+
+      function syncThemeMeta() {
+        const dark = UI.theme.get() === 'dark';
+        const m = document.getElementById('metaThemeColor');
+        if (m) m.setAttribute('content', dark ? '#131314' : '#f8fafd');
+        const actions = document.getElementById('ukActions');
+        if (actions) {
+          actions.innerHTML =
+            UI.iconButton({
+              id: 'ukThemeBtn',
+              variant: 'tonal',
+              icon: dark ? 'sun' : 'moon',
+              iconSize: 15,
+              title: dark ? '切换为浅色主题' : '切换为深色主题',
+              ariaLabel: '切换主题',
+              onclick: 'ukToggleTheme()',
+            }) +
+            UI.iconButton({
+              tag: 'a',
+              href: '/',
+              icon: 'home',
+              iconSize: 15,
+              title: '返回 Agent Bridge 主界面',
+              ariaLabel: '返回主界面',
+            });
+        }
+      }
+
+      window.ukToggleTheme = function () {
+        UI.theme.toggle();
+        syncThemeMeta();
+        renderSwatches();
+        renderMenus();
+      };
+
+      document.getElementById('ukLogo').innerHTML = UI.icon('thought', { size: 18, color: '#fff' });
+      document.getElementById('ukSub').textContent = `Internal Component Library v${UI.VERSION} · Google Material 3 Tokens & Pure SVG`;
+      syncThemeMeta();
+
+      function renderSwatches() {
+        const tokens = [
+          ['--bg-app', '主画布背景'],
+          ['--bg-sidebar', '侧边栏背景'],
+          ['--bg-surface', '卡片/浮层表面'],
+          ['--bg-surface-2', '次级表面'],
+          ['--bg-hover', '悬停高亮'],
+          ['--accent', '主题强调色'],
+          ['--accent-soft', 'Tonal / Active 底色'],
+          ['--ok-dot', '成功 / 运行中'],
+          ['--warn-dot', '警告 / 中断'],
+          ['--danger-dot', '危险 / 错误'],
+          ['--plan', 'Plan 规划模式'],
+          ['--line', '常规描边'],
+          ['--line-strong', '强描边（hover）'],
+          ['--tip-bg', 'M3 Tooltip 底色'],
+        ];
+        const cs = getComputedStyle(document.documentElement);
+        document.getElementById('ukSwatches').innerHTML = tokens.map(([k, desc]) => {
+          const val = cs.getPropertyValue(k).trim();
+          return `<div class="uk-swatch"><span class="uk-swatch-chip" style="background:var(${k})"></span><div class="uk-swatch-meta"><strong>${UI.esc(desc)}</strong><code>${UI.esc(k)}: ${UI.esc(val)}</code></div></div>`;
+        }).join('');
+      }
+      renderSwatches();
+
+      // Icons & Brands
+      const iconNames = Object.keys(UI.ICONS);
+      document.getElementById('ukIconCount').textContent = `共注册 ${iconNames.length} 个统一描边矢量图标（零 Emoji）`;
+      document.getElementById('ukBrands').innerHTML = ['agy', 'codex', 'workbuddy'].map((k) =>
+        `<span class="web-filter-chip">${UI.brandLogo(k, { size: 'sm' })}<span>${k}</span></span>`
+      ).join('');
+      document.getElementById('ukIconGrid').innerHTML = iconNames.map((name) =>
+        `<div class="uk-icon-cell" title="ABUI.icon('${UI.esc(name)}')">${UI.icon(name, { size: 18 })}<span>${UI.esc(name)}</span></div>`
+      ).join('');
+
+      // Buttons
+      document.getElementById('ukIconBtns').innerHTML =
+        UI.iconButton({ size: 'xs', icon: 'copy', iconSize: 13, title: 'xs (24px)' }) +
+        UI.iconButton({ size: 'sm', icon: 'edit', iconSize: 14, title: 'sm (28px)' }) +
+        UI.iconButton({ icon: 'newChat', iconSize: 16, title: '默认 (34px)' }) +
+        UI.iconButton({ size: 'lg', icon: 'cmd', iconSize: 17, title: 'lg (38px)' }) +
+        UI.iconButton({ variant: 'tonal', icon: 'plus', iconSize: 15, title: 'tonal 柔和强调（添加应用）' }) +
+        UI.iconButton({ variant: 'primary', icon: 'play', iconSize: 14, title: 'primary 实心强调（继续）' }) +
+        UI.iconButton({ variant: 'warn', icon: 'cancelCircle', iconSize: 15, title: 'warn 警告态' }) +
+        UI.iconButton({ size: 'sm', variant: 'danger', icon: 'trash', iconSize: 14, title: 'danger 危险态' }) +
+        UI.iconButton({ icon: 'refresh', iconSize: 15, className: 'spinning', title: 'spinning 加载中' });
+
+      document.getElementById('ukCapsuleBtns').innerHTML =
+        UI.button({ label: '默认按钮' }) +
+        UI.button({ label: '柔和强调', variant: 'tonal', icon: 'plus' }) +
+        UI.button({ label: '批准', variant: 'primary' }) +
+        UI.button({ label: '暂停', variant: 'warn' }) +
+        UI.button({ label: '删除', variant: 'danger' }) +
+        `<button type="button" class="send-btn" title="发送">${UI.icon('sendUp', { size: 16, strokeWidth: 2.2 })}</button>` +
+        `<button type="button" class="send-btn is-stop" title="停止">${UI.icon('stopSq', { size: 13 })}</button>`;
+
+      // Menus Showcase
+      function renderMenus() {
+        document.getElementById('ukMenuNode').innerHTML =
+          UI.menuItem({ label: 'Home', active: true, checkSlot: true }) +
+          UI.menuItem({ label: 'Office (Poor)', className: 'uk-demo-hover', checkSlot: true });
+
+        document.getElementById('ukMenuSideMore').innerHTML =
+          UI.menuSection('未启动的 Agent', '', 'side') +
+          `<button type="button" class="sm-agent-row"><span class="sm-agent-left">${UI.brandLogo('workbuddy', { size: 'sm' })}<span class="sm-agent-name">WorkBuddy</span><span class="sm-agent-st">未启动</span></span><span class="sm-launch-ico" title="启动 WorkBuddy">${UI.icon('play', { size: 13 })}</span></button>` +
+          UI.menuDivider('side') +
+          UI.menuItem({ icon: 'refresh', label: '手动刷新', className: 'uk-demo-hover', checkIcon: false }) +
+          UI.menuItem({ icon: 'archive', label: '查看已归档会话', active: true, checkSlot: true }) +
+          UI.menuItem({ icon: 'bell', label: '事件与 Webhook', checkIcon: false }) +
+          UI.menuItem({ icon: 'download', label: '版本与自动更新', checkIcon: false, trailingHtml: '<span class="sm-upd-badge" title="发现可用更新"></span>' }) +
+          UI.menuItem({ icon: UI.theme.get() === 'dark' ? 'sun' : 'moon', label: UI.theme.get() === 'dark' ? '切换为浅色主题' : '切换为深色主题', checkIcon: false });
+
+        document.getElementById('ukMenuModel').innerHTML =
+          UI.menuSection('切换模型', 'Antigravity') +
+          UI.menuList(
+            UI.menuItem({ label: 'Gemini 2.5 Pro', active: true, checkSlot: true }) +
+            UI.menuItem({ label: 'Gemini 2.5 Flash', className: 'uk-demo-hover', checkSlot: true }) +
+            UI.menuItem({ label: 'Claude Sonnet 4.5', checkSlot: true })
+          ) +
+          UI.menuDivider() +
+          UI.menuSection('思考深度') +
+          UI.segmented({ items: [{ label: 'low' }, { label: 'medium', active: true }, { label: 'high' }] });
+
+        document.getElementById('ukMenuChatMore').innerHTML =
+          UI.menuSection('执行模式', '全权限') +
+          UI.segmented({
+            items: [
+              { icon: 'exec', label: '执行', active: true },
+              { icon: 'plan', label: 'Plan' },
+            ],
+          }) +
+          UI.menuDivider() +
+          UI.menuItem({ variant: 'more', icon: 'sliders', label: '切换模型与深度', sub: 'Gemini 2.5 Pro' }) +
+          UI.menuItem({ variant: 'more', icon: 'split', label: '开启分屏对照', className: 'uk-demo-hover' }) +
+          UI.menuItem({ variant: 'more', icon: 'pin', label: '置顶此会话' }) +
+          UI.menuItem({ variant: 'more', icon: 'bell', label: '事件与 Webhook' });
+
+        document.getElementById('ukMenuMode').innerHTML =
+          UI.menuItem({ icon: 'exec', label: '执行', active: true, checkSlot: true }) +
+          UI.menuItem({ icon: 'plan', label: 'Plan', className: 'uk-demo-hover', checkSlot: true });
+
+        document.getElementById('ukMenuCmd').innerHTML = UI.listStack(
+          UI.menuItem({ variant: 'pop', icon: 'newChat', label: '新建会话', sub: 'Action', className: 'uk-demo-hover' }) +
+          UI.menuItem({ variant: 'pop', icon: 'grid', label: '应用', sub: 'Action' }) +
+          UI.menuItem({ variant: 'pop', icon: 'bell', label: '事件流与 Webhook', sub: 'Action' })
+        );
+      }
+      renderMenus();
+
+      // Segmented & Badges
+      document.getElementById('ukSegs').innerHTML =
+        UI.segmented({ variant: 'ev', items: [{ label: '事件流', active: true }, { label: 'Webhook' }, { label: '协议' }] }) +
+        UI.segmented({ variant: 'ws', items: [{ label: 'Git', active: true }, { label: '文件' }, { label: '产物' }] }) +
+        `<div class="uk-row">` +
+        `<button type="button" class="web-filter-chip active">全部节点 <span>4</span></button>` +
+        `<button type="button" class="web-filter-chip">${UI.statusDot('ok')}<span>Home</span><span>3</span></button>` +
+        `<button type="button" class="web-filter-chip">${UI.statusDot('warn')}<span>Office</span><span>1</span></button>` +
+        `</div>`;
+
+      document.getElementById('ukBadges').innerHTML =
+        `<div class="uk-row">` +
+        UI.badge({ text: '默认标签' }) +
+        UI.badge({ text: '运行中', variant: 'run' }) +
+        UI.badge({ text: '需审批', variant: 'warn' }) +
+        UI.badge({ text: '已停止', variant: 'kill' }) +
+        UI.badge({ text: 'Plan 模式', variant: 'plan' }) +
+        UI.badge({ text: '最新版 v0.4.4', variant: 'ok', pill: true }) +
+        `</div>` +
+        `<div class="uk-row">` +
+        `<span class="udot" title="未读指示点"></span>` +
+        UI.statusDot('ok', '健康') +
+        UI.statusDot('warn', '降级') +
+        UI.statusDot('bad', '离线') +
+        [24, 76, 94].map((used) =>
+          `<span class="tab-logo" title="已用 ${used}% · 周额度环示例"><svg class="tab-quota-ring" viewBox="0 0 28 28">${UI.quotaRingInnerSvg({ usedPct: used, pacePct: 55 })}</svg>${UI.brandLogo('agy')}</span>`
+        ).join('') +
+        `</div>`;
+
+      // Forms switch
+      document.getElementById('ukSwitchHost').innerHTML = UI.switchRow({
+        id: 'ukAutoDemo',
+        title: '自动检查并热更新（避让活跃任务）',
+        desc: '使用 ABUI.switchRow 统一生成开关布局与状态样式',
+        checked: true,
+      });
+
+      // Cards
+      document.getElementById('ukCardsHost').innerHTML =
+        `<div class="ab-card ab-steps-card collapsible">` +
+        `<div class="ab-card-head"><span class="dd-opt-row">${UI.icon('list', { size: 15, color: 'var(--plan)' })}<span>计划进度卡片 (.ab-steps-card)</span></span>${UI.badge({ text: '2/3 (67%)', variant: 'plan' })}</div>` +
+        UI.progressBar(67) +
+        `<div class="ab-pstep-list">` +
+        `<div class="ab-pstep completed">${UI.icon('check', { size: 14, strokeWidth: 2.4, color: 'var(--ok)' })}<span>抽离 ui.css 基础设计令牌与 4px 菜单间距</span></div>` +
+        `<div class="ab-pstep in_progress">${UI.icon('spin', { size: 14, strokeWidth: 2.2, color: 'var(--accent)', style: 'animation:spin 0.9s linear infinite' })}<span>全量迁移模块至 ABUI 组件库</span></div>` +
+        `<div class="ab-pstep pending">${UI.icon('waitCircle', { size: 14, color: 'var(--ink-faint)' })}<span>部署上线并完成无头回归验证</span></div>` +
+        `</div></div>` +
+        `<div class="ab-card ab-q-card">` +
+        `<div class="ab-card-head"><span class="dd-opt-row">${UI.icon('help', { size: 15, color: 'var(--accent)' })}<span>提问交互卡 (.ab-q-card)</span></span></div>` +
+        `<div class="ab-q-item"><div class="ab-q-label">选择菜单项悬浮视觉间距</div>` +
+        `<div class="ab-q-opts"><button type="button" class="ab-opt-chip selected"><span>4px 同心间隙</span><span class="ab-opt-desc">Google M3 推荐密度</span></button><button type="button" class="ab-opt-chip"><span>6px 宽松</span><span class="ab-opt-desc">触控优先</span></button></div></div>` +
+        `<div class="ab-card-acts">${UI.button({ label: '提交', variant: 'primary' })}</div></div>` +
+        `<div class="ab-card ab-err-card">` +
+        `<div class="ab-card-head"><span class="dd-opt-row">${UI.icon('warn', { size: 15, color: 'var(--warn)' })}<span>连接异常恢复卡片 (.ab-err-card)</span></span><span class="ab-err-code">RPC_TIMEOUT</span></div>` +
+        `<div class="ab-err-detail">与本地 Agent 服务通信超时，可一键重试或切回本机节点。</div>` +
+        `<div class="ab-card-acts">${UI.iconButton({ variant: 'primary', icon: 'refresh', iconSize: 14, title: '立即重试' })}${UI.iconButton({ icon: 'home', iconSize: 14, title: '切换至本机节点' })}</div></div>` +
+        `<div class="web-card"><div class="web-card-top"><div class="web-card-ico"><span class="web-card-mono" style="display:flex;background:linear-gradient(135deg,#1a73e8,#0b57d0)">C</span></div><div class="web-card-acts">${UI.iconButton({ size: 'sm', icon: 'external', iconSize: 14, title: '新标签直连' })}${UI.iconButton({ size: 'sm', icon: 'edit', iconSize: 14, title: '编辑' })}${UI.iconButton({ size: 'sm', variant: 'danger', icon: 'close', iconSize: 14, title: '删除' })}</div></div><div class="web-card-title">ComfyUI Studio<span class="web-live-dot" title="运行中"></span></div><div class="web-card-url">127.0.0.1:8188 · 直连</div><div class="web-card-foot"><span class="web-card-node">Home</span><span class="web-card-id">/p/comfyui</span></div></div>`;
+
+      // Nav Tree, Queue & Empty/Skeleton
+      document.getElementById('ukTreeHost').innerHTML =
+        `<div class="group open"><div class="group-header"><span class="group-icon">${UI.icon('folderOpen', { size: 15, strokeWidth: 1.75 })}</span><span class="group-title">agent-bridge</span></div>` +
+        `<div class="group-body">` +
+        `<div class="session-item active"><div class="s-main"><span class="s-run-dot" title="运行中"></span><span class="s-title">UI 设计系统与组件库落地</span></div><div class="s-tail"><span class="s-time">刚刚</span></div></div>` +
+        `<div class="session-item unread"><div class="s-main"><span class="s-title">修复下拉菜单悬浮间距问题</span></div><div class="s-tail"><span class="udot" title="未读"></span><span class="s-time">5分前</span></div></div>` +
+        `</div></div>`;
+
+      document.getElementById('ukQueueHost').innerHTML =
+        `<div class="queued-tray on" style="margin:0">` +
+        `<div class="qt-head"><span class="qt-head-left">${UI.icon('clock', { size: 12, strokeWidth: 2.1 })}<span>排队中 (2)</span></span><button type="button" class="qt-icon-btn danger" title="清空排队">${UI.icon('trash', { size: 12 })}</button></div>` +
+        `<div class="qt-list">` +
+        `<div class="qt-item"><span class="qt-grip" title="按住拖拽排序">${UI.icon('grip', { size: 13 })}</span><span class="qt-idx">#1</span><span class="qt-text">运行发布前全量 preflight 与无头回归</span><span class="qt-acts"><button type="button" class="qt-icon-btn steer" title="引导立即执行">${UI.icon('exec', { size: 12 })}</button><button type="button" class="qt-icon-btn" title="编辑">${UI.icon('edit', { size: 12 })}</button><button type="button" class="qt-icon-btn danger" title="移除">${UI.icon('close', { size: 12 })}</button></span></div>` +
+        `<div class="qt-item"><span class="qt-grip" title="按住拖拽排序">${UI.icon('grip', { size: 13 })}</span><span class="qt-idx">#2</span><span class="qt-text">git commit 并运行 deploy.ps1 优雅部署</span><span class="qt-acts"><button type="button" class="qt-icon-btn steer" title="引导立即执行">${UI.icon('exec', { size: 12 })}</button><button type="button" class="qt-icon-btn" title="编辑">${UI.icon('edit', { size: 12 })}</button><button type="button" class="qt-icon-btn danger" title="移除">${UI.icon('close', { size: 12 })}</button></span></div>` +
+        `</div></div>`;
+
+      document.getElementById('ukStatesHost').innerHTML =
+        UI.skeletonList(['72%', '54%']) +
+        UI.emptyState({
+          icon: 'grid',
+          title: '还没有添加任何应用',
+          subtitle: '统一使用 ABUI.emptyState() 渲染紧凑微空态。',
+          actionHtml: UI.iconButton({ variant: 'tonal', icon: 'plus', iconSize: 15, title: '添加应用' }),
+          compact: false,
+        });
+
+      // Overlays
+      document.getElementById('ukModalCloseHost').innerHTML = UI.iconButton({ icon: 'close', iconSize: 15, title: '关闭', onclick: "ABUI.modal.close('ukModal')" });
+      document.getElementById('ukModalFoot').innerHTML = UI.button({ label: '完成', variant: 'primary', onclick: "ABUI.modal.close('ukModal')" });
+      document.getElementById('ukSheetBody').innerHTML =
+        UI.sheetItem({ icon: 'sliders', label: '切换模型与深度', sub: 'Gemini 2.5 Pro', onclick: "ABUI.sheet.close('ukSheet');ABUI.toast('已选择切换模型')" }) +
+        UI.sheetItem({ icon: 'refresh', label: '刷新当前对话', onclick: "ABUI.sheet.close('ukSheet');ABUI.toast('已刷新')" }) +
+        UI.sheetItem({ icon: 'archive', label: '归档会话', danger: true, chevron: false, onclick: "ABUI.sheet.close('ukSheet');ABUI.toast('已归档')" });
+
+      document.getElementById('ukOverlayTriggers').innerHTML =
+        UI.button({ label: '打开 Modal 示例', variant: 'tonal', onclick: "ABUI.modal.open('ukModal')" }) +
+        UI.button({ label: '打开 Bottom Sheet 示例', onclick: "ABUI.sheet.open('ukSheet')" }) +
+        UI.button({ label: '触发 Toast 通知', onclick: "ABUI.toast('ABUI.toast() 统一轻提示示例')" }) +
+        `<button type="button" class="icon-btn" title="将鼠标悬停于此处查看 Google M3 Plain Tooltip">${UI.icon('info', { size: 15 })}</button>`;
+
+      UI.tooltip.init();
+    })();
+  </script>
+</body>
+</html>
