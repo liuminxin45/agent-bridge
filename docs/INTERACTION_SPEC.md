@@ -26,18 +26,24 @@
 2. **原子化 SSE -> Transcript 交接（`sseHandOffPending`）**：
    - 回合结束事件到达时：先刷新并渲染最终完整文本（`renderSseStream({ flush: true })`），设置 **`sseHandOffPending = true`** 并缓存已完成计划至 **`lastTurnCompletedPlan`**，保持实时流视觉在屏直至异步 `loadConv(targetId, { silent: true, forceRefresh: true })` 真正拿回包含最终消息的正式记录。
    - 在正式消息渲染完成后再于同一帧清空 `sseHandOffPending` 并隐藏 `#sseStreamHost`，彻底消除完成瞬间“内容闪没 -> 重现”的空白闪烁。
+3. **ACP 异常假完成校验、无缝自动续接与中断现场保护**：
+   - `agy_bridge.py` 在收到 `agy.exe acp` 的 `session/prompt` 正常返回时，通过 `_agy_inspect_turn_tail(cid)` 与实时文本/交互卡标记校验本轮是否真正产生最终模型回复或确认卡；若上游接口（如 CloudCode `HTTP 404` / 瞬态传输异常）导致 `agy acp` 吞掉异常并在工具输出后静默提前返回，自动在同进程内最多触发 `2` 次 **`AGY_AUTO_RESUME_MARKER`** 内部无缝续接（`read_transcript_bundle` 自动隐藏该内部提示并将前后步骤/计划合并为同一助手回合）。
+   - 若自动续接仍失败或进程异常退出，通过 `_snapshot_live_wal()` + `_turn_mark_interrupted()` 落盘 `interrupted_turns.json` 并下发带 `interrupted: true` 的 SSE 事件；`_agy_transcript_tail_running()` 严格避让活跃中断记录，防止将异常中断误判为运行中或静默完成，前端专一展示 `.ab-recover-card`（继续 / 重试 / 忽略）。
 
 ---
 
 ## 3. 计划进度持久化契约（Persistent Plan Lifecycle）
 
-AI 完成回复、页面刷新或守护进程重启后，计划进度卡片**不得消失或自发折叠**。
+AI 完成回复、页面刷新、重开软件重进会话或守护进程重启后，计划进度卡片**不得消失或自发折叠**，也不得等待下一轮 `update_steps` 事件才重新绘制。
 
-1. **后端持久化（[`agy_bridge.py`](../agy_bridge.py)）**：
-   - 通过线程安全的 `_TURN_PLANS_LOCK` 与 `_TURN_PLANS_PATH`（`data/turn_plans.json`）提供 `_record_turn_plan(...)` 与 `_lookup_turn_plan(...)`，并由 `_turn_plans_ver` 驱动增量 ETag 感知。
-   - 在 `_agy_handle_session_update` 与 `_codex_drive_turn` 收到计划更新时同步落盘；在 `read_transcript_bundle` 与 `codex_transcript` 读取记录时回填每个会话回合的计划步骤及顶层 **`lastTurnPlanSteps`** 兜底。
-2. **前端常驻与兜底**：
-   - `curOrphanPlanSteps` 与 `lastTurnCompletedPlan` 在消息尚未落入记录的时间窗内维持计划卡片；`BridgeCards.renderPlanStepsCard` 移除完成即折叠的 `startCollapsed` 逻辑，保持 `done/total`（如 `5/5`）常驻可见且不显示冗余百分比。
+1. **后端多源解析与活跃回填（[`bridge/interactions.py`](../bridge/interactions.py)、[`agy_bridge.py`](../agy_bridge.py)）**：
+   - `normalize_agy_steps()` / `normalize_codex_plan()` 与 `normalize_agy_ask_question()` 通过 `_coerce_json_list()` 兼容列表、JSON 编码字符串以及截断 JSON 对象恢复，确保 `transcript.jsonl` 与桌面端日志可直接解析出完整计划步骤。
+   - `read_transcript_bundle()` 对带 `truncated_fields: ["tool_calls"]` 的记录通过 `transcript_full.jsonl` 同行前向游标懒读取未截断 `tool_calls`；在所有 `is_active`（含 Bridge 托管与桌面端运行）状态下均按 `live_state -> live_wal -> transcript -> turn_plans.json` 多级回填 `livePlanSteps`，并同步回写 `codex_transcript` 各历史/活跃回合的计划步骤。
+   - `_serve_sse_local()` 在建立 SSE 连接下发首帧 `snapshot` 时，若内存实时态尚未写入 `planSteps`，自动回补 `live_wal` / `read_transcript_bundle` / `turn_plans.json`，保证重进进行中会话首屏即刻渲染当前计划卡；`_agy_progress_info` 与 Codex 元信息将 `_turn_plans_ver` 纳入 `progressSig` 感知。
+   - 通过线程安全的 `_TURN_PLANS_LOCK` 与 `_TURN_PLANS_PATH`（`data/turn_plans.json`）提供 `_record_turn_plan(...)` 与 `_lookup_turn_plan(...)`，并在 `read_transcript_bundle` 与 `codex_transcript` 读取记录时回填每个会话回合的计划步骤及顶层 **`lastTurnPlanSteps`** 兜底。
+2. **前端缓存持久化与重进还原（[`static/app/idb.js`](../static/app/idb.js)、[`static/app/main.js`](../static/app/main.js)）**：
+   - `fetchAndCacheTranscript()` 与 `BridgeIDB.saveTranscript()`（`TRANSCRIPT_SCHEMA_VER = 2`）完整落盘并读取 `livePlanSteps`、`lastTurnPlanSteps`、`lastTurnPlanExplanation` 及消息内嵌 `planSteps`。
+   - `hydratePlanStateFromPayload()` 同时服务于 `applyTranscriptUiState()` 与 `loadConv()` 缓存秒开/签名早退（`sigMatch`）路径；`curOrphanPlanSteps` 与 `lastTurnCompletedPlan` 在消息尚未落入正式记录的时间窗内维持计划卡片；`BridgeCards.renderPlanStepsCard` 移除完成即折叠逻辑，保持 `done/total`（如 `5/5`）常驻可见且不显示冗余百分比。
 
 ---
 

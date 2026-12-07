@@ -1,7 +1,9 @@
 """Interactive Question Card & Plan workflow manager for Antigravity and Codex."""
 
 import copy
+import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -25,12 +27,76 @@ def normalize_step_status(raw):
     return _STEP_STATUS_MAP.get(key, "pending")
 
 
+def _coerce_json_list(val):
+    """Coerce a list or JSON-encoded (possibly truncated) list/container string into a list."""
+    if isinstance(val, list):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return []
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                return parsed
+            if isinstance(parsed, dict):
+                for k in ("steps", "entries", "plan", "questions"):
+                    if isinstance(parsed.get(k), list):
+                        return parsed[k]
+                return []
+        except json.JSONDecodeError:
+            recovered = []
+            for m in re.finditer(r"\{[^{}]*\}", s):
+                try:
+                    obj = json.loads(m.group(0))
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    recovered.append(obj)
+            if recovered:
+                return recovered
+        except Exception:
+            pass
+    return []
+
+
+def _coerce_json_dict(val):
+    if isinstance(val, dict):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return {}
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
 def normalize_agy_steps(args):
     """Normalize Antigravity `update_steps` args into unified planSteps."""
-    if not isinstance(args, dict):
+    if isinstance(args, str):
+        s = args.strip()
+        if not s:
+            return []
+        try:
+            args = json.loads(s)
+        except Exception:
+            args = {"steps": _coerce_json_list(s)}
+    if isinstance(args, list):
+        raw_items = args
+    elif isinstance(args, dict):
+        raw_val = args.get("steps")
+        if raw_val is None:
+            raw_val = args.get("entries")
+        raw_items = _coerce_json_list(raw_val)
+    else:
         return []
     out = []
-    for item in (args.get("steps") or []):
+    for item in raw_items:
         if not isinstance(item, dict):
             continue
         title = str(item.get("title") or item.get("step") or "").strip()
@@ -45,10 +111,27 @@ def normalize_agy_steps(args):
 
 def normalize_codex_plan(params):
     """Normalize Codex `turn/plan/updated` params into unified planSteps + explanation."""
-    if not isinstance(params, dict):
+    if isinstance(params, str):
+        s = params.strip()
+        if not s:
+            return [], ""
+        try:
+            params = json.loads(s)
+        except Exception:
+            params = {"plan": _coerce_json_list(s)}
+    if isinstance(params, list):
+        raw_items = params
+        expl = ""
+    elif isinstance(params, dict):
+        raw_val = params.get("plan")
+        if raw_val is None:
+            raw_val = params.get("steps")
+        raw_items = _coerce_json_list(raw_val)
+        expl = str(params.get("explanation") or "").strip()
+    else:
         return [], ""
     out = []
-    for item in (params.get("plan") or []):
+    for item in raw_items:
         if not isinstance(item, dict):
             continue
         step = str(item.get("step") or item.get("title") or "").strip()
@@ -58,19 +141,18 @@ def normalize_codex_plan(params):
             "step": step[:240],
             "status": normalize_step_status(item.get("status")),
         })
-    expl = str(params.get("explanation") or "").strip()
     return out, expl
 
 
 def normalize_codex_user_input(params):
     """Normalize Codex `item/tool/requestUserInput` params into unified question list."""
     out = []
-    for idx, q in enumerate((params or {}).get("questions") or []):
+    for idx, q in enumerate(_coerce_json_list((params or {}).get("questions"))):
         if not isinstance(q, dict):
             continue
         qid = str(q.get("id") or f"q_{idx}")
         opts = []
-        for opt in (q.get("options") or []):
+        for opt in _coerce_json_list(q.get("options")):
             if isinstance(opt, dict):
                 lbl = str(opt.get("label") or opt.get("value") or "").strip()
                 if lbl:
@@ -95,12 +177,13 @@ def normalize_codex_user_input(params):
 
 def normalize_agy_ask_question(args, msg_ts=0):
     """Normalize Antigravity `ask_question` tool args into unified question list."""
+    args_dict = _coerce_json_dict(args)
     out = []
-    for idx, q in enumerate((args or {}).get("questions") or []):
+    for idx, q in enumerate(_coerce_json_list(args_dict.get("questions"))):
         if not isinstance(q, dict):
             continue
         opts = []
-        for opt in (q.get("options") or []):
+        for opt in _coerce_json_list(q.get("options")):
             if isinstance(opt, dict):
                 lbl = str(opt.get("label") or opt.get("value") or "").strip()
                 desc = str(opt.get("description") or "").strip()

@@ -3,6 +3,7 @@
 
   const DB_NAME = 'agent_bridge_v3';
   const DB_VER = 1;
+  const TRANSCRIPT_SCHEMA_VER = 2;
   const MAX_MSGS = 80;
   const MAX_TRANSCRIPTS = 40;
   let dbPromise = null;
@@ -94,29 +95,31 @@
     },
     async getTranscript(node, tab, sid) {
       const hit = await idbGet('transcripts', trKey(node, tab, sid));
-      if (hit) return hit;
-      try {
-        const old = JSON.parse(localStorage.getItem(`tc_${node}_${tab}_${sid}`) || 'null');
-        if (Array.isArray(old)) return { messages: old, ts: Date.now() };
-      } catch (e) {}
+      if (hit && hit.schemaVer === TRANSCRIPT_SCHEMA_VER) return hit;
       return null;
     },
     async saveTranscript(node, tab, sid, payload) {
       const key = trKey(node, tab, sid);
       const msgs = Array.isArray(payload.messages) ? payload.messages.slice(-MAX_MSGS) : [];
       await idbSet('transcripts', key, {
+        schemaVer: TRANSCRIPT_SCHEMA_VER,
         title: payload.title || '',
         ws: payload.ws || '',
         project: payload.project || '',
         model: payload.model || '',
         mode: payload.mode || 'default',
         live: payload.live || '',
+        liveSource: payload.liveSource || '',
         progressSig: payload.progressSig || '',
         lastProgressTs: Number(payload.lastProgressTs || 0),
         lastMsgTs: Number(payload.lastMsgTs || 0),
         syncStamp: payload.syncStamp || '',
+        liveSteps: payload.liveSteps || [],
         livePlanSteps: payload.livePlanSteps || [],
+        lastTurnPlanSteps: payload.lastTurnPlanSteps || [],
+        lastTurnPlanExplanation: payload.lastTurnPlanExplanation || '',
         pendingInteractions: payload.pendingInteractions || [],
+        queuedMessages: Array.isArray(payload.queuedMessages) ? payload.queuedMessages : [],
         goal: payload.goal || null,
         subagents: payload.subagents || [],
         interruptedReason: payload.interruptedReason || '',

@@ -3079,6 +3079,8 @@
         syncStamp: stamp,
         liveSteps: finalResp.liveSteps || [],
         livePlanSteps: finalResp.livePlanSteps || [],
+        lastTurnPlanSteps: finalResp.lastTurnPlanSteps || [],
+        lastTurnPlanExplanation: finalResp.lastTurnPlanExplanation || '',
         pendingInteractions: finalResp.pendingInteractions || [],
         queuedMessages: Array.isArray(finalResp.queuedMessages) ? finalResp.queuedMessages : [],
         goal: finalResp.goal !== undefined ? finalResp.goal : null,
@@ -3277,6 +3279,68 @@
     }
   }
 
+  function hydratePlanStateFromPayload(id, data, merged, isRunningNow) {
+    // Ensure active and completed turns retain their plan card permanently across cache & re-entry
+    let lastUserIdx = -1;
+    for (let i = merged.length - 1; i >= 0; i--) {
+      if (merged[i] && merged[i].role === 'user') { lastUserIdx = i; break; }
+    }
+    let lastTurnModelIdx = -1;
+    let activeTurnModelPlan = null;
+    let activeTurnModelExpl = '';
+    for (let i = lastUserIdx + 1; i < merged.length; i++) {
+      const m = merged[i];
+      if (!m || m.role === 'user' || isSystemNoticeMsg(m)) continue;
+      lastTurnModelIdx = i;
+      if (Array.isArray(m.planSteps) && m.planSteps.length) {
+        activeTurnModelPlan = m.planSteps;
+        if (m.planExplanation) activeTurnModelExpl = m.planExplanation;
+      }
+    }
+
+    const sseFallbackPlan = (sseCid === id && sseState.planSteps && sseState.planSteps.length) ? sseState.planSteps.slice() : [];
+    const sseFallbackExpl = (sseCid === id && sseState.planExplanation) ? sseState.planExplanation : '';
+    const cachedDonePlan = (lastTurnCompletedPlan && lastTurnCompletedPlan.cid === id && Array.isArray(lastTurnCompletedPlan.steps) && lastTurnCompletedPlan.steps.length)
+      ? lastTurnCompletedPlan
+      : null;
+
+    if (isRunningNow) {
+      const sseActive = Boolean(sseSource && sseCid === id && sseHasReceivedEvent && sseState.planSteps && sseState.planSteps.length);
+      const dataLivePlan = (Array.isArray(data.livePlanSteps) && data.livePlanSteps.length) ? data.livePlanSteps.slice() : [];
+      const activeTurnPlan = (activeTurnModelPlan && activeTurnModelPlan.length) ? activeTurnModelPlan.slice() : [];
+      curLivePlanSteps = sseActive ? sseState.planSteps.slice() : (dataLivePlan.length ? dataLivePlan : activeTurnPlan);
+      curOrphanPlanSteps = [];
+      curOrphanPlanExpl = '';
+      if (curLivePlanSteps.length) {
+        lastTurnCompletedPlan = { cid: id, steps: curLivePlanSteps.slice(), explanation: sseFallbackExpl || activeTurnModelExpl || '', ts: Date.now() };
+      }
+    } else {
+      curLivePlanSteps = [];
+      const lastTurnHasPlan = Boolean(activeTurnModelPlan && activeTurnModelPlan.length);
+      const fallbackSteps = (Array.isArray(data.lastTurnPlanSteps) && data.lastTurnPlanSteps.length)
+        ? data.lastTurnPlanSteps
+        : (sseFallbackPlan.length ? sseFallbackPlan : (cachedDonePlan ? cachedDonePlan.steps : []));
+      const fallbackExpl = data.lastTurnPlanExplanation || sseFallbackExpl || (cachedDonePlan ? cachedDonePlan.explanation : '') || '';
+      if (!lastTurnHasPlan && fallbackSteps.length) {
+        if (lastTurnModelIdx >= 0) {
+          merged[lastTurnModelIdx] = Object.assign({}, merged[lastTurnModelIdx], {
+            planSteps: fallbackSteps.slice(),
+            ...(fallbackExpl ? { planExplanation: fallbackExpl } : {}),
+          });
+          curOrphanPlanSteps = [];
+          curOrphanPlanExpl = '';
+        } else {
+          curOrphanPlanSteps = fallbackSteps.slice();
+          curOrphanPlanExpl = fallbackExpl;
+        }
+        lastTurnCompletedPlan = { cid: id, steps: fallbackSteps.slice(), explanation: fallbackExpl, ts: Date.now() };
+      } else {
+        curOrphanPlanSteps = [];
+        curOrphanPlanExpl = '';
+      }
+    }
+  }
+
   function applyTranscriptUiState(id, data, opt = {}) {
     const silent = !!opt.silent;
     const merged = Array.isArray(data.messages) ? data.messages.map((m) => (m ? { ...m } : m)) : [];
@@ -3301,55 +3365,7 @@
     curGoal = data.goal || null;
     curLiveSteps = isRunningNow ? (data.liveSteps || []) : [];
 
-    // Ensure completed turns retain their plan card permanently without flicker or gap
-    const sseFallbackPlan = (sseCid === id && sseState.planSteps && sseState.planSteps.length) ? sseState.planSteps.slice() : [];
-    const sseFallbackExpl = (sseCid === id && sseState.planExplanation) ? sseState.planExplanation : '';
-    const cachedDonePlan = (lastTurnCompletedPlan && lastTurnCompletedPlan.cid === id && Array.isArray(lastTurnCompletedPlan.steps) && lastTurnCompletedPlan.steps.length)
-      ? lastTurnCompletedPlan
-      : null;
-
-    if (isRunningNow) {
-      const sseActive = Boolean(sseSource && sseCid === id && sseHasReceivedEvent && sseState.planSteps.length);
-      curLivePlanSteps = sseActive ? sseState.planSteps.slice() : (data.livePlanSteps || []);
-      curOrphanPlanSteps = [];
-      curOrphanPlanExpl = '';
-      if (curLivePlanSteps.length) {
-        lastTurnCompletedPlan = { cid: id, steps: curLivePlanSteps.slice(), explanation: sseFallbackExpl || '', ts: Date.now() };
-      }
-    } else {
-      curLivePlanSteps = [];
-      let lastUserIdx = -1;
-      for (let i = merged.length - 1; i >= 0; i--) {
-        if (merged[i] && merged[i].role === 'user') { lastUserIdx = i; break; }
-      }
-      let lastTurnModelIdx = -1;
-      let lastTurnHasPlan = false;
-      for (let i = lastUserIdx + 1; i < merged.length; i++) {
-        const m = merged[i];
-        if (!m || m.role === 'user' || isSystemNoticeMsg(m)) continue;
-        lastTurnModelIdx = i;
-        if (Array.isArray(m.planSteps) && m.planSteps.length) lastTurnHasPlan = true;
-      }
-      const fallbackSteps = (Array.isArray(data.lastTurnPlanSteps) && data.lastTurnPlanSteps.length)
-        ? data.lastTurnPlanSteps
-        : (sseFallbackPlan.length ? sseFallbackPlan : (cachedDonePlan ? cachedDonePlan.steps : []));
-      const fallbackExpl = data.lastTurnPlanExplanation || sseFallbackExpl || (cachedDonePlan ? cachedDonePlan.explanation : '') || '';
-      if (!lastTurnHasPlan && fallbackSteps.length) {
-        if (lastTurnModelIdx >= 0) {
-          merged[lastTurnModelIdx].planSteps = fallbackSteps.slice();
-          if (fallbackExpl) merged[lastTurnModelIdx].planExplanation = fallbackExpl;
-          curOrphanPlanSteps = [];
-          curOrphanPlanExpl = '';
-        } else {
-          curOrphanPlanSteps = fallbackSteps.slice();
-          curOrphanPlanExpl = fallbackExpl;
-        }
-        lastTurnCompletedPlan = { cid: id, steps: fallbackSteps.slice(), explanation: fallbackExpl, ts: Date.now() };
-      } else {
-        curOrphanPlanSteps = [];
-        curOrphanPlanExpl = '';
-      }
-    }
+    hydratePlanStateFromPayload(id, data, merged, isRunningNow);
 
     const finishingHandOff = Boolean(sseHandOffPending && sseCid === id && !isRunningNow);
     if (finishingHandOff) {
@@ -3461,18 +3477,22 @@
         }
       }
       if (cached && cached.messages && cached.messages.length) {
-        msgData = cached.messages;
-        if (cached.live !== undefined) curLive = cached.live || curLive;
+        const metaLiveHint = findRawSessionMeta(nodeSnap, tabSnap, id);
+        msgData = cached.messages.map((m) => (m ? { ...m } : m));
+        if (metaLiveHint && metaLiveHint.live !== undefined) curLive = metaLiveHint.live || '';
+        else if (cached.live !== undefined) curLive = cached.live || curLive;
+        if (cached.liveSource !== undefined) curLiveSource = cached.liveSource || '';
         if (cached.subagents) curSubagents = cached.subagents;
         if (cached.goal !== undefined) curGoal = cached.goal;
         if (cached.interruptedInfo !== undefined) curInterruptedInfo = cached.interruptedInfo;
         if (cached.interruptedReason !== undefined) window.curInterruptedReason = cached.interruptedReason;
-        curLiveSteps = cached.liveSteps || [];
-        curLivePlanSteps = (curLive === 'running') ? (cached.livePlanSteps || []) : [];
+        const cachedRunningNow = isSessionRunningState(curLive);
+        curLiveSteps = cachedRunningNow ? (cached.liveSteps || []) : [];
+        hydratePlanStateFromPayload(id, cached, msgData, cachedRunningNow);
         curPendingInteractions = cached.pendingInteractions || [];
         curQueuedMsgs = Array.isArray(cached.queuedMessages) ? cached.queuedMessages : [];
         renderQueuedTray();
-        liveExtrasSig = computeLiveExtrasSig();
+        liveExtrasSig = computeLiveExtrasSig() + '|' + curOrphanPlanSteps.map((x) => `${x.step}:${x.status}`).join('|');
         curSessionMode = cached.mode || 'default';
         if (cached.model) curModelId = cached.model;
         updateModeTogglePill();
@@ -3899,7 +3919,7 @@
           } else {
             closeSse();
           }
-          if (d.type === 'error' && (d.err || d.error)) {
+          if (d.type === 'error' && !d.interrupted && (d.err || d.error)) {
             const cHost = document.getElementById('convCardsHost');
             if (cHost && window.BridgeCards) {
               cHost.querySelectorAll('.ab-err-card').forEach((n) => n.remove());

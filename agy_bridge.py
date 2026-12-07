@@ -2151,6 +2151,108 @@ def _agy_is_running(cid):
         return True
 
 
+AGY_AUTO_RESUME_MARKER = "[AGENT_BRIDGE_AUTO_RESUME]"
+
+
+def _agy_inspect_turn_tail(cid):
+    """Inspect transcript.jsonl tail to tell whether the latest turn ended cleanly or mid-tool."""
+    tp = _agy_transcript_path(cid)
+    if not tp:
+        return {"complete": True, "last_type": "EMPTY", "last_ts": 0}
+    try:
+        st = os.stat(tp)
+    except OSError:
+        return {"complete": True, "last_type": "EMPTY", "last_ts": 0}
+    if st.st_size <= 0:
+        return {"complete": True, "last_type": "EMPTY", "last_ts": 0}
+    try:
+        read_bytes = min(int(st.st_size), 65536)
+        with open(tp, "rb") as f:
+            if st.st_size > read_bytes:
+                f.seek(st.st_size - read_bytes)
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return {"complete": True, "last_type": "IO_ERROR", "last_ts": 0}
+    lines = chunk.splitlines()
+    if st.st_size > read_bytes and lines:
+        lines = lines[1:]
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            o = json.loads(raw)
+        except Exception:
+            continue
+        typ = str(o.get("type") or "")
+        src = str(o.get("source") or "")
+        ts = _iso_ms(o.get("created_at"))
+        if typ in ("SYSTEM_MESSAGE", "CHECKPOINT"):
+            continue
+        if typ == "PLANNER_RESPONSE":
+            if (o.get("content") or "").strip():
+                return {"complete": True, "last_type": "PLANNER_RESPONSE_TEXT", "last_ts": ts}
+            tcs = o.get("tool_calls") or []
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                tn = str(tc.get("name") or "").lower()
+                if tn in ("ask_question", "exit_plan_mode"):
+                    return {"complete": True, "last_type": "PLANNER_RESPONSE_INTERACTIVE", "last_ts": ts}
+                if tn in ("write_file", "edit_file"):
+                    targs = _parse_json_maybe(tc.get("args"))
+                    art_meta = _parse_json_maybe(targs.get("ArtifactMetadata"))
+                    if isinstance(art_meta, dict) and art_meta.get("RequestFeedback") is True:
+                        return {"complete": True, "last_type": "PLANNER_RESPONSE_INTERACTIVE", "last_ts": ts}
+            return {"complete": False, "last_type": "PLANNER_RESPONSE_TOOL_ONLY", "last_ts": ts}
+        if typ in ("USER_INPUT", "GENERIC", "ERROR_MESSAGE"):
+            if typ == "USER_INPUT" and src != "USER_EXPLICIT":
+                continue
+            return {"complete": False, "last_type": typ, "last_ts": ts}
+    return {"complete": True, "last_type": "EMPTY", "last_ts": 0}
+
+
+def _agy_recent_acp_error(stderr_lines=None, since_ms=0):
+    """Extract the most recent ACP transport/executor error from stderr or acp-server-*.log."""
+    for ln in reversed(list(stderr_lines or ())):
+        s = str(ln or "").strip()
+        low = s.lower()
+        if s and any(k in low for k in ("agent executor error", "transport error", "errorreport.go")):
+            return s[:180]
+    cands = []
+    min_mtime = (max(0, int(since_ms) - 5000)) / 1000.0 if since_ms else 0.0
+    now_s = time.time()
+    for base in (AGY, AGY_CLI_HOME):
+        if not base:
+            continue
+        log_dir = os.path.join(base, "log")
+        try:
+            for fn in os.listdir(log_dir):
+                if not fn.startswith("acp-server-") or not fn.endswith(".log"):
+                    continue
+                fp = os.path.join(log_dir, fn)
+                st = os.stat(fp)
+                if st.st_mtime >= min_mtime and (now_s - st.st_mtime) <= 30.0:
+                    cands.append((st.st_mtime, st.st_size, fp))
+        except OSError:
+            continue
+    for _, sz, fp in sorted(cands, reverse=True)[:2]:
+        try:
+            read_bytes = min(int(sz), 16384)
+            with open(fp, "rb") as f:
+                if sz > read_bytes:
+                    f.seek(sz - read_bytes)
+                chunk = f.read().decode("utf-8", errors="replace")
+            for ln in reversed(chunk.splitlines()):
+                low = ln.lower()
+                if "agent executor error:" in low or "errorreport.go" in low or "transport error" in low:
+                    msg = ln.split("] ", 1)[1] if "] " in ln else ln
+                    return msg.strip()[:180]
+        except OSError:
+            continue
+    return ""
+
+
 def _agy_transcript_tail_running(cid, max_age_s=180):
     """通过 transcript.jsonl 尾部快速识别桌面端（或外部 CLI）是否正在进行尚未完成的一轮对话。"""
     tp = _agy_transcript_path(cid)
@@ -2162,6 +2264,8 @@ def _agy_transcript_tail_running(cid, max_age_s=180):
         return False
     age = time.time() - st.st_mtime
     if age < -5 or age > max_age_s or st.st_size <= 0:
+        return False
+    if _turn_interrupted_info("agy", cid, int(st.st_mtime * 1000)):
         return False
     try:
         read_bytes = min(int(st.st_size), 65536)
@@ -2459,11 +2563,28 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
     stderr_lines = state["stderr_lines"]
     turn_started_ms = int(time.time() * 1000)
     last_activity_ts = time.monotonic()
+    auto_resume_count = 0
     cancel_deadline = 0.0
     try:
         idle_limit = max(60.0, float(os.environ.get("AGY_ACP_IDLE_TIMEOUT_S", "600") or 600))
     except Exception:
         idle_limit = 600.0
+
+    def _snapshot_live_wal():
+        w = _wal.read("agy", cid) or {}
+        with _agy_stream_lock:
+            st_cur = dict(_agy_live_state.get(cid) or {})
+        merged = dict(w) if isinstance(w, dict) else {}
+        if st_cur.get("text") and len(str(st_cur.get("text") or "")) >= len(str(merged.get("text") or "")):
+            merged["text"] = str(st_cur["text"])
+        if st_cur.get("steps"):
+            merged["steps"] = list(st_cur["steps"])
+        if st_cur.get("planSteps"):
+            merged["planSteps"] = list(st_cur["planSteps"])
+        if st_cur.get("planReview"):
+            merged["planReview"] = st_cur["planReview"]
+        return merged
+
     _emit_bus_event("session.turn.started", subject=f"agy:{cid}", agent="agy", sessionId=cid, mode=state.get("mode", "default"))
     try:
         while True:
@@ -2521,14 +2642,96 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                 was_steer_cancel = bool(state.pop("steer_cancel", False))
                 if "error" in o:
                     err = _agy_acp_err_text(o, "session/prompt 失败")
-                    if was_steer_cancel:
+                    if was_steer_cancel or state.get("cancel_sent"):
                         cur_res.update({"ok": True, "transport": "agy-acp", "interrupted": True})
                         _wal.clear("agy", cid)
                     else:
-                        cur_res.update({"ok": False, "error": err})
-                        _agy_stream_emit(cid, {"type": "error", "error": err, "err": err_response(RuntimeError(err), agent="agy")["err"]})
+                        w_snap = _snapshot_live_wal()
+                        _turn_mark_interrupted("agy", cid, err, wal_rec=w_snap, started_ms=turn_started_ms)
+                        cur_res.update({"ok": False, "error": err, "interrupted": True})
+                        _agy_stream_emit(cid, {"type": "error", "interrupted": True, "error": err, "err": err_response(RuntimeError(err), agent="agy")["err"]})
                         _emit_bus_event("session.turn.failed", subject=f"agy:{cid}", agent="agy", sessionId=cid, error=err)
                 else:
+                    premature = False
+                    err_detail = ""
+                    if not was_steer_cancel and not state.get("cancel_sent"):
+                        with _agy_stream_lock:
+                            st_now = dict(_agy_live_state.get(cid) or {})
+                        has_final_live_text = bool((st_now.get("text") or "").strip() and not st_now.get("msg_boundary"))
+                        pr_now = st_now.get("planReview")
+                        has_pending_review = bool(isinstance(pr_now, dict) and pr_now.get("plan") and not pr_now.get("approved"))
+                        has_pending_ix = bool(_ix_mgr().list_pending(session_id=cid, agent="agy"))
+                        tail_chk = _agy_inspect_turn_tail(cid)
+                        if not (tail_chk["complete"] or has_final_live_text or has_pending_review or has_pending_ix):
+                            time.sleep(0.25)
+                            with _agy_stream_lock:
+                                st_now = dict(_agy_live_state.get(cid) or {})
+                            has_final_live_text = bool((st_now.get("text") or "").strip() and not st_now.get("msg_boundary"))
+                            tail_chk = _agy_inspect_turn_tail(cid)
+                        if not (tail_chk["complete"] or has_final_live_text or has_pending_review or has_pending_ix):
+                            acp_err = _agy_recent_acp_error(stderr_lines, since_ms=turn_started_ms)
+                            err_detail = acp_err or f"模型流在工具步骤 ({tail_chk['last_type']}) 后意外中止"
+                            if auto_resume_count < 2 and proc.poll() is None and not state.get("cancel_sent"):
+                                auto_resume_count += 1
+                                now_ms = int(time.time() * 1000)
+                                retry_step = {
+                                    "kind": "error",
+                                    "name": f"上游接口瞬态中断，自动续接 ({auto_resume_count}/2)",
+                                    "summary": err_detail[:140],
+                                    "ts": now_ms,
+                                }
+                                with _agy_stream_lock:
+                                    st_r = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "seq": 0})
+                                    st_r["steps"].append(retry_step)
+                                    st_r["steps"] = st_r["steps"][-40:]
+                                    st_r["ts"] = now_ms
+                                    st_r["seq"] = int(st_r.get("seq") or 0) + 1
+                                    snap_txt, snap_st, snap_ps, snap_pr = st_r["text"], list(st_r["steps"]), list(st_r.get("planSteps") or []), st_r.get("planReview")
+                                _wal.update("agy", cid, text=snap_txt, steps=snap_st, plan_steps=snap_ps, plan_review=snap_pr)
+                                _agy_stream_emit(cid, {"type": "step", "step": retry_step, "ts": now_ms})
+                                try:
+                                    audit("agy_acp_auto_resume", id=cid, attempt=auto_resume_count, reason=err_detail[:200])
+                                except Exception:
+                                    pass
+                                wait_end = time.monotonic() + (1.2 * auto_resume_count)
+                                while time.monotonic() < wait_end:
+                                    if state.get("cancel_sent") or proc.poll() is not None:
+                                        break
+                                    time.sleep(0.2)
+                                if not state.get("cancel_sent") and proc.poll() is None:
+                                    resume_text = (
+                                        f"{AGY_AUTO_RESUME_MARKER}\n"
+                                        f"系统检测到上一步模型生成因上游接口瞬态错误中断（{err_detail[:120]}），"
+                                        f"此前已执行的工具调用与结果均已保存在会话上下文中。请勿重复已完成的操作，"
+                                        f"直接紧接上一步工具结果继续执行剩余任务并输出完整回复。"
+                                    )
+                                    cur_prompt_id = state["next_id"]
+                                    state["next_id"] += 1
+                                    try:
+                                        _agy_acp_send_json(
+                                            proc, stdin_lock,
+                                            {"jsonrpc": "2.0", "id": cur_prompt_id, "method": "session/prompt",
+                                             "params": {"sessionId": cid, "prompt": [{"type": "text", "text": resume_text}]}},
+                                        )
+                                        last_activity_ts = time.monotonic()
+                                        continue
+                                    except Exception as send_err:
+                                        err_detail = f"{err_detail} (自动续接发送失败: {send_err})"
+                            premature = True
+
+                    if premature and not state.get("cancel_sent"):
+                        w_snap = _snapshot_live_wal()
+                        reason = f"模型执行中途异常中断（{err_detail[:160]}），已保留当前进度"
+                        _turn_mark_interrupted("agy", cid, reason, wal_rec=w_snap, started_ms=turn_started_ms)
+                        cur_res.update({"ok": False, "error": reason, "interrupted": True})
+                        _agy_stream_emit(cid, {"type": "error", "interrupted": True, "error": reason, "err": err_response(RuntimeError(reason), agent="agy")["err"]})
+                        _emit_bus_event("session.turn.failed", subject=f"agy:{cid}", agent="agy", sessionId=cid, error=reason)
+                        cur_done_ev.set()
+                        with _agy_turns_lock:
+                            if _agy_active_turns.get(cid) is state:
+                                _agy_active_turns.pop(cid, None)
+                        break
+
                     cur_res.update({"ok": True, "transport": "agy-acp", "result": o.get("result") or {}})
                     _wal.clear("agy", cid)
                     _agy_stream_emit(cid, {"type": "done", "result": cur_res["result"]})
@@ -2560,6 +2763,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                 _emit_queue_state("agy", cid, "queue_updated")
                 _emit_queue_state("agy", cid, "queued_dispatched", item=_turn_q().to_public(next_raw))
                 turn_started_ms = int(time.time() * 1000)
+                auto_resume_count = 0
                 with _agy_stream_lock:
                     _agy_live_state[cid] = {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": turn_started_ms, "turnTs": turn_started_ms, "seq": 0}
                 _wal.clear("agy", cid)
@@ -2583,17 +2787,18 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
             if _agy_active_turns.get(cid) is state:
                 _agy_active_turns.pop(cid, None)
             waiters = dict(state.pop("waiters", {}) or {})
+        final_live_snap = _snapshot_live_wal()
         with _agy_stream_lock:
             _agy_live_state.pop(cid, None)
         _ix_mgr().expire_session("agy", cid)
         _turn_mark_done("agy", cid)
         accepted_ev.set()
         if not cur_done_ev.is_set() or (not cur_res.get("ok", True) and not state.get("cancel_sent")):
-            wal_rec = _wal.read("agy", cid)
-            if wal_rec and (wal_rec.get("text") or wal_rec.get("steps")) and not state.get("cancel_sent"):
-                _turn_mark_interrupted("agy", cid, cur_res.get("error") or "ACP 会话提前结束，已保留已输出片段", wal_rec=wal_rec, started_ms=turn_started_ms)
-            else:
-                _wal.clear("agy", cid)
+            if not cur_res.get("interrupted"):
+                if final_live_snap and (final_live_snap.get("text") or final_live_snap.get("steps") or final_live_snap.get("planSteps")) and not state.get("cancel_sent"):
+                    _turn_mark_interrupted("agy", cid, cur_res.get("error") or "ACP 会话提前结束，已保留已输出片段", wal_rec=final_live_snap, started_ms=turn_started_ms)
+                else:
+                    _wal.clear("agy", cid)
         else:
             _wal.clear("agy", cid)
         if not cur_done_ev.is_set():
@@ -3275,8 +3480,9 @@ def _agy_progress_info(cid, summary_dict=None, kids=None, last_msg_ts=0, tp=None
     sum_lm_ms = _iso_ms(d.get("last_modified_time", ""))
     steps = int(d.get("step_count") or 0)
     sub_steps = sum(int(s or 0) for _, s in (kids or []))
-    prog_ts = max(live_ts, file_mtime_ms, sum_lm_ms, int(last_msg_ts or 0))
-    prog_sig = f"agy:{steps}:{sub_steps}:{file_size}:{live_seq}:{live_steps_n}:{live_text_len}"
+    tp_ver_ts = int(_turn_plans_ver("agy", cid)[1] or 0)
+    prog_ts = max(live_ts, file_mtime_ms, sum_lm_ms, int(last_msg_ts or 0), tp_ver_ts)
+    prog_sig = f"agy:{steps}:{sub_steps}:{file_size}:{live_seq}:{live_steps_n}:{live_text_len}:{tp_ver_ts}"
     return prog_ts, prog_sig
 
 
@@ -3590,16 +3796,17 @@ def _agy_single_session_meta(cid):
             pname = seg[-1] if seg else pid[:8]
         lm_ts = _agy_last_msg_ts(cid)
         prog_ts, prog_sig = _agy_progress_info(cid, summary, kids, lm_ts)
-        inter_info = None
         bridge_run = _agy_is_running(cid)
-        ext_run = (not bridge_run) and (("RUNNING" in st) or bool(nfi) or _agy_transcript_tail_running(cid))
+        inter_chk = None if bridge_run else _turn_interrupted_info("agy", cid, prog_ts)
+        db_ext_run = ("RUNNING" in st) or bool(nfi)
+        ext_run = (not bridge_run) and (db_ext_run or (not inter_chk and _agy_transcript_tail_running(cid)))
         live_source = "bridge" if bridge_run else ("desktop" if ext_run else "")
         if bridge_run or ext_run:
             live = "running"
         elif killed:
             live = "killed"
         else:
-            inter_info = _turn_interrupted_info("agy", cid, prog_ts)
+            inter_info = inter_chk
             live = "interrupted" if inter_info else "idle"
         is_arch = False
         for base in (AGY, AGY_CLI_HOME):
@@ -3742,8 +3949,9 @@ def _collect_uncached(visible_only=True, archived_only=False):
         tail_ext_run = False
         if stat_hit is not None:
             file_mtime_ms, file_size, lm_ts = stat_hit[3], stat_hit[4], stat_hit[5]
-            prog_ts = max(file_mtime_ms, _iso_ms(sum_lm), int(lm_ts or 0))
-            prog_sig = f"agy:{steps}:{sub_steps}:{file_size}:0:0:0"
+            tp_ver_ts = int(_turn_plans_ver("agy", cid)[1] or 0)
+            prog_ts = max(file_mtime_ms, _iso_ms(sum_lm), int(lm_ts or 0), tp_ver_ts)
+            prog_sig = f"agy:{steps}:{sub_steps}:{file_size}:0:0:0:{tp_ver_ts}"
             if (int(time.time() * 1000) - file_mtime_ms) < 300000:
                 tail_ext_run = _agy_transcript_tail_running(cid)
         else:
@@ -3772,16 +3980,17 @@ def _collect_uncached(visible_only=True, archived_only=False):
                         _AGY_FULL_STAT_CACHE.pop(next(iter(_AGY_FULL_STAT_CACHE)), None)
                     _AGY_FULL_STAT_CACHE[cid] = (sum_lm, steps, sub_steps, f_mt, f_sz, lm_ts, now_mono)
 
-        inter_info = None
         bridge_run = _agy_is_running(cid)
-        ext_run = (not bridge_run) and (("RUNNING" in st) or bool(nfi) or tail_ext_run)
+        inter_chk = None if bridge_run else _turn_interrupted_info("agy", cid, prog_ts)
+        db_ext_run = ("RUNNING" in st) or bool(nfi)
+        ext_run = (not bridge_run) and (db_ext_run or (not inter_chk and tail_ext_run))
         live_source = "bridge" if bridge_run else ("desktop" if ext_run else "")
         if bridge_run or ext_run:
             live = "running"
         elif killed:
             live = "killed"
         else:
-            inter_info = _turn_interrupted_info("agy", cid, prog_ts)
+            inter_info = inter_chk
             live = "interrupted" if inter_info else "idle"
         row_obj = {
             "id": cid,
@@ -4110,134 +4319,185 @@ def read_transcript_bundle(cid, limit=100, full=False):
             pending_plan = None
         out.append(msg)
 
+    _PLAN_KEY_TOOLS = ("update_steps", "ask_question", "exit_plan_mode", "write_file", "edit_file")
     if os.path.exists(p):
         last_model = ""
-        with open(p, "r", encoding="utf-8", errors="replace") as f:
-            for idx_line, line in enumerate(f):
-                try:
-                    o = json.loads(line)
-                except Exception:
-                    continue
-                src = o.get("source", "")
-                typ = o.get("type", "")
-                content = (o.get("content") or "").strip()
-                ts = _iso_ms(o.get("created_at"))
-                if o.get("model"):
-                    last_model = o.get("model")
+        full_p = os.path.join(os.path.dirname(p), "transcript_full.jsonl")
+        full_fp = None
+        full_line_no = -1
+        full_disabled = not os.path.exists(full_p)
 
-                is_bridge = (typ == "SYSTEM_MESSAGE" and _is_bridge_msg(content))
-                is_user = typ == "USER_INPUT" and src == "USER_EXPLICIT"
-                is_final = typ == "PLANNER_RESPONSE" and bool(content)
+        def _read_full_line_obj(target_idx, expected_created_at=""):
+            nonlocal full_fp, full_line_no, full_disabled
+            if full_disabled or target_idx < full_line_no:
+                return None
+            try:
+                if full_fp is None:
+                    full_fp = open(full_p, "r", encoding="utf-8", errors="replace")
+                line_str = None
+                while full_line_no < target_idx:
+                    line_str = full_fp.readline()
+                    if not line_str:
+                        full_disabled = True
+                        return None
+                    full_line_no += 1
+                if not line_str:
+                    return None
+                fo = json.loads(line_str)
+                if isinstance(fo, dict) and (not expected_created_at or fo.get("created_at") == expected_created_at):
+                    return fo
+            except Exception:
+                return None
+            return None
 
-                if typ in ("GENERIC", "SYSTEM_MESSAGE") and "Plan mode is off" in content and pending_plan:
-                    pending_plan["auto_executed"] = True
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                for idx_line, line in enumerate(f):
+                    try:
+                        o = json.loads(line)
+                    except Exception:
+                        continue
+                    src = o.get("source", "")
+                    typ = o.get("type", "")
+                    content = (o.get("content") or "").strip()
+                    ts = _iso_ms(o.get("created_at"))
+                    if o.get("model"):
+                        last_model = o.get("model")
 
-                if typ == "ERROR_MESSAGE":
-                    err_txt = str(o.get("error") or content or "").strip()
-                    if err_txt:
-                        pending_steps.append({"kind": "error", "name": "网络/接口重试", "summary": err_txt.replace("\n", " ")[:140], "ts": ts})
+                    is_bridge = (typ == "SYSTEM_MESSAGE" and _is_bridge_msg(content))
+                    is_user = typ == "USER_INPUT" and src == "USER_EXPLICIT"
+                    is_final = typ == "PLANNER_RESPONSE" and bool(content)
+
+                    if typ in ("GENERIC", "SYSTEM_MESSAGE") and "Plan mode is off" in content and pending_plan:
+                        pending_plan["auto_executed"] = True
+
+                    if typ == "ERROR_MESSAGE":
+                        err_txt = str(o.get("error") or content or "").strip()
+                        if err_txt:
+                            pending_steps.append({"kind": "error", "name": "网络/接口重试", "summary": err_txt.replace("\n", " ")[:140], "ts": ts})
+                            if len(pending_steps) > 60:
+                                pending_steps = pending_steps[-60:]
+                        continue
+
+                    if typ == "PLANNER_RESPONSE":
+                        th = (o.get("thinking") or "").strip()
+                        if th and not is_final:
+                            pending_steps.append({"kind": "thought", "name": "思考", "summary": th.replace("\n", " ")[:140], "ts": ts})
+                        tool_calls_list = o.get("tool_calls") or []
+                        trunc_fields = o.get("truncated_fields") or ()
+                        if (
+                            "tool_calls" in trunc_fields
+                            and not full_disabled
+                            and any(isinstance(x, dict) and str(x.get("name") or "").lower() in _PLAN_KEY_TOOLS for x in tool_calls_list)
+                        ):
+                            fo = _read_full_line_obj(idx_line, o.get("created_at") or "")
+                            if fo and isinstance(fo.get("tool_calls"), list):
+                                tool_calls_list = fo["tool_calls"]
+                        for tc in tool_calls_list:
+                            if not isinstance(tc, dict):
+                                continue
+                            raw_args = tc.get("args")
+                            targs = raw_args if isinstance(raw_args, dict) else _parse_json_maybe(raw_args)
+                            tc_norm = tc if isinstance(raw_args, dict) else dict(tc, args=targs)
+                            st = _agy_summarize_tool_call(tc_norm)
+                            st["ts"] = ts
+                            pending_steps.append(st)
+                            tname = str(tc.get("name") or "").lower()
+                            if pending_plan and tname not in ("exit_plan_mode", "enter_plan_mode", "ask_question"):
+                                pending_plan["auto_executed"] = True
+                            if tname == "update_steps":
+                                ps = normalize_agy_steps(targs)
+                                if ps:
+                                    turn_plan_steps = ps
+                            elif tname == "ask_question":
+                                qs = normalize_agy_ask_question(targs, ts)
+                                if qs:
+                                    pending_q = {"id": f"agy_q_{cid}_{ts or idx_line}", "questions": qs, "ts": ts}
+                            elif tname == "exit_plan_mode":
+                                if sess_mode == "plan":
+                                    ptxt = str(targs.get("plan") or "").strip()
+                                    if ptxt:
+                                        pending_plan = {"id": f"agy_p_{cid}_{ts or idx_line}", "plan": ptxt, "ts": ts, "auto_executed": False}
+                            elif tname in ("write_file", "edit_file"):
+                                art_meta = _parse_json_maybe(targs.get("ArtifactMetadata"))
+                                if isinstance(art_meta, dict) and art_meta.get("RequestFeedback") is True and targs.get("Content"):
+                                    ptxt = str(targs.get("Content") or "").strip()
+                                    if ptxt:
+                                        pending_plan = {"id": f"agy_p_{cid}_{ts or idx_line}", "plan": ptxt, "ts": ts, "auto_executed": False}
                         if len(pending_steps) > 60:
                             pending_steps = pending_steps[-60:]
-                    continue
 
-                if typ == "PLANNER_RESPONSE":
-                    th = (o.get("thinking") or "").strip()
-                    if th and not is_final:
-                        pending_steps.append({"kind": "thought", "name": "思考", "summary": th.replace("\n", " ")[:140], "ts": ts})
-                    for tc in (o.get("tool_calls") or []):
-                        if not isinstance(tc, dict):
+                    if not (is_user or is_final or is_bridge):
+                        continue
+
+                    if is_bridge:
+                        m = re.search(r"content=([\s\S]*?)\s*</SYSTEM_MESSAGE>", content)
+                        if not m:
                             continue
-                        st = _agy_summarize_tool_call(tc)
-                        st["ts"] = ts
-                        pending_steps.append(st)
-                        tname = str(tc.get("name") or "").lower()
-                        targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-                        if pending_plan and tname not in ("exit_plan_mode", "enter_plan_mode", "ask_question"):
-                            pending_plan["auto_executed"] = True
-                        if tname == "update_steps":
-                            ps = normalize_agy_steps(targs)
-                            if ps:
-                                turn_plan_steps = ps
-                        elif tname == "ask_question":
-                            qs = normalize_agy_ask_question(targs, ts)
-                            if qs:
-                                pending_q = {"id": f"agy_q_{cid}_{ts or idx_line}", "questions": qs, "ts": ts}
-                        elif tname == "exit_plan_mode":
-                            if sess_mode == "plan":
-                                ptxt = str(targs.get("plan") or "").strip()
-                                if ptxt:
-                                    pending_plan = {"id": f"agy_p_{cid}_{ts or idx_line}", "plan": ptxt, "ts": ts, "auto_executed": False}
-                        elif tname in ("write_file", "edit_file") and isinstance(targs.get("ArtifactMetadata"), dict) and targs["ArtifactMetadata"].get("RequestFeedback") is True and targs.get("Content"):
-                            ptxt = str(targs.get("Content") or "").strip()
-                            if ptxt:
-                                pending_plan = {"id": f"agy_p_{cid}_{ts or idx_line}", "plan": ptxt, "ts": ts, "auto_executed": False}
-                    if len(pending_steps) > 60:
-                        pending_steps = pending_steps[-60:]
-
-                if not (is_user or is_final or is_bridge):
-                    continue
-
-                if is_bridge:
-                    m = re.search(r"content=([\s\S]*?)\s*</SYSTEM_MESSAGE>", content)
-                    if not m:
-                        continue
-                    content = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", m.group(1), flags=re.S).strip()
-                    if not content or content.startswith("[plan review]"):
-                        continue
-                    if re.match(r"^\[Notice\]\s*", content, re.I):
-                        if out and out[-1].get("type") == "notice" and out[-1].get("text") == content:
+                        content = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", m.group(1), flags=re.S).strip()
+                        if not content or content.startswith("[plan review]"):
                             continue
-                        out.append({
-                            "role": "system",
-                            "type": "notice",
-                            "time": (o.get("created_at") or "")[11:16],
-                            "ts": ts,
-                            "model": "",
-                            "text": content,
-                        })
-                        continue
-                    _flush_pending_card(answered=True, model_name=last_model)
-                    _finalize_turn_plan(next_user_ts=ts)
-                    cur_turn_user_ts = ts
-                elif is_user:
-                    # Any card preceding user input has already been answered in-session
-                    _flush_pending_card(answered=True, model_name=last_model)
-                    _finalize_turn_plan(next_user_ts=ts)
-                    cur_turn_user_ts = ts
-                    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
-                    if m:
-                        content = m.group(1)
-                    content = re.sub(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT)>.*?</\1>", "", content, flags=re.S)
-                    content = content.strip()
-                    pending_steps = []
-
-                if not content:
-                    continue
-                if len(content) > cap:
-                    content = content[:cap] + "\n\n…（内容过长已截断，完整见本地 transcript）"
-                msg = {
-                    "role": "user" if (is_user or is_bridge) else "model",
-                    "type": "bridge" if is_bridge else typ,
-                    "time": (o.get("created_at") or "")[11:16],
-                    "ts": ts,
-                    "model": o.get("model", ""),
-                    "text": content,
-                }
-                if is_final:
-                    if pending_steps:
-                        msg["steps"] = list(pending_steps)
+                        if re.match(r"^\[Notice\]\s*", content, re.I):
+                            if out and out[-1].get("type") == "notice" and out[-1].get("text") == content:
+                                continue
+                            out.append({
+                                "role": "system",
+                                "type": "notice",
+                                "time": (o.get("created_at") or "")[11:16],
+                                "ts": ts,
+                                "model": "",
+                                "text": content,
+                            })
+                            continue
+                        _flush_pending_card(answered=True, model_name=last_model)
+                        _finalize_turn_plan(next_user_ts=ts)
+                        cur_turn_user_ts = ts
+                    elif is_user:
+                        m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
+                        clean_u = m.group(1) if m else content
+                        clean_u = re.sub(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT)>.*?</\1>", "", clean_u, flags=re.S).strip()
+                        if clean_u.startswith(AGY_AUTO_RESUME_MARKER):
+                            continue
+                        # Any card preceding user input has already been answered in-session
+                        _flush_pending_card(answered=True, model_name=last_model)
+                        _finalize_turn_plan(next_user_ts=ts)
+                        cur_turn_user_ts = ts
+                        content = clean_u
                         pending_steps = []
-                    if pending_q:
-                        msg["questionCard"] = _materialize_q(pending_q, False)
-                        pending_q = None
-                    if pending_plan:
-                        msg["planReview"] = _materialize_plan(pending_plan, False)
-                        pending_plan = None
-                out.append(msg)
 
-        # EOF still has an unanswered ask_question or unapproved exit_plan_mode
-        if pending_q or pending_plan:
-            _flush_pending_card(answered=False, model_name=last_model)
+                    if not content:
+                        continue
+                    if len(content) > cap:
+                        content = content[:cap] + "\n\n…（内容过长已截断，完整见本地 transcript）"
+                    msg = {
+                        "role": "user" if (is_user or is_bridge) else "model",
+                        "type": "bridge" if is_bridge else typ,
+                        "time": (o.get("created_at") or "")[11:16],
+                        "ts": ts,
+                        "model": o.get("model", ""),
+                        "text": content,
+                    }
+                    if is_final:
+                        if pending_steps:
+                            msg["steps"] = list(pending_steps)
+                            pending_steps = []
+                        if pending_q:
+                            msg["questionCard"] = _materialize_q(pending_q, False)
+                            pending_q = None
+                        if pending_plan:
+                            msg["planReview"] = _materialize_plan(pending_plan, False)
+                            pending_plan = None
+                    out.append(msg)
+
+            # EOF still has an unanswered ask_question or unapproved exit_plan_mode
+            if pending_q or pending_plan:
+                _flush_pending_card(answered=False, model_name=last_model)
+        finally:
+            if full_fp is not None:
+                try:
+                    full_fp.close()
+                except Exception:
+                    pass
 
     with _agy_stream_lock:
         live = dict(_agy_live_state.get(cid) or {})
@@ -4245,16 +4505,37 @@ def read_transcript_bundle(cid, limit=100, full=False):
         (int(m.get("ts") or 0) for m in reversed(out[turn_start_out_idx:]) if m.get("role") == "user"),
         0,
     )
-    if live.get("planSteps") and (is_run or int(live.get("ts") or 0) >= last_turn_user_ts):
+    eff_turn_min_ts = last_turn_user_ts or cur_turn_user_ts
+    live_turn_ts = int(live.get("turnTs") or live.get("ts") or 0)
+    last_turn_model_ts = next(
+        (int(m.get("ts") or 0) for m in reversed(out[turn_start_out_idx:]) if m.get("role") == "model" and m.get("type") != "interaction"),
+        0,
+    )
+    if is_active and is_run and live_turn_ts > last_turn_model_ts and last_turn_model_ts > 0 and turn_plan_steps:
+        # New bridge turn started before USER_INPUT flushed: bind prior turn's plan onto its model message first
+        _finalize_turn_plan(next_user_ts=live_turn_ts)
+        eff_turn_min_ts = live_turn_ts
+
+    if live.get("planSteps") and (is_run or int(live.get("ts") or 0) >= eff_turn_min_ts):
         turn_plan_steps = list(live["planSteps"])
+    if not turn_plan_steps:
+        wal_rec = _wal.read("agy", cid)
+        if wal_rec and wal_rec.get("planSteps") and (is_run or int(wal_rec.get("updated_ms") or 0) >= eff_turn_min_ts):
+            turn_plan_steps = list(wal_rec["planSteps"])
+
     live_plan_steps_out = []
     if is_active:
-        if not turn_plan_steps and is_run:
-            saved_steps, saved_expl = _lookup_turn_plan("agy", cid, min_ts=last_turn_user_ts, max_ts=0)
+        if not turn_plan_steps:
+            saved_steps, saved_expl = _lookup_turn_plan("agy", cid, min_ts=eff_turn_min_ts, max_ts=0)
             if saved_steps:
                 turn_plan_steps = saved_steps
                 turn_plan_expl = saved_expl
         live_plan_steps_out = list(turn_plan_steps)
+        if is_run and live_plan_steps_out:
+            with _agy_stream_lock:
+                st_cur = _agy_live_state.get(cid)
+                if isinstance(st_cur, dict) and not st_cur.get("planSteps"):
+                    st_cur["planSteps"] = list(live_plan_steps_out)
     else:
         prog_ts, _ = _agy_progress_info(cid)
         inter = _turn_interrupted_info("agy", cid, prog_ts)
@@ -4445,8 +4726,9 @@ def _codex_single_session_meta(tid, t_row, s_conn, h_conn):
     with _codex_turns_lock:
         live_meta = dict(_codex_live_ts.get(tid) or {})
         live_steps_n = len(_codex_live_steps.get(tid) or ())
-    prog_ts = max(int(live_meta.get("ts") or 0), roll_mtime_ms, int(upd or 0), int(lm_ts or 0))
-    prog_sig = f"codex:{roll_size}:{upd}:{int(live_meta.get('seq') or 0)}:{live_steps_n}"
+    tp_ver_ts = int(_turn_plans_ver("codex", tid)[1] or 0)
+    prog_ts = max(int(live_meta.get("ts") or 0), roll_mtime_ms, int(upd or 0), int(lm_ts or 0), tp_ver_ts)
+    prog_sig = f"codex:{roll_size}:{upd}:{int(live_meta.get('seq') or 0)}:{live_steps_n}:{tp_ver_ts}"
     inter_info = None
     if _codex_is_running(tid) or (st == "inProgress" and fresh):
         live = "running"
@@ -4569,8 +4851,9 @@ def _codex_collect(visible_only=True, archived_only=False):
                 live_meta = dict(_codex_live_ts.get(tid) or {})
                 live_steps_n = len(_codex_live_steps.get(tid) or ())
             lm_ts = last_msg.get(tid, upd)
-            prog_ts = max(int(live_meta.get("ts") or 0), roll_mtime_ms, int(upd or 0), int(lm_ts or 0))
-            prog_sig = f"codex:{roll_size}:{upd}:{int(live_meta.get('seq') or 0)}:{live_steps_n}"
+            tp_ver_ts = int(_turn_plans_ver("codex", tid)[1] or 0)
+            prog_ts = max(int(live_meta.get("ts") or 0), roll_mtime_ms, int(upd or 0), int(lm_ts or 0), tp_ver_ts)
+            prog_sig = f"codex:{roll_size}:{upd}:{int(live_meta.get('seq') or 0)}:{live_steps_n}:{tp_ver_ts}"
             inter_info = None
             if _codex_is_running(tid) or (st == "inProgress" and fresh):
                 live = "running"
@@ -5551,45 +5834,57 @@ def codex_transcript(tid, limit=100, full=False):
         for idx_i, m in enumerate(all_items):
             if m.get("role") == "user":
                 last_user_idx = idx_i
+        is_active_codex = (live == "running")
         orphan_last_plan_steps = []
         orphan_last_plan_expl = ""
-        if is_run:
+        u_spans = []
+        u_indices = [i for i, m in enumerate(all_items) if m.get("role") == "user"]
+        if not u_indices:
+            if all_items:
+                u_spans.append((-1, len(all_items), 0, 0))
+        else:
+            for pos, uidx in enumerate(u_indices):
+                end_i = u_indices[pos + 1] if (pos + 1) < len(u_indices) else len(all_items)
+                min_t = int(all_items[uidx].get("ts") or 0)
+                max_t = int(all_items[u_indices[pos + 1]].get("ts") or 0) if (pos + 1) < len(u_indices) else 0
+                u_spans.append((uidx, end_i, min_t, max_t))
+        for span_idx, (uidx, end_i, min_t, max_t) in enumerate(u_spans):
+            is_last_span = (span_idx == len(u_spans) - 1)
+            if is_active_codex and is_last_span:
+                continue
+            saved_ps, saved_expl = _lookup_turn_plan("codex", tid, min_ts=min_t, max_ts=max_t)
+            if saved_ps:
+                attached_span = False
+                for idx_back in range(end_i - 1, uidx, -1):
+                    if all_items[idx_back].get("role") == "model":
+                        all_items[idx_back]["planSteps"] = list(saved_ps)
+                        if saved_expl:
+                            all_items[idx_back]["planExplanation"] = saved_expl
+                        attached_span = True
+                        break
+                if not attached_span and is_last_span:
+                    orphan_last_plan_steps = list(saved_ps)
+                    orphan_last_plan_expl = saved_expl
+
+        if is_active_codex:
             live_plan_steps = list(live_st.get("planSteps") or [])
+            if not live_plan_steps:
+                wal_rec = _wal.read("codex", tid)
+                if wal_rec and wal_rec.get("planSteps") and (is_run or int(wal_rec.get("updated_ms") or 0) >= last_user_ts):
+                    live_plan_steps = list(wal_rec["planSteps"])
             if not live_plan_steps:
                 saved_ps, _ = _lookup_turn_plan("codex", tid, min_ts=last_user_ts, max_ts=0)
                 if saved_ps:
                     live_plan_steps = saved_ps
+            if live_plan_steps and is_run:
+                with _codex_stream_lock:
+                    st_codex = _codex_live_state.get(tid)
+                    if isinstance(st_codex, dict) and not st_codex.get("planSteps"):
+                        st_codex["planSteps"] = list(live_plan_steps)
             if not live_steps:
                 live_steps = _codex_get_live_steps(tid)
         else:
             live_plan_steps = []
-            u_spans = []
-            u_indices = [i for i, m in enumerate(all_items) if m.get("role") == "user"]
-            if not u_indices:
-                u_spans.append((-1, len(all_items), 0, 0))
-            else:
-                for pos, uidx in enumerate(u_indices):
-                    end_i = u_indices[pos + 1] if (pos + 1) < len(u_indices) else len(all_items)
-                    min_t = int(all_items[uidx].get("ts") or 0)
-                    max_t = int(all_items[u_indices[pos + 1]].get("ts") or 0) if (pos + 1) < len(u_indices) else 0
-                    u_spans.append((uidx, end_i, min_t, max_t))
-            for span_idx, (uidx, end_i, min_t, max_t) in enumerate(u_spans):
-                if uidx < 0 and not all_items:
-                    continue
-                is_last_span = (span_idx == len(u_spans) - 1)
-                saved_ps, saved_expl = _lookup_turn_plan("codex", tid, min_ts=min_t, max_ts=max_t)
-                if saved_ps:
-                    attached_span = False
-                    for idx_back in range(end_i - 1, uidx, -1):
-                        if all_items[idx_back].get("role") == "model":
-                            all_items[idx_back]["planSteps"] = list(saved_ps)
-                            if saved_expl:
-                                all_items[idx_back]["planExplanation"] = saved_expl
-                            attached_span = True
-                            break
-                    if not attached_span and is_last_span:
-                        orphan_last_plan_steps = list(saved_ps)
-                        orphan_last_plan_expl = saved_expl
             cand_plan = list(live_st.get("planSteps") or []) if int(live_st.get("ts") or 0) >= last_user_ts else []
             inter = _turn_interrupted_info("codex", tid, info.get("lastProgressTs", 0))
             if inter and inter.get("partialPlanSteps") and not cand_plan and int(inter.get("interrupted_ms") or 0) >= last_user_ts:
@@ -5618,7 +5913,7 @@ def codex_transcript(tid, limit=100, full=False):
                         break
                 if not attached_cand:
                     orphan_last_plan_steps = list(cand_plan)
-            all_items = _with_idx(all_items)
+        all_items = _with_idx(all_items)
         try:
             import attachments as att_mod
             att_mod.attach_sidecar_to_msgs(tid, all_items)
@@ -7668,13 +7963,30 @@ class Handler(BaseHTTPRequestHandler):
                         last_ping = now
                     time.sleep(0.8)
                 return
-            elif snap or _ix_mgr().list_pending(session_id=sid, agent=agent) or _turn_q().list_items(agent, sid):
+            elif is_running_fn(sid) or snap or _ix_mgr().list_pending(session_id=sid, agent=agent) or _turn_q().list_items(agent, sid):
+                snap_plan = list((snap or {}).get("planSteps") or [])
+                if is_running_fn(sid) and not snap_plan:
+                    wal_rec = _wal.read(agent, sid)
+                    if wal_rec and wal_rec.get("planSteps"):
+                        snap_plan = list(wal_rec["planSteps"])
+                    elif agent == "agy":
+                        try:
+                            b = read_transcript_bundle(sid, limit=4, full=False)
+                            snap_plan = list(b.get("livePlanSteps") or [])
+                        except Exception:
+                            snap_plan = []
+                    elif agent == "codex":
+                        try:
+                            saved_ps, _ = _lookup_turn_plan("codex", sid, min_ts=int((snap or {}).get("turnTs") or 0), max_ts=0)
+                            snap_plan = list(saved_ps or [])
+                        except Exception:
+                            snap_plan = []
                 _write_ev({
                     "type": "snapshot",
                     "event_id": latest_eid,
                     "text": (snap or {}).get("text", ""),
                     "steps": (snap or {}).get("steps", []),
-                    "planSteps": (snap or {}).get("planSteps", []),
+                    "planSteps": snap_plan,
                     "planReview": (snap or {}).get("planReview"),
                     "pendingInteractions": _ix_mgr().list_pending(session_id=sid, agent=agent),
                     "queuedMessages": _turn_q().list_items(agent, sid),
