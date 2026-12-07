@@ -24,8 +24,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=6.4">
-  <link rel="stylesheet" href="/static/app/theme.css?v=6.4">
+  <link rel="stylesheet" href="/static/app/ui.css?v=6.5">
+  <link rel="stylesheet" href="/static/app/theme.css?v=6.5">
   <style>
     html, body {
       height: auto;
@@ -525,10 +525,18 @@
     </div>
   </div>
 
+  <div id="imgLightbox" class="img-lightbox" onclick="if(event.target===this||event.target.id==='imgLightboxEl')ABUI.lightbox.close()">
+    <div class="img-lightbox-bar" onclick="event.stopPropagation()">
+      <span id="imgLightboxCaption" class="img-lightbox-cap"></span>
+      <div id="imgLightboxActs" class="img-lightbox-acts"></div>
+    </div>
+    <img id="imgLightboxEl" src="" alt="图片预览">
+  </div>
+
   <div id="toast" class="toast"></div>
 
-  <script src="/static/app/ui.js?v=6.4"></script>
-  <script src="/static/app/cards.js?v=6.4"></script>
+  <script src="/static/app/ui.js?v=6.5"></script>
+  <script src="/static/app/cards.js?v=6.5"></script>
   <script>
     (function () {
       'use strict';
@@ -797,6 +805,7 @@
 
       document.getElementById('ukOverlayTriggers').innerHTML =
         UI.button({ label: '打开 Modal 示例', variant: 'tonal', onclick: "ABUI.modal.open('ukModal')" }) +
+        UI.button({ label: '打开 Lightbox 工具栏示例', onclick: "ABUI.lightbox.open('/static/brands/antigravity.svg?v=6.5', { name: 'antigravity.svg', rawPath: 'static/brands/antigravity.svg', downloadUrl: '/static/brands/antigravity.svg?v=6.5', onCopy: () => ABUI.toast('已复制路径') })" }) +
         UI.button({ label: '打开 Bottom Sheet 示例', onclick: "ABUI.sheet.open('ukSheet')" }) +
         UI.button({ label: '触发 Toast 通知', onclick: "ABUI.toast('ABUI.toast() 统一轻提示示例')" }) +
         `<button type="button" class="icon-btn" title="将鼠标悬停于此处查看 Google M3 Plain Tooltip">${UI.icon('info', { size: 15 })}</button>`;
@@ -815,7 +824,7 @@
         `</div>` +
         `<div class="msg model">` +
         UI.stepsDisclosure({ summary: '已执行 10 步', latest: 'static/app/step_10.js', rowsHtml: demoStepRows, open: true, onclick: "this.parentElement.classList.toggle('open')" }) +
-        `<div class="bubble"><p>AI 回复已移除背景气泡、边框与投影，并省去顶部角色时间栏；所有思考步骤收纳在 <code>196px</code> 有界滚动容器内，右侧仅保留简洁的相对时间。</p></div>` +
+        `<div class="bubble"><p>AI 回复已移除背景气泡、边框与投影，并省去顶部角色时间栏；所有思考步骤收纳在 <code>196px</code> 有界滚动容器内，右侧仅保留简洁的相对时间；本地超链接如 <a href="#sec-chat" class="ab-local-link" onclick="event.preventDefault();ABUI.toast('应用内拦截 file:/// 与本地路径链接并弹窗预览')">agy_bridge.py#L120-L145</a> 与 <a href="#sec-chat" class="ab-local-link" onclick="event.preventDefault();ABUI.toast('应用内 HTTP Range 流式播放 demo.mp4')">demo.mp4</a> 统一走安全沙箱应用内预览。</p></div>` +
         UI.msgFooter({ ts: nowMs - 5000, showCopy: true, showQuote: true, onCopy: "ABUI.toast('已复制回复全文')", onQuote: "ABUI.toast('已作为引用芯片加入输入框')" }) +
         `</div>`;
 

@@ -407,7 +407,7 @@
     const m = ((fetchOpt && fetchOpt.method) || 'GET').toUpperCase();
     if (m !== 'GET') return false;
     if (targetUrl.startsWith('/api/n/')) return false;
-    if (/\/(quota|mounts\/all|client\/launch|fs\/|transcript\/|admin\/update|send|create|stop|goal)/.test(path)) return false;
+    if (/\/(quota|mounts\/all|client\/launch|fs\/|local-file|artifacts\/|attachments\/|transcript\/|admin\/update|send|create|stop|goal)/.test(path)) return false;
     return true;
   }
   async function api(path, opt = {}) {
@@ -575,6 +575,9 @@
   const ICON_CLIP = UI.icon('clip', { size: 14 });
   const ICON_FILE = UI.icon('file', { size: 13 });
   const ICON_IMG = UI.icon('image', { size: 13 });
+  const ICON_VIDEO = UI.icon('video', { size: 13 });
+  const ICON_AUDIO = UI.icon('audio', { size: 13 });
+  const ICON_EYE = UI.icon('eye', { size: 14 });
   const ICON_CMD = UI.icon('cmd', { size: 13 });
   const ICON_TOOL = UI.icon('tool', { size: 13 });
   const ICON_THOUGHT = UI.icon('thought', { size: 13 });
@@ -599,7 +602,117 @@
     return UI.brandLogo(tab, { size: 'sm' });
   }
 
-  // ---------- 5. Markdown & Code Highlighting ----------
+  // ---------- 5. Markdown, Local Link Classifier & Code Highlighting ----------
+  const EXT_IMAGE = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'ico']);
+  const EXT_VIDEO = new Set(['mp4', 'm4v', 'webm', 'mov', 'ogv']);
+  const EXT_AUDIO = new Set(['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac']);
+  const EXT_KNOWN_LOCAL = new Set([
+    'md', 'markdown', 'txt', 'log', 'json', 'jsonl', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf',
+    'csv', 'tsv', 'xml', 'html', 'htm', 'pdf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'ico',
+    'mp4', 'm4v', 'webm', 'mov', 'ogv', 'mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac',
+    'py', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'css', 'scss', 'sh', 'bash', 'ps1', 'bat', 'cmd',
+    'sql', 'go', 'rs', 'java', 'c', 'cc', 'cpp', 'h', 'hpp', 'cs', 'rb', 'php', 'zip', 'diff', 'patch',
+    'vue', 'svelte', 'lock',
+  ]);
+  const BARE_LOCAL_FILENAMES = /^(?:Dockerfile|Makefile|LICENSE|README|CHANGELOG|AGENTS\.md|VERSION)$/i;
+
+  function parseClientLocalTarget(rawHref) {
+    const raw = String(rawHref || '').trim();
+    if (!raw) return { raw: '', path: '', cleanPath: '', name: '', ext: '', lineStart: 0, lineEnd: 0 };
+    let head = raw;
+    let lineStart = 0;
+    let lineEnd = 0;
+    const hashIdx = head.indexOf('#');
+    if (hashIdx >= 0) {
+      const frag = head.slice(hashIdx + 1);
+      head = head.slice(0, hashIdx);
+      let fragDec = frag;
+      try { fragDec = decodeURIComponent(frag); } catch (e) {}
+      const fm = /^L?(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i.exec(fragDec.trim());
+      if (fm) {
+        lineStart = Number(fm[1] || 0);
+        lineEnd = Number(fm[2] || lineStart || 0);
+      }
+    }
+    head = head.replace(/^file:\/\/(?:localhost)?/i, '');
+    try { head = decodeURIComponent(head); } catch (e) {}
+    if (/^\/[A-Za-z]:[/\\]/.test(head)) head = head.slice(1);
+    const cm = /^(.*?):(\d+)(?:-(\d+))?(?::\d+)?$/.exec(head);
+    if (cm && cm[1] && !/^[A-Za-z]$/.test(cm[1])) {
+      head = cm[1];
+      if (!lineStart) {
+        lineStart = Number(cm[2] || 0);
+        lineEnd = Number(cm[3] || lineStart || 0);
+      }
+    }
+    const qIdx = head.indexOf('?');
+    const noQuery = qIdx > 0 ? head.slice(0, qIdx) : head;
+    const cleanName = noQuery.replace(/\\/g, '/').split('/').pop() || noQuery;
+    const dotIdx = cleanName.lastIndexOf('.');
+    const ext = dotIdx > 0 ? cleanName.slice(dotIdx + 1).toLowerCase() : '';
+    return { raw, path: head, cleanPath: noQuery, name: cleanName, ext, lineStart, lineEnd };
+  }
+
+  function extKindHint(ext) {
+    if (EXT_IMAGE.has(ext)) return 'image';
+    if (EXT_VIDEO.has(ext)) return 'video';
+    if (EXT_AUDIO.has(ext)) return 'audio';
+    if (ext === 'pdf') return 'pdf';
+    if (ext === 'md' || ext === 'markdown') return 'markdown';
+    return 'file';
+  }
+
+  function classifyLinkHref(rawHref) {
+    const raw = String(rawHref || '').trim();
+    if (!raw || raw.startsWith('#')) return { type: 'hash' };
+    if (/^(?:javascript|vbscript):/i.test(raw) || /^data:text\/html/i.test(raw)) return { type: 'unsafe' };
+    const cm = /^conversation:\/\/([A-Za-z0-9_-]+)/i.exec(raw);
+    if (cm) return { type: 'conversation', cid: cm[1] };
+
+    const parsed = parseClientLocalTarget(raw);
+    const kindHint = extKindHint(parsed.ext);
+
+    if (/^\/api\/(?:artifacts|attachments|local-file)/i.test(raw)) {
+      return { type: 'bridge_asset', ...parsed, kindHint };
+    }
+    if (/^file:\/\//i.test(raw) || /^[A-Za-z]:(?:[/\\]|%5[Cc])/.test(raw) || /^~[/\\]/.test(raw)) {
+      return { type: 'local', ...parsed, kindHint };
+    }
+    if (/^\/(?:Users|home|tmp|var|opt|mnt|workspace|private|root|srv|etc|usr|Volumes|app)\//.test(parsed.cleanPath)) {
+      return { type: 'local', ...parsed, kindHint };
+    }
+    if (/^\/\//.test(raw) || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+      return { type: 'external' };
+    }
+    if (parsed.cleanPath && !/^\/?$/.test(parsed.cleanPath)) {
+      const hasSlash = parsed.cleanPath.includes('/') || parsed.cleanPath.includes('\\');
+      if (hasSlash || EXT_KNOWN_LOCAL.has(parsed.ext) || BARE_LOCAL_FILENAMES.test(parsed.cleanPath)) {
+        return { type: 'local', ...parsed, kindHint };
+      }
+    }
+    return { type: 'external' };
+  }
+
+  function buildLocalFileApiUrl(rawHref, mode, ctx, extra) {
+    const c = ctx || {};
+    const nid = c.nodeId || curNode || 'local';
+    const qs = [
+      'path=' + encodeURIComponent(String(rawHref || '')),
+      'mode=' + encodeURIComponent(mode || 'info'),
+    ];
+    const ws = c.ws !== undefined ? c.ws : (curWsPath || '');
+    const cid = c.cid !== undefined ? c.cid : (cur || '');
+    const ag = c.agent !== undefined ? c.agent : (curTab || '');
+    if (ws) qs.push('ws=' + encodeURIComponent(ws));
+    if (cid) qs.push('cid=' + encodeURIComponent(cid));
+    if (ag) qs.push('agent=' + encodeURIComponent(ag));
+    if (c.baseFile) qs.push('base=' + encodeURIComponent(c.baseFile));
+    if (extra && extra.download) qs.push('download=1');
+    return nodeApiPath(nid, '/api/local-file?' + qs.join('&'));
+  }
+
+  let activeMdCtx = null;
+
   if (window.marked) {
     const renderer = new marked.Renderer();
     renderer.code = function (code, infostring) {
@@ -616,7 +729,49 @@
     renderer.link = function (href, title, text) {
       const h = typeof href === 'object' ? href.href : href;
       const t = typeof href === 'object' ? href.text : text;
+      const info = classifyLinkHref(h);
+      if (info.type === 'unsafe') {
+        return `<span>${t}</span>`;
+      }
+      if (info.type === 'conversation') {
+        return `<a href="${esc(h)}" class="ab-conv-link" data-conv-id="${esc(info.cid)}" title="跳转到会话 ${esc(info.cid.slice(0, 8))}">${t}</a>`;
+      }
+      if (info.type === 'local' || info.type === 'bridge_asset') {
+        const ctx = activeMdCtx || {};
+        const rawUrl = info.type === 'bridge_asset'
+          ? nodeApiPath(ctx.nodeId || curNode, h)
+          : buildLocalFileApiUrl(h, 'raw', ctx);
+        const baseAttr = ctx.baseFile ? ` data-local-base="${esc(ctx.baseFile)}"` : '';
+        const lineTag = info.lineStart > 0
+          ? ` · L${info.lineStart}${info.lineEnd && info.lineEnd !== info.lineStart ? '-' + info.lineEnd : ''}`
+          : '';
+        const tip = (info.name ? `预览 ${info.name}` : '预览本地文件') + lineTag;
+        return `<a href="${esc(rawUrl)}" class="ab-local-link" data-local-href="${esc(h)}"${baseAttr} title="${esc(tip)}">${t}</a>`;
+      }
       return `<a href="${esc(h)}" target="_blank" rel="noopener noreferrer">${t}</a>`;
+    };
+    renderer.image = function (href, title, text) {
+      const h = typeof href === 'object' ? href.href : href;
+      const alt = typeof href === 'object' ? (href.text || '') : (text || '');
+      const info = classifyLinkHref(h);
+      if (info.type === 'unsafe') {
+        return `<span>${esc(alt)}</span>`;
+      }
+      if (info.type === 'local' || info.type === 'bridge_asset') {
+        const ctx = activeMdCtx || {};
+        const rawUrl = info.type === 'bridge_asset'
+          ? nodeApiPath(ctx.nodeId || curNode, h)
+          : buildLocalFileApiUrl(h, 'raw', ctx);
+        const baseAttr = ctx.baseFile ? ` data-local-base="${esc(ctx.baseFile)}"` : '';
+        if (info.kindHint === 'video') {
+          return `<video class="md-inline-video" controls playsinline preload="metadata" src="${esc(rawUrl)}" title="${esc(alt || info.name || '视频预览')}"></video>`;
+        }
+        if (info.kindHint === 'audio') {
+          return `<audio class="md-inline-audio" controls preload="metadata" src="${esc(rawUrl)}" title="${esc(alt || info.name || '音频预览')}"></audio>`;
+        }
+        return `<img class="md-inline-img" src="${esc(rawUrl)}" alt="${esc(alt || info.name || '')}" loading="lazy" data-local-ref="${esc(h)}"${baseAttr} onerror="this.classList.add('is-broken')">`;
+      }
+      return `<img class="md-inline-img" src="${esc(h)}" alt="${esc(alt)}" loading="lazy">`;
     };
     marked.setOptions({ gfm: true, breaks: false, renderer });
   }
@@ -627,25 +782,41 @@
       if (idx % 2 === 1) return chunk;
       return chunk
         .replace(/^(#{1,4} [^\n]+)\n(?=[^\n])/gm, '$1\n\n')
-        .replace(/([^\n])\n(- |\* |\d+\. )/g, '$1\n\n$2');
+        .replace(/([^\n])\n(- |\* |\d+\. )/g, '$1\n\n$2')
+        .replace(/(`+[^`\n]*`+|!?\[[^\]\n]*\]\([^)\n]*\)|<(?:file:\/\/[^>\s]+|[a-zA-Z\/!][^>\n]*)>|file:\/\/\/[^\s<>"'`)\]]+)/gi, (m) => {
+          if (m[0] === '`' || m[0] === '!' || m[0] === '[' || m[0] === '<') return m;
+          let url = m;
+          let trail = '';
+          while (url.length > 8 && /[.,;:!?。，；：！？]$/.test(url)) {
+            trail = url.slice(-1) + trail;
+            url = url.slice(0, -1);
+          }
+          return `<${url}>${trail}`;
+        });
     }).join('');
   }
 
-  function md(s) {
-    const prepped = preprocessCompactMd(s);
-    if (window.marked) return marked.parse(prepped);
-    return esc(prepped)
-      .replace(/```([\s\S]*?)```/g, (_, c) => {
-        const cid = 'cb_' + (++codeBlockSeq);
-        codeStore.set(cid, c.trim());
-        return `<div class="code-wrap"><div class="code-head"><span>code</span><button type="button" class="copy-code-btn" title="复制代码" aria-label="复制代码" data-copy-cid="${cid}">${ICON_COPY}</button></div><pre><code>${c}</code></pre></div>`;
-      })
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/^### (.+)$/gm, '<h3>$1</h3>')
-      .replace(/^## (.+)$/gm, '<h2>$1</h2>')
-      .replace(/^# (.+)$/gm, '<h1>$1</h1>')
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/\n/g, '<br>');
+  function md(s, opt) {
+    const prevCtx = activeMdCtx;
+    activeMdCtx = opt && typeof opt === 'object' ? opt : null;
+    try {
+      const prepped = preprocessCompactMd(s);
+      if (window.marked) return marked.parse(prepped);
+      return esc(prepped)
+        .replace(/```([\s\S]*?)```/g, (_, c) => {
+          const cid = 'cb_' + (++codeBlockSeq);
+          codeStore.set(cid, c.trim());
+          return `<div class="code-wrap"><div class="code-head"><span>code</span><button type="button" class="copy-code-btn" title="复制代码" aria-label="复制代码" data-copy-cid="${cid}">${ICON_COPY}</button></div><pre><code>${c}</code></pre></div>`;
+        })
+        .replace(/`([^`]+)`/g, '<code>$1</code>')
+        .replace(/^### (.+)$/gm, '<h3>$1</h3>')
+        .replace(/^## (.+)$/gm, '<h2>$1</h2>')
+        .replace(/^# (.+)$/gm, '<h1>$1</h1>')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/\n/g, '<br>');
+    } finally {
+      activeMdCtx = prevCtx;
+    }
   }
 
   function highlightLineCode(escapedLine) {
@@ -5887,8 +6058,9 @@
         if (!items.length) { body.innerHTML = '<div class="side-empty">暂无产物文件</div>'; return; }
         body.innerHTML = UI.listStack(items.map((it) => {
           const url = nodeApiPath(nodeSnap, it.url);
+          const kindIcon = it.kind === 'image' ? ICON_IMG : (it.kind === 'video' ? ICON_VIDEO : (it.kind === 'audio' ? ICON_AUDIO : (it.kind === 'code' ? ICON_CODE : ICON_FILE)));
           return `<div class="ws-file-row" onclick="openArtifactItem('${esc(it.rel_path)}','${esc(it.kind)}','${esc(url)}')">` +
-            `<span class="ws-file-path"><span class="dd-opt-row">${it.kind === 'image' ? ICON_IMG : ICON_FILE}<span>${esc(it.rel_path)}</span></span></span>` +
+            `<span class="ws-file-path"><span class="dd-opt-row">${kindIcon}<span>${esc(it.rel_path)}</span></span></span>` +
             `<a class="icon-btn" href="${esc(url + (url.includes('?') ? '&' : '?') + 'download=1')}" onclick="event.stopPropagation()" target="_blank" title="下载产物" aria-label="下载产物">${ICON_DL}</a></div>`;
         }).join('')) + `<div id="wsArtView"></div>`;
       } catch (e) { if (!stale()) body.innerHTML = '<div class="side-empty">读取失败</div>'; }
@@ -5933,22 +6105,328 @@
       const j = await api('/api/fs/read?ws=' + encodeURIComponent(wsSnap) + '&file=' + encodeURIComponent(fp), { nodeId: nodeSnap, signal: sig });
       if (epochSnap !== nodeEpoch || nodeSnap !== curNode || cidSnap !== cur || !box.isConnected) return;
       if (!j.ok) { box.innerHTML = `<div class="side-empty">${esc(j.error || '')}</div>`; return; }
-      if (j.binary) { box.innerHTML = `<div class="side-empty">二进制文件 (${fmtBytes(j.size)})</div>`; return; }
-      box.innerHTML = `<div class="ws-preview-box"><div class="ws-preview-head"><span>${esc(fp)}</span><button type="button" class="copy-code-btn" title="添加为引用胶囊" aria-label="引用文件" data-fp="${esc(fp)}" onclick="BridgeApp.addFileRef(this.dataset.fp)">${UI.icon('at', { size: 13 })}</button></div><pre>${highlightCode(j.content || '', fp.split('.').pop())}</pre></div>`;
+      if (j.binary) {
+        box.innerHTML = `<div class="side-empty"><div>二进制文件 (${fmtBytes(j.size)})</div><div style="margin-top:8px">${UI.button({ label: '打开预览 / 下载', variant: 'tonal', icon: 'eye', onclick: `BridgeApp.openLocalFileLink('${esc(fp)}')` })}</div></div>`;
+        return;
+      }
+      box.innerHTML = `<div class="ws-preview-box"><div class="ws-preview-head"><span>${esc(fp)}</span><span style="display:inline-flex;gap:4px"><button type="button" class="copy-code-btn" title="弹窗预览" aria-label="弹窗预览" data-fp="${esc(fp)}" onclick="BridgeApp.openLocalFileLink(this.dataset.fp)">${ICON_EYE}</button><button type="button" class="copy-code-btn" title="添加为引用胶囊" aria-label="引用文件" data-fp="${esc(fp)}" onclick="BridgeApp.addFileRef(this.dataset.fp)">${UI.icon('at', { size: 13 })}</button></span></div><pre>${highlightCode(j.content || '', fp.split('.').pop())}</pre></div>`;
     } catch (e) { if (epochSnap === nodeEpoch && nodeSnap === curNode && cidSnap === cur && box.isConnected) box.innerHTML = '<div class="side-empty">读取失败</div>'; }
   };
   window.openArtifactItem = async function (rel, kind, url) {
-    if (kind === 'image') { openLightbox(url); return; }
-    const box = document.getElementById('wsArtView');
-    if (!box) return;
-    if (kind === 'markdown' || /\.(txt|json|log)$/i.test(rel)) {
-      try {
-        const txt = await fetch(url).then((r) => r.text());
-        box.innerHTML = kind === 'markdown' ? `<div class="bubble" style="width:100%;max-width:100%;margin-top:10px">${md(txt)}</div>` : `<div class="ws-preview-box"><div class="ws-preview-head"><span>${esc(rel)}</span></div><pre>${esc(txt)}</pre></div>`;
-        decorateCodeBlocks(box);
-      } catch (e) { toast('读取产物失败'); }
-    } else window.open(url, '_blank');
+    if (kind === 'image') {
+      const dl = url + (url.includes('?') ? '&' : '?') + 'download=1';
+      UI.lightbox.open(url, {
+        name: rel.split('/').pop() || rel,
+        rawPath: rel,
+        downloadUrl: dl,
+        onCopy: () => copyPlainText(rel, '已复制路径'),
+      });
+      return;
+    }
+    openLocalFileLink(rel, { nodeId: curNode, agent: curTab, cid: cur, ws: curWsPath });
   };
+
+  // Unified Local File & Media Preview Controller
+  let fpAbortCtl = null;
+  let fpActiveToken = 0;
+
+  function renderLineNumberedCodeHtml(content, ext, windowStartLine, lineStart, lineEnd) {
+    const lang = String(ext || '').replace(/^\./, '').toLowerCase();
+    const isDiff = lang === 'diff' || lang === 'patch';
+    const hlSet = new Set(['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'json', 'jsonl', 'sh', 'bash', 'ps1', 'css', 'scss', 'sql', 'go', 'rs', 'java', 'c', 'cc', 'cpp', 'h', 'hpp', 'cs', 'rb', 'php', 'md', 'markdown', 'yaml', 'yml', 'toml', 'html', 'htm', 'xml']);
+    const lines = String(content || '').replace(/\r\n/g, '\n').split('\n');
+    const canHl = hlSet.has(lang) && lines.length <= 1500;
+    const baseLn = Math.max(1, Number(windowStartLine || 1));
+    const hiStart = Number(lineStart || 0);
+    const hiEnd = Number(lineEnd || hiStart || 0);
+    const rows = lines.map((ln, idx) => {
+      const lnNo = baseLn + idx;
+      const isTarget = hiStart > 0 && lnNo >= hiStart && lnNo <= hiEnd;
+      let diffCls = '';
+      if (isDiff) {
+        if (ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('diff ') || ln.startsWith('index ')) diffCls = ' diff-meta';
+        else if (ln.startsWith('@@')) diffCls = ' diff-hunk';
+        else if (ln.startsWith('+')) diffCls = ' diff-add';
+        else if (ln.startsWith('-')) diffCls = ' diff-del';
+      }
+      const htmlLn = canHl ? highlightLineCode(esc(ln)) : esc(ln);
+      return `<div class="fp-line${isTarget ? ' is-target' : ''}${diffCls}" id="fpL${lnNo}"><span class="fp-ln">${lnNo}</span><span class="fp-lc">${htmlLn || ' '}</span></div>`;
+    });
+    return `<div class="fp-code-scroll">${rows.join('')}</div>`;
+  }
+
+  function renderFilePreviewBody(infoData, ctxObj, rawUrl, dlUrl, mdViewMode) {
+    const bodyEl = document.getElementById('fpBody');
+    if (!bodyEl) return;
+    const kind = infoData.kind || 'file';
+    const noticeHtml = infoData.truncated
+      ? `<div class="fp-notice-bar">文件体积 ${fmtBytes(infoData.size)}，当前展示第 ${infoData.windowStartLine || 1} 行起的安全预览窗口</div>`
+      : '';
+
+    if (kind === 'video') {
+      bodyEl.innerHTML = `<div class="fp-media-stage"><video class="fp-video" controls playsinline preload="metadata" autoplay src="${esc(rawUrl)}"></video></div>`;
+      return;
+    }
+    if (kind === 'audio') {
+      bodyEl.innerHTML = `<div class="fp-media-stage"><div class="fp-audio-wrap">${UI.icon('audio', { size: 30, color: 'var(--accent)' })}<div class="fp-audio-name">${esc(infoData.name)}</div><audio controls preload="metadata" autoplay src="${esc(rawUrl)}"></audio></div></div>`;
+      return;
+    }
+    if (kind === 'pdf') {
+      bodyEl.innerHTML = `<iframe class="fp-pdf-frame" src="${esc(rawUrl)}" title="${esc(infoData.name)}"></iframe>`;
+      return;
+    }
+    if (kind === 'binary') {
+      bodyEl.innerHTML = `<div style="padding:28px 20px">${UI.emptyState({
+        compact: false,
+        icon: 'file',
+        title: `二进制文件 (${fmtBytes(infoData.size)})`,
+        subtitle: `${infoData.mime || 'application/octet-stream'} · ${infoData.absPath || ''}`,
+        actionHtml: UI.iconButton({ tag: 'a', variant: 'tonal', icon: 'download', iconSize: 15, href: dlUrl, target: '_blank', rel: 'noopener', title: '下载文件' }),
+      })}</div>`;
+      return;
+    }
+    if (kind === 'markdown' && mdViewMode !== 'source') {
+      bodyEl.innerHTML = noticeHtml + `<div class="fp-md-scroll"><div class="bubble">${md(infoData.content || '', {
+        nodeId: ctxObj.nodeId,
+        agent: ctxObj.agent,
+        cid: ctxObj.cid,
+        ws: ctxObj.ws,
+        baseFile: infoData.absPath || '',
+      })}</div></div>`;
+      decorateCodeBlocks(bodyEl);
+      return;
+    }
+    bodyEl.innerHTML = noticeHtml + renderLineNumberedCodeHtml(
+      infoData.content || '',
+      infoData.ext || '',
+      infoData.windowStartLine || 1,
+      infoData.lineStart || 0,
+      infoData.lineEnd || 0
+    );
+    if (infoData.lineStart > 0) {
+      requestAnimationFrame(() => {
+        const targetRow = document.getElementById('fpL' + infoData.lineStart);
+        if (targetRow) targetRow.scrollIntoView({ block: 'center', behavior: 'instant' });
+      });
+    }
+  }
+
+  async function openLocalFileLink(rawHref, ctx) {
+    const raw = String(rawHref || '').trim();
+    if (!raw) return;
+    const cls = classifyLinkHref(raw);
+    const ctxObj = {
+      nodeId: (ctx && ctx.nodeId) || curNode || 'local',
+      agent: (ctx && ctx.agent) || curTab || 'agy',
+      cid: (ctx && ctx.cid) || cur || '',
+      ws: (ctx && ctx.ws !== undefined) ? ctx.ws : (curWsPath || ''),
+      baseFile: (ctx && ctx.baseFile) || '',
+    };
+
+    if (cls.type === 'bridge_asset') {
+      const artMatch = /^\/api\/artifacts\/([^/?#]+)\/(.+)$/i.exec(raw);
+      if (artMatch) {
+        let artCid = artMatch[1];
+        let artRel = artMatch[2].split('?')[0];
+        try { artCid = decodeURIComponent(artCid); } catch (e) {}
+        try { artRel = decodeURIComponent(artRel); } catch (e) {}
+        return openLocalFileLink(artRel, { ...ctxObj, cid: artCid });
+      }
+      const assetUrl = nodeApiPath(ctxObj.nodeId, raw);
+      const assetDl = assetUrl + (assetUrl.includes('?') ? '&' : '?') + 'download=1';
+      if (cls.kindHint === 'image') {
+        UI.lightbox.open(assetUrl, {
+          name: cls.name || '图片预览',
+          downloadUrl: assetDl,
+          onCopy: () => copyPlainText(assetUrl, '已复制链接'),
+        });
+        return;
+      }
+      if (cls.kindHint === 'video' || cls.kindHint === 'audio' || cls.kindHint === 'pdf') {
+        const iconEl = document.getElementById('fpHeadIcon');
+        const nameEl = document.getElementById('fpHeadName');
+        const metaEl = document.getElementById('fpHeadMeta');
+        const actsEl = document.getElementById('fpHeadActs');
+        if (iconEl) iconEl.innerHTML = UI.icon(cls.kindHint === 'pdf' ? 'file' : cls.kindHint, { size: 15 });
+        if (nameEl) nameEl.textContent = cls.name || '附件预览';
+        if (metaEl) metaEl.textContent = '';
+        if (actsEl) {
+          actsEl.innerHTML =
+            UI.iconButton({ tag: 'a', size: 'sm', icon: 'external', iconSize: 14, href: assetUrl, target: '_blank', rel: 'noopener', title: '新标签页打开' }) +
+            UI.iconButton({ tag: 'a', size: 'sm', icon: 'download', iconSize: 14, href: assetDl, target: '_blank', rel: 'noopener', title: '下载' }) +
+            UI.iconButton({ size: 'sm', icon: 'close', iconSize: 14, title: '关闭', onclick: "closeModal('filePreviewModal')" });
+        }
+        renderFilePreviewBody({ kind: cls.kindHint, name: cls.name || '附件', size: 0 }, ctxObj, assetUrl, assetDl, 'render');
+        openModal('filePreviewModal');
+        return;
+      }
+    }
+
+    if (cls.kindHint === 'image') {
+      const rawUrl = buildLocalFileApiUrl(raw, 'raw', ctxObj);
+      const dlUrl = buildLocalFileApiUrl(raw, 'raw', ctxObj, { download: true });
+      const dispPath = cls.path || cls.cleanPath || raw;
+      UI.lightbox.open(rawUrl, {
+        name: cls.name || '图片预览',
+        rawPath: dispPath,
+        downloadUrl: dlUrl,
+        onCopy: () => copyPlainText(dispPath, '已复制路径'),
+        onRef: () => {
+          addComposerContextChip({ kind: 'file', path: dispPath });
+          toast('已添加引用芯片');
+        },
+      });
+      return;
+    }
+
+    if (fpAbortCtl) {
+      try { fpAbortCtl.abort(); } catch (e) {}
+    }
+    fpAbortCtl = new AbortController();
+    const token = ++fpActiveToken;
+
+    const iconEl = document.getElementById('fpHeadIcon');
+    const nameEl = document.getElementById('fpHeadName');
+    const metaEl = document.getElementById('fpHeadMeta');
+    const actsEl = document.getElementById('fpHeadActs');
+    const bodyEl = document.getElementById('fpBody');
+
+    const lineTag = cls.lineStart > 0
+      ? `L${cls.lineStart}${cls.lineEnd && cls.lineEnd !== cls.lineStart ? '-' + cls.lineEnd : ''}`
+      : '';
+    if (iconEl) iconEl.innerHTML = UI.icon(cls.kindHint === 'video' ? 'video' : (cls.kindHint === 'audio' ? 'audio' : 'file'), { size: 15 });
+    if (nameEl) { nameEl.textContent = cls.name || raw; nameEl.title = cls.path || raw; }
+    if (metaEl) metaEl.textContent = lineTag;
+    if (actsEl) actsEl.innerHTML = UI.iconButton({ size: 'sm', icon: 'close', iconSize: 14, title: '关闭', onclick: "closeModal('filePreviewModal')" });
+    if (bodyEl) bodyEl.innerHTML = '<div class="side-empty" style="padding:36px">读取文件中…</div>';
+    openModal('filePreviewModal');
+
+    try {
+      const resp = await fetch(buildLocalFileApiUrl(raw, 'info', ctxObj), { signal: fpAbortCtl.signal });
+      const j = await resp.json().catch(() => null);
+      if (token !== fpActiveToken) return;
+      if (!j || !j.ok) {
+        const errTitle = (j && j.error) || '无法预览该文件';
+        const dispPath = cls.path || raw;
+        if (bodyEl) {
+          bodyEl.innerHTML = `<div style="padding:28px 20px">${UI.emptyState({
+            compact: false,
+            icon: 'warn',
+            title: errTitle,
+            subtitle: dispPath,
+            actionHtml: UI.button({ id: 'fpErrCopyBtn', label: '复制路径', variant: 'tonal', icon: 'copy' }),
+          })}</div>`;
+          document.getElementById('fpErrCopyBtn')?.addEventListener('click', () => copyPlainText(dispPath, '已复制路径'));
+        }
+        return;
+      }
+
+      const canonTarget = j.absPath || raw;
+      const canonRawUrl = buildLocalFileApiUrl(canonTarget, 'raw', ctxObj);
+      const canonDlUrl = buildLocalFileApiUrl(canonTarget, 'raw', ctxObj, { download: true });
+      if (j.kind === 'image') {
+        closeModal('filePreviewModal');
+        const refImg = j.inWorkspace && j.relPath ? j.relPath : (j.absPath || cls.path || raw);
+        UI.lightbox.open(canonRawUrl, {
+          name: j.name || cls.name || '图片预览',
+          rawPath: j.absPath || cls.path || raw,
+          downloadUrl: canonDlUrl,
+          onCopy: () => copyPlainText(j.absPath || raw, '已复制路径'),
+          onRef: () => {
+            addComposerContextChip({ kind: 'file', path: refImg });
+            toast('已添加引用芯片');
+          },
+        });
+        return;
+      }
+
+      let mdMode = (j.kind === 'markdown' && j.lineStart > 0) ? 'source' : 'render';
+      const lTag = j.lineStart > 0
+        ? `L${j.lineStart}${j.lineEnd && j.lineEnd !== j.lineStart ? '-' + j.lineEnd : ''}`
+        : fmtBytes(j.size || 0);
+      const baseRef = (j.inWorkspace && j.relPath) ? j.relPath : (j.absPath || raw);
+      const refPath = baseRef + (j.lineStart > 0 ? `#L${j.lineStart}${j.lineEnd && j.lineEnd !== j.lineStart ? '-L' + j.lineEnd : ''}` : '');
+
+      if (iconEl) iconEl.innerHTML = UI.icon(j.kind === 'video' ? 'video' : (j.kind === 'audio' ? 'audio' : (j.kind === 'code' ? 'code' : 'file')), { size: 15 });
+      if (nameEl) { nameEl.textContent = j.name || cls.name || raw; nameEl.title = j.absPath || raw; }
+      if (metaEl) metaEl.textContent = lTag;
+
+      const renderActs = () => {
+        if (!actsEl) return;
+        const btns = [];
+        if (j.kind === 'markdown') {
+          btns.push(UI.iconButton({
+            id: 'fpMdModeBtn',
+            size: 'sm',
+            icon: mdMode === 'render' ? 'code' : 'eye',
+            iconSize: 14,
+            title: mdMode === 'render' ? '切换为源码与行号' : '切换为渲染视图',
+          }));
+        }
+        btns.push(UI.iconButton({ id: 'fpRefBtn', size: 'sm', icon: 'at', iconSize: 14, title: '添加到引用芯片' }));
+        btns.push(UI.iconButton({
+          id: 'fpCopyBtn',
+          size: 'sm',
+          icon: 'copy',
+          iconSize: 14,
+          title: (['markdown', 'code', 'text'].includes(j.kind) && j.content) ? '复制文件内容' : '复制文件路径',
+        }));
+        btns.push(UI.iconButton({
+          tag: 'a',
+          size: 'sm',
+          icon: 'external',
+          iconSize: 14,
+          href: canonRawUrl,
+          target: '_blank',
+          rel: 'noopener',
+          title: '在新标签页打开',
+        }));
+        btns.push(UI.iconButton({
+          tag: 'a',
+          size: 'sm',
+          icon: 'download',
+          iconSize: 14,
+          href: canonDlUrl,
+          target: '_blank',
+          rel: 'noopener',
+          title: '下载文件',
+        }));
+        btns.push(UI.iconButton({ size: 'sm', icon: 'close', iconSize: 14, title: '关闭', onclick: "closeModal('filePreviewModal')" }));
+        actsEl.innerHTML = btns.join('');
+
+        document.getElementById('fpMdModeBtn')?.addEventListener('click', () => {
+          mdMode = mdMode === 'render' ? 'source' : 'render';
+          renderActs();
+          renderFilePreviewBody(j, ctxObj, canonRawUrl, canonDlUrl, mdMode);
+        });
+        document.getElementById('fpRefBtn')?.addEventListener('click', () => {
+          addComposerContextChip({ kind: 'file', path: refPath });
+          toast('已添加引用芯片');
+        });
+        document.getElementById('fpCopyBtn')?.addEventListener('click', () => {
+          if (['markdown', 'code', 'text'].includes(j.kind) && j.content) {
+            copyPlainText(j.content, '已复制文件内容');
+          } else {
+            copyPlainText(j.absPath || raw, '已复制文件路径');
+          }
+        });
+      };
+
+      renderActs();
+      renderFilePreviewBody(j, ctxObj, canonRawUrl, canonDlUrl, mdMode);
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      if (token !== fpActiveToken) return;
+      if (bodyEl) {
+        bodyEl.innerHTML = `<div style="padding:28px 20px">${UI.emptyState({
+          compact: false,
+          icon: 'warn',
+          title: '读取文件失败',
+          subtitle: cls.path || raw,
+        })}</div>`;
+      }
+    }
+  }
 
   // Split Pane
   window.toggleSplitPane = function (force) {
@@ -5979,13 +6457,18 @@
     try {
       const j = await fetch(ep).then((r) => r.json());
       if (j && j.ok) {
+        box.dataset.splitNode = splitTarget.node || curNode;
+        box.dataset.splitTab = splitTarget.tab || curTab;
+        box.dataset.splitId = splitTarget.id || '';
+        box.dataset.splitWs = j.ws || '';
+        const mdCtx = { nodeId: splitTarget.node, agent: splitTarget.tab, cid: splitTarget.id, ws: j.ws || '' };
         box.innerHTML = (j.messages || []).map((m) => {
           if (isSystemNoticeMsg(m)) {
             const cleanTxt = formatNoticeText(m.text);
             return `<div class="msg notice"><div class="notice-bar" title="${esc(cleanTxt)}" onclick="this.classList.toggle('expanded')">${ICON_INFO_SM}<span class="notice-txt">${esc(cleanTxt)}</span></div></div>`;
           }
           const agoHtml = UI.msgFooter({ ts: m.ts || 0, showCopy: false, showQuote: false });
-          return `<div class="msg ${m.role === 'user' ? 'user' : 'model'}"><div class="bubble">${md(m.text || '')}</div>${agoHtml}</div>`;
+          return `<div class="msg ${m.role === 'user' ? 'user' : 'model'}"><div class="bubble">${md(m.text || '', mdCtx)}</div>${agoHtml}</div>`;
         }).join('') || '<div class="side-empty">暂无记录</div>';
         decorateCodeBlocks(box);
         box.scrollTop = box.scrollHeight;
@@ -6278,6 +6761,7 @@
     },
     addComposerContextChip,
     addFileRef: (fp) => addComposerContextChip({ kind: 'file', path: fp }),
+    openLocalFileLink,
     focusComposerWith: (txt) => insertIntoComposer(txt),
     onPlanApproved: () => { curSessionMode = curTab === 'workbuddy' ? 'craft' : 'default'; updateModeTogglePill(); },
     pushModalState: (modalName) => pushNavState(location.hash || buildHash(curTab, cur, curNode), modalName, false),
@@ -6511,15 +6995,69 @@
       if (!t.closest('#webHomeMorePop') && !t.closest('#webHomeMoreBtn') && !t.closest('#webViewerMorePop') && !t.closest('#webViewerMoreBtn') && !t.closest('#webCardMorePop') && !t.closest('.web-card-more')) {
         if (window.BridgeMounts && BridgeMounts.closeMenus) BridgeMounts.closeMenus();
       }
+      const convLink = t.closest('a.ab-conv-link[data-conv-id]');
+      if (convLink) {
+        e.preventDefault();
+        e.stopPropagation();
+        const cidTarget = convLink.dataset.convId;
+        if (cidTarget) {
+          closeModal('filePreviewModal');
+          jumpToSession('agy', cidTarget);
+        }
+        return;
+      }
+      const localLink = t.closest('a[data-local-href]');
+      if (localLink) {
+        e.preventDefault();
+        e.stopPropagation();
+        const splitBox = localLink.closest('#splitMsgs');
+        const localCtx = splitBox
+          ? {
+              nodeId: splitBox.dataset.splitNode || curNode,
+              agent: splitBox.dataset.splitTab || curTab,
+              cid: splitBox.dataset.splitId || cur,
+              ws: splitBox.dataset.splitWs || '',
+              baseFile: localLink.dataset.localBase || '',
+            }
+          : { baseFile: localLink.dataset.localBase || '' };
+        openLocalFileLink(localLink.dataset.localHref, localCtx);
+        return;
+      }
+      const inlineImg = t.closest('img.md-inline-img');
+      if (inlineImg && !inlineImg.classList.contains('is-broken')) {
+        e.preventDefault();
+        e.stopPropagation();
+        const ref = inlineImg.dataset.localRef || '';
+        if (ref) {
+          const parsed = parseClientLocalTarget(ref);
+          const src = inlineImg.currentSrc || inlineImg.src;
+          const dl = src + (src.includes('?') ? '&' : '?') + 'download=1';
+          UI.lightbox.open(src, {
+            name: parsed.name || '图片预览',
+            rawPath: parsed.path || ref,
+            downloadUrl: dl,
+            onCopy: () => copyPlainText(parsed.path || ref, '已复制路径'),
+            onRef: () => {
+              addComposerContextChip({ kind: 'file', path: parsed.path || parsed.cleanPath || ref });
+              toast('已添加引用芯片');
+            },
+          });
+        } else if (inlineImg.src) {
+          UI.lightbox.open(inlineImg.src);
+        }
+      }
     });
 
     window.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCmdPalette(); }
       else if (e.key === 'Escape') {
+        if (UI.lightbox && UI.lightbox.isOpen && UI.lightbox.isOpen()) {
+          UI.lightbox.close();
+          return;
+        }
         closePopMenus();
-        ['cmdPalette', 'newChatModal', 'queueModal', 'codeFullModal', 'eventsModal', 'webMountModal', 'updateModal'].forEach(closeModal);
+        ['cmdPalette', 'newChatModal', 'queueModal', 'codeFullModal', 'filePreviewModal', 'eventsModal', 'webMountModal', 'updateModal'].forEach(closeModal);
         closeSheet('msgActionSheet'); closeSheet('mobileSheet');
-        document.getElementById('imgLightbox')?.classList.remove('on');
         if (webMode && window.BridgeMounts && BridgeMounts.isFullscreen()) BridgeMounts.toggleFullscreen(false);
       }
     }, true);

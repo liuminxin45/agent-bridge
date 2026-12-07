@@ -7894,6 +7894,11 @@ def load_ui_page():
 
 
 def _guess_static_mime(path):
+    try:
+        import workspace_fs as wfs
+        return wfs.guess_rich_mime(path)
+    except Exception:
+        pass
     ext = os.path.splitext(path)[1].lower()
     return {
         ".js": "application/javascript; charset=utf-8",
@@ -7915,6 +7920,163 @@ def _guess_static_mime(path):
     }.get(ext) or "application/octet-stream"
 
 
+_LOCAL_ROOTS_LOCK = threading.RLock()
+_LOCAL_ROOTS_CACHE = {"ts": 0.0, "roots": []}
+
+
+def _trusted_workspace_roots():
+    """收集并短时缓存服务端可信工作区与产物根目录白名单（10s TTL）。"""
+    now = time.monotonic()
+    with _LOCAL_ROOTS_LOCK:
+        if _LOCAL_ROOTS_CACHE["roots"] and (now - _LOCAL_ROOTS_CACHE["ts"]) < 10.0:
+            return list(_LOCAL_ROOTS_CACHE["roots"])
+
+    roots = []
+    seen = set()
+
+    def _add(p):
+        if not p:
+            return
+        try:
+            rp = os.path.realpath(str(p).strip())
+        except Exception:
+            return
+        if not rp or not os.path.isdir(rp):
+            return
+        k = os.path.normcase(rp)
+        if k not in seen:
+            seen.add(k)
+            roots.append(rp)
+
+    _add(HERE)
+    _add(os.path.join(DATA_DIR, "uploads"))
+    try:
+        import attachments as att_mod
+        _add(att_mod.UPLOADS_DIR)
+    except Exception:
+        pass
+    _add(os.path.join(AGY, "brain"))
+    _add(os.path.join(AGY_CLI_HOME, "brain"))
+    _add(os.path.join(AGY, "builtin"))
+    _add(os.path.join(AGY, "browser_recordings"))
+    _add(os.path.join(HOME, ".agents"))
+    _add(os.path.join(CODEX_HOME, "memories"))
+    _add(os.path.join(CODEX_HOME, "tmp"))
+    _add(os.path.join(CODEX_HOME, "artifacts"))
+
+    try:
+        for p in collect_projects():
+            _add((p or {}).get("workspace"))
+    except Exception:
+        pass
+    for db_path in _agy_summary_dbs():
+        try:
+            c = _sqlite_ro(db_path)
+            try:
+                for (raw_ws,) in c.execute("select distinct workspace_uris from conversation_summaries"):
+                    _add(_agy_decode_ws_uri(raw_ws))
+            finally:
+                c.close()
+        except Exception:
+            pass
+    try:
+        with _drafts_lock:
+            d = _drafts_load_unlocked()
+            for rec in d.values():
+                if isinstance(rec, dict):
+                    _add(rec.get("cwd"))
+    except Exception:
+        pass
+    try:
+        for p in codex_projects():
+            _add((p or {}).get("workspace"))
+    except Exception:
+        pass
+    if os.path.exists(CODEX_STATE):
+        try:
+            s = _sqlite_ro(CODEX_STATE)
+            try:
+                for (cwd,) in s.execute("select distinct cwd from threads where cwd is not null and cwd != ''"):
+                    _add(cwd)
+            finally:
+                s.close()
+        except Exception:
+            pass
+    try:
+        import wb_api
+        cached_wb = wb_api._status.get("value")
+        if isinstance(cached_wb, dict) and cached_wb.get("state") == "ready":
+            for p in ((wb_api.projects() or {}).get("items") or []):
+                if isinstance(p, dict):
+                    _add(p.get("workspace") or p.get("path"))
+    except Exception:
+        pass
+
+    with _LOCAL_ROOTS_LOCK:
+        _LOCAL_ROOTS_CACHE["ts"] = time.monotonic()
+        _LOCAL_ROOTS_CACHE["roots"] = list(roots)
+    return roots
+
+
+def _collect_local_file_roots(cid="", ws_hint=""):
+    """构造 /api/local-file 校验上下文：(validated_ws, allowed_roots, temp_roots, brain_roots)。"""
+    import workspace_fs as wfs
+    allowed = _trusted_workspace_roots()
+    brain_roots = []
+    clean_cid = str(cid or "").strip()
+    if clean_cid and "/" not in clean_cid and "\\" not in clean_cid and ".." not in clean_cid:
+        for base in (AGY, AGY_CLI_HOME):
+            cand_b = os.path.join(base, "brain", clean_cid)
+            if os.path.isdir(cand_b):
+                brain_roots.append(os.path.realpath(cand_b))
+
+    ws_resolved = ""
+    if ws_hint:
+        try:
+            cand_ws = os.path.realpath(str(ws_hint).strip())
+            if os.path.isdir(cand_ws) and any(wfs._is_within_root(cand_ws, r) for r in allowed):
+                ws_resolved = cand_ws
+        except Exception:
+            ws_resolved = ""
+
+    temp_roots = []
+    seen_t = set()
+    for t_cand in (tempfile.gettempdir(), os.path.join(os.environ.get("LOCALAPPDATA", ""), "Temp") if os.environ.get("LOCALAPPDATA") else ""):
+        if t_cand and os.path.isdir(t_cand):
+            rt = os.path.realpath(t_cand)
+            k = os.path.normcase(rt)
+            if k not in seen_t:
+                seen_t.add(k)
+                temp_roots.append(rt)
+
+    return ws_resolved, allowed, temp_roots, brain_roots
+
+
+def _parse_range_header(range_hdr, file_size):
+    spec_raw = str(range_hdr or "").strip()
+    if not spec_raw.lower().startswith("bytes="):
+        return None
+    spec = spec_raw[6:].strip()
+    if "," in spec:
+        spec = spec.split(",", 1)[0].strip()
+    m = re.match(r"^(\d*)-(\d*)$", spec)
+    if not m or (not m.group(1) and not m.group(2)) or file_size <= 0:
+        return ("invalid", 0, 0)
+    if not m.group(1):
+        suffix = int(m.group(2))
+        if suffix <= 0:
+            return ("invalid", 0, 0)
+        start = max(0, file_size - suffix)
+        end = file_size - 1
+    else:
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else (file_size - 1)
+        if start >= file_size or end < start:
+            return ("invalid", 0, 0)
+        end = min(end, file_size - 1)
+    return ("ok", start, end)
+
+
 class Handler(BaseHTTPRequestHandler):
     # 弱网：HTTP/1.1 keep-alive，复用连接省去重复握手（所有非流式响应都带 Content-Length）
     protocol_version = "HTTP/1.1"
@@ -7932,22 +8094,34 @@ class Handler(BaseHTTPRequestHandler):
         if gz:
             import gzip
             body = gzip.compress(body, 5)
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        if gz:
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Vary", "Accept-Encoding")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            if gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def _err_json(self, exc, *, agent="", node_name="", context="", code=None):
         payload = err_response(exc, agent=agent, node_name=node_name, context=context)
         st = code if code is not None else (exc.http_status if isinstance(exc, BridgeError) else 200)
         self._json(payload, code=st)
 
-    def _serve_bytes(self, raw, mime, cache_ctrl="no-cache", download_name=""):
+    def _build_content_disposition(self, disp_type, filename):
+        base = os.path.basename(str(filename or "file"))
+        stem, ext = os.path.splitext(base)
+        ascii_stem = re.sub(r'[^A-Za-z0-9._-]+', "_", stem).strip("_.-") or "file"
+        ascii_ext = re.sub(r'[^A-Za-z0-9.]+', "", ext)
+        ascii_fb = (ascii_stem + ascii_ext)[:120]
+        utf8_name = quote(base, safe="")
+        return f'{disp_type}; filename="{ascii_fb}"; filename*=UTF-8\'\'{utf8_name}'
+
+    def _serve_bytes(self, raw, mime, cache_ctrl="no-cache", download_name="", head_only=False):
         import hashlib, gzip
         etag = '"' + hashlib.md5(raw).hexdigest() + '"'
         if not download_name and self.headers.get("If-None-Match") == etag:
@@ -7959,7 +8133,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         is_text_mime = mime.startswith("text/") or any(k in mime for k in ("javascript", "json", "svg", "xml", "markdown"))
         body = raw
-        gz = is_text_mime and len(raw) > 600 and self._accepts_gzip()
+        gz = (not head_only) and is_text_mime and len(raw) > 600 and self._accepts_gzip()
         if gz:
             body = gzip.compress(raw, 6)
         self.send_response(200)
@@ -7967,23 +8141,128 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("ETag", etag)
         self.send_header("Cache-Control", cache_ctrl)
         if download_name:
-            safe_dl = os.path.basename(download_name).replace('"', "_")
-            self.send_header("Content-Disposition", f'attachment; filename="{safe_dl}"')
+            self.send_header("Content-Disposition", self._build_content_disposition("attachment", download_name))
         if gz:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if not head_only:
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
 
-    def _serve_file(self, abs_path, mime="", cache_ctrl="no-cache", download_name=""):
+    def _serve_file(self, abs_path, mime="", cache_ctrl="no-cache", download_name="", head_only=False, extra_headers=None):
         if not abs_path or not os.path.isfile(abs_path):
             self._json({"ok": False, "error": "文件不存在"}, 404)
             return
-        with open(abs_path, "rb") as f:
-            raw = f.read()
+        st = os.stat(abs_path)
+        file_size = int(st.st_size)
+        mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+        etag = f'"{file_size:x}-{mtime_ns:x}"'
         mime = mime or _guess_static_mime(abs_path)
-        self._serve_bytes(raw, mime, cache_ctrl=cache_ctrl, download_name=download_name)
+        range_hdr = (self.headers.get("Range") or "").strip()
+        parsed_range = _parse_range_header(range_hdr, file_size) if range_hdr else None
+
+        if parsed_range and parsed_range[0] == "invalid":
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{file_size}")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if not parsed_range and not download_name and self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_ctrl)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        is_text_mime = mime.startswith("text/") or any(k in mime for k in ("javascript", "json", "svg", "xml", "markdown"))
+
+        if parsed_range and parsed_range[0] == "ok":
+            _, start, end = parsed_range
+            length = end - start + 1
+            self.send_response(206)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_ctrl)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if download_name:
+                self.send_header("Content-Disposition", self._build_content_disposition("attachment", download_name))
+            for hk, hv in (extra_headers or {}).items():
+                self.send_header(hk, hv)
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
+            if head_only or length <= 0:
+                return
+            try:
+                with open(abs_path, "rb") as f:
+                    f.seek(start)
+                    rem = length
+                    while rem > 0:
+                        chunk = f.read(min(65536, rem))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        rem -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            return
+
+        if (not head_only) and is_text_mime and 600 < file_size <= 524288 and self._accepts_gzip():
+            import gzip
+            with open(abs_path, "rb") as f:
+                body = gzip.compress(f.read(), 6)
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_ctrl)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if download_name:
+                self.send_header("Content-Disposition", self._build_content_disposition("attachment", download_name))
+            for hk, hv in (extra_headers or {}).items():
+                self.send_header(hk, hv)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache_ctrl)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if download_name:
+            self.send_header("Content-Disposition", self._build_content_disposition("attachment", download_name))
+        for hk, hv in (extra_headers or {}).items():
+            self.send_header(hk, hv)
+        self.send_header("Content-Length", str(file_size))
+        self.end_headers()
+        if head_only or file_size <= 0:
+            return
+        try:
+            with open(abs_path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def _asset_version_tag(self):
         base_ver = re.sub(r"[^0-9A-Za-z._-]", "", _updater().current_version or "0.4.0") or "0.4.0"
@@ -8277,6 +8556,58 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _proxy_stream_remote(self, target_url, method="GET"):
+        import urllib.request as ur
+        import urllib.error as ue
+        global _NO_PROXY
+        if _NO_PROXY is None:
+            _NO_PROXY = ur.build_opener(ur.ProxyHandler({}))
+        hdrs = {}
+        for hname in ("Range", "If-None-Match"):
+            val = self.headers.get(hname)
+            if val:
+                hdrs[hname] = val
+        req = ur.Request(target_url, headers=hdrs, method=method)
+
+        def _relay_resp(resp):
+            self.send_response(resp.status)
+            for hname in (
+                "Content-Type", "Content-Length", "Content-Range", "Accept-Ranges",
+                "Content-Disposition", "ETag", "Cache-Control",
+                "X-Content-Type-Options", "Content-Security-Policy",
+            ):
+                val = resp.headers.get(hname)
+                if val is not None:
+                    self.send_header(hname, val)
+            self.end_headers()
+            if method == "HEAD":
+                return
+            try:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+
+        try:
+            with _NO_PROXY.open(req, timeout=30) as resp:
+                _relay_resp(resp)
+        except ue.HTTPError as he:
+            try:
+                _relay_resp(he)
+            finally:
+                try:
+                    he.close()
+                except Exception:
+                    pass
+        except Exception as e:
+            try:
+                self._err_json(e, context="node", code=502)
+            except Exception:
+                pass
+
     def _node_route(self, method, body=None):
         """/api/n/<节点>/<rest> → 本机则改写路径继续处理；远端则转发。返回 True 表示已处理。"""
         u = urlparse(self.path)
@@ -8308,6 +8639,14 @@ class Handler(BaseHTTPRequestHandler):
             forward_key = rest + ("?" + clean_q if clean_q else "")
         else:
             forward_key = key
+        # 二进制文件与 HTTP Range 媒体流透明透传
+        if method in ("GET", "HEAD") and (
+            rest.startswith("/api/attachments/")
+            or (rest.startswith("/api/artifacts/") and "/" in rest[len("/api/artifacts/"):].strip("/"))
+            or (rest == "/api/local-file" and (q.get("mode", [""])[0] == "raw" or q.get("download", ["0"])[0] in ("1", "true") or method == "HEAD"))
+        ):
+            self._proxy_stream_remote(node["url"] + forward_key, method=method)
+            return True
         canon_key = _mirror_canon_key(key)
         cache_eligible = (
             method == "GET"
@@ -8366,6 +8705,82 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
         return True
+
+    def _handle_local_file_api(self, q, head_only=False):
+        raw_path = (q.get("path", [""])[0] or "").strip()
+        ws_hint = (q.get("ws", [""])[0] or "").strip()
+        cid = _draft_resolve_id((q.get("cid", [""])[0] or "").strip())
+        base_path = (q.get("base", [""])[0] or "").strip()
+        mode = (q.get("mode", ["info"])[0] or "info").strip().lower()
+        dl_flag = q.get("download", ["0"])[0] in ("1", "true")
+        if not raw_path:
+            if head_only:
+                self.send_response(400)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._json({"ok": False, "code": "EMPTY_PATH", "error": "缺少文件路径"}, 400)
+            return
+        try:
+            import workspace_fs as wfs
+            ws_resolved, allowed, temp_roots, brain_roots = _collect_local_file_roots(cid=cid, ws_hint=ws_hint)
+            if mode == "raw" or dl_flag or head_only:
+                meta = wfs.resolve_local_file(
+                    raw_path,
+                    ws=ws_resolved,
+                    base_path=base_path,
+                    allowed_roots=allowed,
+                    temp_roots=temp_roots,
+                    brain_roots=brain_roots,
+                )
+                extra_hdrs = {}
+                mime_base = (meta["mime"] or "").split(";")[0].strip().lower()
+                if not dl_flag and mime_base in ("text/html", "image/svg+xml"):
+                    extra_hdrs["Content-Security-Policy"] = (
+                        "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'"
+                    )
+                dl_name = meta["name"] if dl_flag else ""
+                self._serve_file(
+                    meta["abs_path"],
+                    meta["mime"],
+                    "no-cache",
+                    download_name=dl_name,
+                    head_only=head_only,
+                    extra_headers=extra_hdrs,
+                )
+            else:
+                res = wfs.inspect_local_file(
+                    raw_path,
+                    ws=ws_resolved,
+                    base_path=base_path,
+                    allowed_roots=allowed,
+                    temp_roots=temp_roots,
+                    brain_roots=brain_roots,
+                )
+                self._json(res)
+        except PermissionError as e:
+            code_str = str(e) or "SANDBOX_DENIED"
+            if head_only:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                msg = "涉及敏感凭据或配置文件，已禁止访问" if code_str == "SENSITIVE_DENIED" else "该路径不在允许预览的安全目录范围内"
+                self._json({"ok": False, "code": code_str, "error": msg}, 403)
+        except FileNotFoundError:
+            if head_only:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._json({"ok": False, "code": "FILE_NOT_FOUND", "error": "文件不存在或已被移动"}, 404)
+        except Exception as e:
+            if head_only:
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._err_json(e, code=500)
 
     def _maybe_handle_web_proxy(self, method):
         return dispatch_web_proxy(self, method, _mounts(), load_nodes)
@@ -8528,6 +8943,9 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 lei = 0
             self._serve_sse_local(cid, agent=agent, last_event_id=lei)
+            return
+        if path == "/api/local-file":
+            self._handle_local_file_api(q, head_only=False)
             return
         if path.startswith("/api/attachments/"):
             aid = unquote(path[len("/api/attachments/"):]).split("?")[0]
@@ -8834,6 +9252,50 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         if self._maybe_handle_web_proxy("HEAD"):
             return
+        if self._node_route("HEAD"):
+            return
+        u = urlparse(self.path)
+        path = u.path
+        q = parse_qs(u.query)
+        if path == "/api/local-file":
+            self._handle_local_file_api(q, head_only=True)
+            return
+        if path.startswith("/api/attachments/"):
+            aid = unquote(path[len("/api/attachments/"):]).split("?")[0]
+            try:
+                import attachments as att_mod
+                meta, abs_path = att_mod.get_attachment(aid)
+                if not meta or not abs_path:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                dl = meta["name"] if q.get("download", ["0"])[0] in ("1", "true") else ""
+                self._serve_file(abs_path, meta.get("mime", ""), "public, max-age=3600", download_name=dl, head_only=True)
+            except Exception:
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            return
+        if path.startswith("/api/artifacts/"):
+            rest = path[len("/api/artifacts/"):]
+            parts = rest.split("/", 1)
+            if len(parts) == 2 and parts[1]:
+                cid = unquote(parts[0])
+                rel = unquote(parts[1])
+                try:
+                    import workspace_fs as wfs
+                    abs_path, mime = wfs.resolve_artifact(cid, rel, (AGY, AGY_CLI_HOME))
+                    if not abs_path:
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    dl = os.path.basename(abs_path) if q.get("download", ["0"])[0] in ("1", "true") else ""
+                    self._serve_file(abs_path, mime, "no-cache", download_name=dl, head_only=True)
+                    return
+                except Exception:
+                    pass
         self.send_response(404)
         self.send_header("Content-Length", "0")
         self.end_headers()

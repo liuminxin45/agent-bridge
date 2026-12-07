@@ -34,8 +34,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=6.4">
-  <link rel="stylesheet" href="/static/app/theme.css?v=6.4">
+  <link rel="stylesheet" href="/static/app/ui.css?v=6.5">
+  <link rel="stylesheet" href="/static/app/theme.css?v=6.5">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -51,7 +51,7 @@
         <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
           <span class="tab-logo">
             <svg id="qring-agy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/antigravity.svg?v=6.4" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/antigravity.svg?v=6.5" alt="" draggable="false">
             <span id="dot-agy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Antigravity</span>
@@ -59,7 +59,7 @@
         <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
           <span class="tab-logo">
             <svg id="qring-codex" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/codex.png?v=6.4" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/codex.png?v=6.5" alt="" draggable="false">
             <span id="dot-codex" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Codex</span>
@@ -67,7 +67,7 @@
         <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
           <span class="tab-logo">
             <svg id="qring-workbuddy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=6.4" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=6.5" alt="" draggable="false">
             <span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">WorkBuddy</span>
@@ -508,6 +508,21 @@
   </div>
 </div>
 
+<!-- ================= Local File & Media Preview Modal ================= -->
+<div id="filePreviewModal" class="ab-modal" onclick="if(event.target===this)closeModal('filePreviewModal')">
+  <div class="ab-dialog wide fp-dialog">
+    <div class="ab-dialog-head">
+      <div class="fp-head-title">
+        <span id="fpHeadIcon" class="fp-head-ico"></span>
+        <span id="fpHeadName" class="fp-head-name">文件预览</span>
+        <span id="fpHeadMeta" class="fp-head-meta"></span>
+      </div>
+      <div id="fpHeadActs" class="ab-dialog-head-acts"></div>
+    </div>
+    <div id="fpBody" class="ab-dialog-body fp-body"></div>
+  </div>
+</div>
+
 <!-- ================= Mobile Sheets & Lightbox & Toast ================= -->
 <div id="mobileSheet" class="ab-sheet" onclick="if(event.target===this)closeSheet('mobileSheet')">
   <div class="ab-sheet-card">
@@ -523,19 +538,23 @@
   </div>
 </div>
 
-<div id="imgLightbox" class="img-lightbox" onclick="this.classList.remove('on')">
+<div id="imgLightbox" class="img-lightbox" onclick="if(event.target===this||event.target.id==='imgLightboxEl')ABUI.lightbox.close()">
+  <div class="img-lightbox-bar" onclick="event.stopPropagation()">
+    <span id="imgLightboxCaption" class="img-lightbox-cap"></span>
+    <div id="imgLightboxActs" class="img-lightbox-acts"></div>
+  </div>
   <img id="imgLightboxEl" src="" alt="图片预览">
 </div>
 
 <div id="toast" class="toast"></div>
 
 <script src="/static/marked.min.js" defer></script>
-<script src="/static/app/idb.js?v=6.4" defer></script>
-<script src="/static/app/ui.js?v=6.4" defer></script>
-<script src="/static/app/cards.js?v=6.4" defer></script>
-<script src="/static/app/webhooks.js?v=6.4" defer></script>
-<script src="/static/app/mounts.js?v=6.4" defer></script>
-<script src="/static/app/updater.js?v=6.4" defer></script>
-<script src="/static/app/main.js?v=6.4" defer></script>
+<script src="/static/app/idb.js?v=6.5" defer></script>
+<script src="/static/app/ui.js?v=6.5" defer></script>
+<script src="/static/app/cards.js?v=6.5" defer></script>
+<script src="/static/app/webhooks.js?v=6.5" defer></script>
+<script src="/static/app/mounts.js?v=6.5" defer></script>
+<script src="/static/app/updater.js?v=6.5" defer></script>
+<script src="/static/app/main.js?v=6.5" defer></script>
 </body>
 </html>

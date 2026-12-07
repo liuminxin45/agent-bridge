@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '6.4';
+  const VERSION = '6.5';
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
@@ -62,6 +62,9 @@
     clip: { body: '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>' },
     file: { body: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>' },
     image: { body: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>' },
+    video: { body: '<rect x="2" y="4" width="20" height="16" rx="2.5"/><polygon points="10 8.5 16 12 10 15.5 10 8.5" fill="currentColor" stroke="none"/>' },
+    audio: { body: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>' },
+    eye: { body: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>' },
     camera: { body: '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>' },
     cmd: { body: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>' },
     tool: { body: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>' },
@@ -599,7 +602,15 @@
     },
     close(id) {
       const el = document.getElementById(id);
-      if (el) el.classList.remove('on');
+      if (!el) return;
+      el.classList.remove('on');
+      el.querySelectorAll('video, audio').forEach((m) => {
+        try {
+          m.pause();
+          m.removeAttribute('src');
+          m.load();
+        } catch (e) {}
+      });
     },
   };
 
@@ -615,17 +626,73 @@
   };
 
   const lightbox = {
-    open(src) {
+    open(src, opts) {
       const box = document.getElementById('imgLightbox');
       const img = document.getElementById('imgLightboxEl');
-      if (box && img && src) {
-        img.src = src;
-        box.classList.add('on');
+      if (!box || !img || !src) return;
+      const o = opts || {};
+      const cap = document.getElementById('imgLightboxCaption');
+      const acts = document.getElementById('imgLightboxActs');
+      if (cap) {
+        cap.textContent = String(o.name || '');
+        if (o.rawPath || o.name) cap.title = String(o.rawPath || o.name || '');
       }
+      if (acts) {
+        const parts = [];
+        if (typeof o.onRef === 'function') {
+          parts.push(iconButton({ id: 'lbRefBtn', size: 'sm', icon: 'at', iconSize: 14, title: '添加为引用芯片' }));
+        }
+        if (typeof o.onCopy === 'function') {
+          parts.push(iconButton({ id: 'lbCopyBtn', size: 'sm', icon: 'copy', iconSize: 14, title: '复制路径' }));
+        }
+        const dlHref = o.downloadUrl || src;
+        if (dlHref) {
+          parts.push(iconButton({
+            tag: 'a',
+            size: 'sm',
+            icon: 'download',
+            iconSize: 14,
+            href: dlHref,
+            target: '_blank',
+            rel: 'noopener',
+            title: '下载图片',
+          }));
+        }
+        parts.push(iconButton({
+          id: 'lbCloseBtn',
+          size: 'sm',
+          icon: 'close',
+          iconSize: 14,
+          title: '关闭',
+          onclick: 'ABUI.lightbox.close()',
+        }));
+        acts.innerHTML = parts.join('');
+        const refBtn = document.getElementById('lbRefBtn');
+        if (refBtn && typeof o.onRef === 'function') {
+          refBtn.onclick = (e) => { e.stopPropagation(); o.onRef(); };
+        }
+        const copyBtn = document.getElementById('lbCopyBtn');
+        if (copyBtn && typeof o.onCopy === 'function') {
+          copyBtn.onclick = (e) => { e.stopPropagation(); o.onCopy(); };
+        }
+      }
+      img.onerror = () => {
+        if (!box.classList.contains('on')) return;
+        lightbox.close();
+        toast('图片无法加载或不在允许预览的目录内');
+      };
+      img.src = src;
+      box.classList.add('on');
     },
     close() {
       const box = document.getElementById('imgLightbox');
+      const img = document.getElementById('imgLightboxEl');
       if (box) box.classList.remove('on');
+      if (img) img.onerror = null;
+    },
+    isOpen() {
+      const box = document.getElementById('imgLightbox');
+      return Boolean(box && box.classList.contains('on'));
     },
   };
 

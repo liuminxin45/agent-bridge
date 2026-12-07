@@ -103,7 +103,7 @@ AI 完成回复、页面刷新、重开软件重进会话或守护进程重启�
    - 切入应用视图（`webMode = true`）时主动挂起会话 SSE 并停止后台对话预加载，离开应用视图切回运行中会话时自动恢复。
    - 当运行在内嵌 iframe（`IS_EMBEDDED_FRAME = window.self !== window.top`）中时，禁止重复注册 Service Worker、禁止后台对话预加载、延迟 `/api/mounts/all` 加载至实际打开应用页，并将后台轮询周期加倍。
 3. **精准弱网评估与发送区分**：
-   - `api()` 仅对本机轻量 `GET` 控制面接口（剔除 `/quota`、`/mounts/all`、`/send`、`/fs/`、`/transcript/` 及 `/api/n/*` 远端转发）采样 `rttEma`；本地响应 `<350ms` 立即清零 `weakNetUntil`。
+   - `isRttSamplePath()` 仅对本机轻量 `GET` 控制面接口（剔除 `/quota`、`/mounts/all`、`/client/launch`、`/fs/`、`/local-file`、`/artifacts/`、`/attachments/`、`/transcript/` 及 `/api/n/*` 远端转发）采样 `rttEma`；本地响应 `<350ms` 立即清零 `weakNetUntil`。
    - `window.send()` 对话发送超时放宽至 `45000ms`（覆盖冷启动 ACP 会话握手）；遇到 `AbortError` 不重复提交且不写入离线队列，仅在 `navigator.onLine === false` 或 `/api/admin/status` 探活确实不可达时才写入 `BridgeIDB` `outbox` 并提示断网排队。
 
 ---
@@ -118,3 +118,19 @@ AI 完成回复、页面刷新、重开软件重进会话或守护进程重启�
    - 页面 `<meta name="viewport">` 不启用 `viewport-fit=cover`，全站顶栏不使用 `env(safe-area-inset-top)`，防止系统状态栏下方重复预留顶部空白；
    - [`syncMobileViewport()`](../static/app/main.js) 在非键盘弹出态将 `--vvt` 钳位为 `0px` 并重置 `window.scrollTo(0, 0)`，同步更新 `#metaThemeColor` 匹配当前移动端视图（列表 `--bg-sidebar` / 对话与网页 `--bg-app`）；
    - 单节点模式下 `#agentTabsBar` 与 `.side-top-acts` 在 `.side-top` 同行布局，仅存在多节点时 `.sidebar.has-node-sel` 自动切换为两行。
+
+---
+
+## 10. 本地超链接与多媒体应用内安全预览契约（Local Links & Range Media）
+
+现代浏览器严禁从 `http(s)://` 页面跳转 `file://` 本地协议，且手机/Tailscale 远程访问与多节点代理时本地文件位于宿主节点。系统遵循以下安全拦截与流式预览契约：
+
+1. **受控白名单与敏感路径隔离（[`workspace_fs.py`](../workspace_fs.py)、[`agy_bridge.py`](../agy_bridge.py)）**：
+   - `GET/HEAD /api/local-file` 通过 `resolve_local_file()` 与 `_collect_local_file_roots()` 严格限定只读访问服务端已知工作区、Antigravity `brain` / `builtin` / `browser_recordings`、`~/.agents`、Codex 受限子目录、附件 `uploads` 与临时目录（安全媒体/文档后缀或已知工具目录）；拒绝系统盘越权（`403 SANDBOX_DENIED`），并拦截 `.env*`（放行 `.env.example`/`.sample`/`.template`）、`.pem`/`.key`/`.pfx` 与 `.ssh`/`.aws`/`auth.json` 等敏感凭据（`403 SENSITIVE_DENIED`）。
+   - 对 `text/html` 与 `image/svg+xml` 原始内容下发 `Content-Security-Policy: sandbox; ...` 与 `X-Content-Type-Options: nosniff`。
+2. **HTTP `206 Partial Content` 分片流与多节点透明代理**：
+   - `_serve_file` 统一支持 `Accept-Ranges: bytes`、`Range` 单段分片流（64KB chunk streaming，返回 `206` 或越界 `416`）、RFC 5987 非 ASCII 中文文件名 `Content-Disposition` 编码，并安全吞掉播放器拖拽引发的 `BrokenPipeError`/`ConnectionResetError`。
+   - `_node_route` 通过 `_proxy_stream_remote` 对远端节点 `/api/local-file?mode=raw`、`/api/attachments/` 与 `/api/artifacts/` 透传 `Range`、`If-None-Match` 与 `HEAD` 请求。
+3. **Markdown 改写、分级预览器与生命周期清理（[`static/app/main.js`](../static/app/main.js)）**：
+   - `preprocessCompactMd()` 自动为非代码块/非链接内的裸 `file:///...` 补齐 `<...>` 自动链接；`marked` `renderer.link` / `renderer.image` 接管 `file:///`、绝对本地路径、工作区相对路径与 `conversation://<cid>` 链接；内联本地图片直出受控代理 URL，点击弹出增强版 `ABUI.lightbox`（带标题、下载、复制路径与 `@引用芯片`）。
+   - `openLocalFileLink()` 对视频（`.mp4/.webm/.mov`）、音频（`.mp3/.wav`）、PDF（`.pdf`）、Markdown（支持渲染/源码行号视图切换）及代码/文本（支持 `#L120-L145` / `:120:5` 行号高亮、1MB 以上目标行窗口切片与平滑滚动居中）统一在 `#filePreviewModal` 渲染；`ABUI.modal.close()` 关闭弹窗时强制暂停并卸载 `<video>` / `<audio>` 释放流连接。

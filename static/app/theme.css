@@ -869,6 +869,42 @@ html[data-theme="dark"] .agent-tab.active .tab-logo { color: #ffffff; }
 }
 .bubble a { color: var(--accent); text-decoration: none; font-weight: 500; }
 .bubble a:hover { text-decoration: underline; }
+.bubble a.ab-local-link {
+  padding: 1px 4px;
+  margin: 0 -2px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.bubble a.ab-local-link:hover {
+  background: var(--accent-soft);
+  text-decoration: underline;
+}
+.bubble img.md-inline-img {
+  display: block;
+  max-width: min(100%, 520px);
+  max-height: 360px;
+  margin: 8px 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  cursor: zoom-in;
+  object-fit: contain;
+  background: var(--bg-surface-2);
+}
+.bubble img.md-inline-img.is-broken {
+  opacity: 0.55;
+  padding: 8px 12px;
+  cursor: default;
+}
+.bubble video.md-inline-video {
+  display: block;
+  max-width: min(100%, 560px);
+  max-height: 360px;
+  margin: 8px 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: #0d0e11;
+}
 .bubble code {
   font-family: var(--font-mono);
   font-size: 12.5px;

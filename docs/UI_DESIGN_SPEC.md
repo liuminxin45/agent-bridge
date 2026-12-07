@@ -70,7 +70,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 ### 3.1 零 Emoji 与统一 SVG 规范
 - 全站所有操作、状态、折叠指示器（含 `<details><summary>`）必须使用纯 SVG 或品牌矢量/透明 PNG。
 - **严禁** 在界面文案内使用 Unicode Emoji、输入法符号或几何三角（如 `⚡`、`🔄`、`🚀`、`✓`、`✕`、`▸`、`▾`、`•`、`←`）。
-- 统一通过 `ABUI.ICONS` 维护 50+ 标准图标，调用 **`ABUI.icon(name, { size, strokeWidth, className, style, color, fill })`**，品牌图标调用 **`ABUI.brandLogo(agent, { size })`**。
+- 统一通过 `ABUI.ICONS` 维护 50+ 标准图标（含本地预览所需的 `video`、`audio`、`eye`），调用 **`ABUI.icon(name, { size, strokeWidth, className, style, color, fill })`**，品牌图标调用 **`ABUI.brandLogo(agent, { size })`**。
 
 ### 3.2 “图标 + Tooltip 优先”边界规则
 1. **必须使用纯 SVG 图标 + `title` + `aria-label`**：侧栏顶栏按钮（仅「应用 / 更多 / 桌面端收起」；单节点下 `#agentTabsBar` 与 `.side-top-acts` 同行并排，多节点才自动换行）、应用页顶栏按钮（可折叠搜索 / Tonal `+` 添加 / `…` 更多；嵌入式查看器隐藏顶部标题栏，仅在右上角悬浮 `.web-float-ctrl`「返回应用列表 + `…` 更多」双键胶囊）、应用卡片单颗 `…` 菜单按钮、零 Agent 启动图标、排队托盘操作（引导/编辑/移除/清空）、恢复与错误卡片动作、消息工具栏、工作区 Diff/下载/@引用、弹窗标题栏关闭与检查更新按钮。
@@ -134,9 +134,10 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 - **附件式上下文引用芯片**：引用消息、引用代码块、工作区 `@文件` 引用与「修改计划」统一通过 `BridgeApp.addComposerContextChip(...)` 渲染 **`ABUI.contextChip({ idx, kind, title, meta, preview, tooltip, onRemove })`** 至 `#attPreview`，**绝不将全文塞入或覆盖 `#inp` 输入框**。
 - **居中回到底部按钮**：`.scroll-bottom-btn` 固定居中（`left: 50%; transform: translateX(-50%)`）、紧凑 `28px × 28px` 圆形配 `14px` `chevDown` 图标（移动端与桌面端一致）。
 
-### 4.9 Overlays（Modal, Bottom Sheet, Drawer, Lightbox, Dropzone & Dark Curtain）
-- CSS：`.ab-modal` / `.ab-dialog`（`.wide`）、`.ab-sheet` / `.ab-sheet-card` / `.ab-sheet-body`（`gap: 6px`） / `.ab-sheet-btn`、`.ws-drawer` / `.split-pane`、`.img-lightbox`、`.drop-overlay`、`.web-frame-host` / `.web-frame` / `.web-frame-curtain`（`background: var(--curtain-bg, #131314)` 消除网页挂载白屏闪烁）。
-- JS API：`ABUI.modal.open/close`、`ABUI.sheet.open/close`、`ABUI.lightbox.open/close`、`ABUI.sheetItem(...)`。
+### 4.9 Overlays（Modal, Bottom Sheet, Drawer, Lightbox, File Previewer, Dropzone & Dark Curtain）
+- CSS：`.ab-modal` / `.ab-dialog`（`.wide`、`.fp-dialog`）、`.fp-media-stage` / `.fp-video` / `.fp-audio-wrap` / `.fp-pdf-frame` / `.fp-code-scroll` / `.fp-line.is-target` / `.fp-md-scroll`、`.ab-sheet` / `.ab-sheet-card` / `.ab-sheet-body`（`gap: 6px`） / `.ab-sheet-btn`、`.ws-drawer` / `.split-pane`、`.img-lightbox` / `.img-lightbox-bar`、`.drop-overlay`、`.web-frame-host` / `.web-frame` / `.web-frame-curtain`（`background: var(--curtain-bg, #131314)` 消除网页挂载白屏闪烁）。
+- JS API：`ABUI.modal.open/close`（关闭时自动暂停并卸载内部 `<video>`/`<audio>` 媒体流）、`ABUI.sheet.open/close`、`ABUI.lightbox.open(src, { name, rawPath, downloadUrl, onCopy, onRef })` / `ABUI.lightbox.close` / `ABUI.lightbox.isOpen`、`ABUI.sheetItem(...)`。
+- Markdown 内联与本地链接样式：`.bubble a.ab-local-link`、`.bubble img.md-inline-img`、`.bubble video.md-inline-video`。
 
 ### 4.10 Feedback, Translucent Header & Queued Turns Tray
 - **无边界渐变顶栏 & 无顶栏应用查看器**：`.chat-header`（`position: absolute; border-bottom: none;` + `linear-gradient` + `backdrop-filter: blur(10px)` + `mask-image` 底部羽化，右侧仅保留单颗 `#moreBtn`）与单行 `.web-home-head`（常规态仅保留可折叠搜索图标、Tonal `+`、与 `…` 更多菜单三枚纯 SVG 按钮）。打开应用后的 `#webViewerView` **彻底取消顶部 `.web-bar` 标题栏**，由 `#webFrameHost` 占满 `100%` 视口高度，并在右上角渲染可纵向拖拽的半透明悬浮胶囊 `.web-float-ctrl`（仅「返回应用列表」`grid` + `…` `moreH` 两个 `28px` 纯 SVG 按钮）；运行中标签切换、刷新、全屏、后退/前进、直连 URL 复制、新标签打开、编辑配置与关闭应用统一收敛至 `#webViewerMorePop`。`.web-mount-modal` 默认仅保留「地址」与「名称」（多节点时显示「节点」），「分组」与代理/外链/TLS/路径 ID 收纳于 `#wmAdvBox`「更多选项」折叠区。`.msg-container` 顶部留白避让（Desktop `62px` / Mobile `50px`）。
@@ -156,7 +157,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 ## 6. 工程落地与发版检查清单
 
 1. **组件复用原则**：新增或修改 UI 时，优先扩展并调用 [`static/app/ui.css`](../static/app/ui.css) 与 [`static/app/ui.js`](../static/app/ui.js) 中的 `ABUI.*`，**严禁** 在业务 JS 中散落手写重复 SVG 字符串或绕过 `--menu-item-gap` 使用 `display: block` 菜单容器；新增通用组件须同步补充至 [`static/ui-kit.html`](../static/ui-kit.html) 与本文档。交互层渲染约束须同时遵守 [`INTERACTION_SPEC.md`](INTERACTION_SPEC.md)。
-2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`6.2`**）：
+2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`6.5`**）：
    - [`index.html`](../index.html)（`ui.css`、`theme.css`、品牌图标及 `idb/ui/cards/webhooks/mounts/updater/main.js`）
    - [`static/sw.js`](../static/sw.js)（`CACHE_NAME = 'agent-bridge-shell-vX.Y'` 与 `PRECACHE_URLS`）
    - [`static/app/ui.js`](../static/app/ui.js)（`VERSION = 'X.Y'`）
