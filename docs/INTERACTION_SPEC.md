@@ -79,3 +79,21 @@ AI 完成回复、页面刷新或守护进程重启后，计划进度卡片**不
    - [`static/sw.js`](../static/sw.js) 对所有携带 `?v=` 的静态资源、字体与 `marked.min.js` 采用 **Cache-First**；[`agy_bridge.py`](../agy_bridge.py) 对版本号匹配的静态资源下发 `Cache-Control: public, max-age=31536000, immutable`；对根 HTML 使用 `450ms` 超时竞争缓存兜底（`networkWithCacheFallback`），大幅缩短冷启动与弱网首屏等待。
 3. **嵌入式网页黑屏幕布（`.web-frame-curtain`）**：
    - `.web-frame-host` 与 `iframe.web-frame` 背景统一采用 `--curtain-bg: #131314`；[`static/app/mounts.js`](../static/app/mounts.js) 通过 `ensureFrameCurtain()` 在首次加载及重新加载（`reload`）期间覆盖深灰黑幕与旋转指示器，并在 `load` / `error` 或兜底超时后柔和淡出，杜绝嵌入本地页面时的长白屏。
+
+---
+
+## 8. HTTP/1.1 连接预算、非阻塞 SWR 与防误报网络状态
+
+浏览器对同源（`host:port`）HTTP/1.1 连接存在 6 条并发上限。自挂载本机（如在 `127.0.0.1:8765` 应用页内打开 `127.0.0.1:8765`）时若内外页同时占满长连接与慢接口，将导致加载阻塞与误判弱网。所有网络路径须遵守以下契约：
+
+1. **后端非阻塞 SWR（[`bridge/quota.py`](../bridge/quota.py)、[`agy_bridge.py`](../agy_bridge.py)）**：
+   - `fetch_agy_quota` / `fetch_codex_quota` 默认请求（`force=False`）走 `_run_cached_singleflight` 非阻塞模式：命中缓存、上次有效结果（`stale=True`）或本地 Codex JSONL 快照时立刻返回，冷启动无数据时立即返回 `{ ok: true, pending: true, refreshing: true, metrics: [] }`，仅在后台单飞线程异步拉取外部接口（单次 HTTP 超时收紧至 `4.5s`）。前端 `loadQuota()` 识别 `pending/refreshing` 后于 `3.2s` 后静音回补一次。
+   - `build_all_mounts(force=False)`（`GET /api/mounts/all`）对本机挂载实时读取（`<1ms`），对远端节点使用 `20s` `_REMOTE_MOUNTS_CACHE` SWR 缓存并在后台并发探测；仅显式携带 `?fresh=1` 时同步探测远端。
+   - `bridge/web_proxy.py` 的 `_stream_sse_body` 在透传 SSE 响应时放宽读取超时并在通道结束时优雅退出。
+2. **前端 SSE 与内嵌限流（[`static/app/webhooks.js`](../static/app/webhooks.js)、[`static/app/main.js`](../static/app/main.js)）**：
+   - `BridgeWebhooks` 仅在 `#eventsModal` 打开或（顶层窗口且用户开启桌面通知且已获授权）时连接 `/api/events/stream`；关闭弹窗且未开启桌面通知时主动断开，避免常态占用持久化 SSE 槽位。
+   - 切入应用视图（`webMode = true`）时主动挂起会话 SSE 并停止后台对话预加载，离开应用视图切回运行中会话时自动恢复。
+   - 当运行在内嵌 iframe（`IS_EMBEDDED_FRAME = window.self !== window.top`）中时，禁止重复注册 Service Worker、禁止后台对话预加载、延迟 `/api/mounts/all` 加载至实际打开应用页，并将后台轮询周期加倍。
+3. **精准弱网评估与发送区分**：
+   - `api()` 仅对本机轻量 `GET` 控制面接口（剔除 `/quota`、`/mounts/all`、`/send`、`/fs/`、`/transcript/` 及 `/api/n/*` 远端转发）采样 `rttEma`；本地响应 `<350ms` 立即清零 `weakNetUntil`。
+   - `window.send()` 对话发送超时放宽至 `45000ms`（覆盖冷启动 ACP 会话握手）；遇到 `AbortError` 不重复提交且不写入离线队列，仅在 `navigator.onLine === false` 或 `/api/admin/status` 探活确实不可达时才写入 `BridgeIDB` `outbox` 并提示断网排队。

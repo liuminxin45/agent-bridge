@@ -2,12 +2,25 @@
   'use strict';
 
   const NOTIFY_KEY = 'ab_desktop_notify_v3';
+  const IS_EMBEDDED = (function () { try { return window.self !== window.top; } catch (e) { return true; } })();
   function ui() { return window.ABUI || {}; }
   let evSource = null;
   let lastSeq = 0;
   let liveEvents = [];
   let activeSubTab = 'stream'; // 'stream' | 'webhooks' | 'docs'
   let typeFilter = 'all';
+
+  function shouldKeepEventStream() {
+    const modal = document.getElementById('eventsModal');
+    if (modal && modal.classList.contains('on')) return true;
+    return !IS_EMBEDDED && localStorage.getItem(NOTIFY_KEY) === '1' && ('Notification' in window) && Notification.permission === 'granted';
+  }
+
+  function stopGlobalEventStream() {
+    if (!evSource) return;
+    try { evSource.close(); } catch (e) {}
+    evSource = null;
+  }
 
   function app() { return window.BridgeApp || {}; }
   function esc(s) { return app().esc ? app().esc(s) : String(s == null ? '' : s); }
@@ -70,9 +83,10 @@
         } catch (e) {}
       };
       es.onerror = () => {
-        try { es.close(); } catch (e) {}
-        evSource = null;
-        setTimeout(() => { if (!evSource) startGlobalEventStream(); }, 6000);
+        stopGlobalEventStream();
+        if (shouldKeepEventStream()) {
+          setTimeout(() => { if (!evSource && shouldKeepEventStream()) startGlobalEventStream(); }, 6000);
+        }
       };
     } catch (e) {}
   }
@@ -152,6 +166,8 @@
         if (p !== 'granted') { app().toast && app().toast('未获得系统通知授权'); return; }
       }
       localStorage.setItem(NOTIFY_KEY, next);
+      if (shouldKeepEventStream()) startGlobalEventStream();
+      else stopGlobalEventStream();
       renderStreamTab();
     };
     body.querySelectorAll('button[data-jump]').forEach((btn) => {
@@ -337,6 +353,7 @@ assert hmac.compare_digest(expected, headers["X-AgentBridge-Signature-256"])</pr
     const wasOn = modal.classList.contains('on');
     modal.classList.add('on');
     if (!wasOn && app().pushModalState) app().pushModalState('events');
+    startGlobalEventStream();
     renderModalBody();
   };
 
@@ -347,11 +364,12 @@ assert hmac.compare_digest(expected, headers["X-AgentBridge-Signature-256"])</pr
     }
     const modal = document.getElementById('eventsModal');
     if (modal) modal.classList.remove('on');
+    if (!shouldKeepEventStream()) stopGlobalEventStream();
   };
 
   window.BridgeWebhooks = {
     init() {
-      startGlobalEventStream();
+      if (shouldKeepEventStream()) startGlobalEventStream();
     },
     open: window.openEventsModal,
     close: window.closeEventsModal,

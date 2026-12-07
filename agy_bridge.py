@@ -7235,42 +7235,28 @@ def build_overview():
     }
 
 
-def build_all_mounts():
-    """跨节点并发聚合已挂载网页清单；远端离线或旧版本未支持时不阻断其余节点。"""
-    nodes = load_nodes()
-    out = [
-        {
-            "id": n["id"],
-            "name": n["name"],
-            "url": n.get("url", ""),
-            "remote": bool(n.get("url", "")),
-            "online": False,
-            "supported": True,
-            "mounts": [],
-        }
-        for n in nodes
-    ]
+_REMOTE_MOUNTS_LOCK = threading.Lock()
+_REMOTE_MOUNTS_CACHE = {"ts": 0.0, "by_id": {}, "refreshing": False}
+_REMOTE_MOUNTS_TTL_S = 20.0
 
-    def _collect(idx, n):
+
+def _probe_remote_mounts_sync(remote_nodes):
+    """Probe remote node mounts concurrently and refresh cached entries."""
+    results = {}
+
+    def _collect_one(n):
         nid, name, url = n["id"], n["name"], n.get("url", "")
         entry = {
             "id": nid,
             "name": name,
             "url": url,
-            "remote": bool(url),
+            "remote": True,
             "online": True,
             "supported": True,
             "mounts": [],
         }
-        if not url:
-            try:
-                entry["mounts"] = _mounts().list_mounts()
-            except Exception:
-                pass
-            out[idx] = entry
-            return
         try:
-            st, raw, _ = _http(url + "/api/mounts", timeout=1.8)
+            st, raw, _ = _http(url + "/api/mounts", timeout=1.5)
             if st == 404:
                 entry["supported"] = False
             elif st == 200:
@@ -7283,12 +7269,79 @@ def build_all_mounts():
                 entry["online"] = False
         except Exception:
             entry["online"] = False
-        out[idx] = entry
+        results[nid] = entry
 
-    ths = [threading.Thread(target=_collect, args=(i, n), daemon=True) for i, n in enumerate(nodes)]
-    [th.start() for th in ths]
-    [th.join(2.2) for th in ths]
-    return {"ok": True, "nodes": [x for x in out if x is not None]}
+    try:
+        ths = [threading.Thread(target=_collect_one, args=(n,), daemon=True) for n in remote_nodes]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join(1.8)
+    finally:
+        with _REMOTE_MOUNTS_LOCK:
+            if results:
+                _REMOTE_MOUNTS_CACHE["by_id"].update(results)
+            _REMOTE_MOUNTS_CACHE["ts"] = time.monotonic()
+            _REMOTE_MOUNTS_CACHE["refreshing"] = False
+
+
+def build_all_mounts(force=False):
+    """跨节点聚合已挂载网页清单；远端使用 non-blocking SWR 缓存，防止阻塞本地请求。"""
+    nodes = load_nodes()
+    local_mounts = []
+    try:
+        local_mounts = _mounts().list_mounts()
+    except Exception:
+        pass
+
+    remote_nodes = [n for n in nodes if n.get("url")]
+    if remote_nodes:
+        now = time.monotonic()
+        if force:
+            with _REMOTE_MOUNTS_LOCK:
+                _REMOTE_MOUNTS_CACHE["refreshing"] = True
+            _probe_remote_mounts_sync(remote_nodes)
+        else:
+            should_bg = False
+            with _REMOTE_MOUNTS_LOCK:
+                if (now - _REMOTE_MOUNTS_CACHE["ts"]) >= _REMOTE_MOUNTS_TTL_S and not _REMOTE_MOUNTS_CACHE["refreshing"]:
+                    _REMOTE_MOUNTS_CACHE["refreshing"] = True
+                    should_bg = True
+            if should_bg:
+                threading.Thread(target=_probe_remote_mounts_sync, args=(remote_nodes,), daemon=True).start()
+
+    out = []
+    with _REMOTE_MOUNTS_LOCK:
+        cached_by_id = {k: dict(v) for k, v in _REMOTE_MOUNTS_CACHE["by_id"].items()}
+    for n in nodes:
+        nid, name, url = n["id"], n["name"], n.get("url", "")
+        if not url:
+            out.append({
+                "id": nid,
+                "name": name,
+                "url": "",
+                "remote": False,
+                "online": True,
+                "supported": True,
+                "mounts": local_mounts,
+            })
+        else:
+            cached = cached_by_id.get(nid)
+            if cached:
+                cached["name"] = name
+                cached["url"] = url
+                out.append(cached)
+            else:
+                out.append({
+                    "id": nid,
+                    "name": name,
+                    "url": url,
+                    "remote": True,
+                    "online": False,
+                    "supported": True,
+                    "mounts": [],
+                })
+    return {"ok": True, "nodes": out}
 
 
 def build_all_updates(trigger_check=False):
@@ -7911,7 +7964,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/mounts/all":
             try:
-                self._json(build_all_mounts())
+                fresh = q.get("fresh", ["0"])[0] in ("1", "true")
+                self._json(build_all_mounts(force=fresh))
             except Exception as e:
                 self._err_json(e)
             return

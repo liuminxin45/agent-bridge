@@ -113,6 +113,7 @@
     ['webHomeMoreBtn', 'webViewerMoreBtn'].forEach((id) => {
       document.getElementById(id)?.classList.remove('open');
     });
+    document.getElementById('webFloatCtrl')?.classList.remove('menu-open');
     if (activeCardMenuBtn) {
       activeCardMenuBtn.closest('.web-card-acts')?.classList.remove('open');
       activeCardMenuBtn = null;
@@ -187,19 +188,15 @@
     if (home) home.style.display = viewMode === 'home' ? 'flex' : 'none';
     if (viewer) viewer.style.display = viewMode === 'viewer' ? 'flex' : 'none';
     if (pane) pane.classList.toggle('fullscreen', isFullscreen && viewMode === 'viewer');
-    const fsBtn = document.getElementById('webFsBtn');
-    if (fsBtn) {
-      fsBtn.classList.toggle('active', isFullscreen);
-      fsBtn.title = isFullscreen ? '退出全屏 (Esc)' : '全屏专注';
-      fsBtn.setAttribute('aria-label', fsBtn.title);
-      if (ui().icon) fsBtn.innerHTML = ui().icon(isFullscreen ? 'minimize' : 'fullscreen', { size: 15 });
-    }
+    const vPop = document.getElementById('webViewerMorePop');
+    if (vPop && vPop.classList.contains('on')) vPop.innerHTML = renderViewerMoreHtml();
   }
 
   function renderNodeFilter() {
     const box = document.getElementById('webNodeFilter');
     if (!box) return;
-    if (nodesData.length <= 1) {
+    const populatedNodes = nodesData.filter((n) => n.online && n.supported && Array.isArray(n.mounts) && n.mounts.length > 0);
+    if (filterNode === 'all' && populatedNodes.length < 2) {
       box.style.display = 'none';
       box.innerHTML = '';
       return;
@@ -209,6 +206,8 @@
       `<button type="button" class="web-filter-chip${filterNode === 'all' ? ' active' : ''}" onclick="BridgeMounts.setFilter('all')">全部节点</button>`,
     ];
     nodesData.forEach((n) => {
+      const hasMounts = Array.isArray(n.mounts) && n.mounts.length > 0;
+      if (filterNode !== n.id && !hasMounts) return;
       const stDot = n.online ? (n.supported ? 'ok' : 'warn') : 'bad';
       const tip = !n.online ? '节点离线' : (!n.supported ? '节点版本较旧，尚未支持应用' : '在线');
       pills.push(
@@ -227,23 +226,23 @@
     renderNodeFilter();
 
     if (loading && !loadedOnce) {
-      host.innerHTML = ui().emptyState({ title: '正在聚合各节点应用…' });
+      host.innerHTML = ui().emptyState({ title: '加载中…' });
       return;
     }
 
     const q = searchQ.toLowerCase();
     const cards = [];
     const multiNode = nodesData.length > 1;
-    const unsupportedOfflineNotes = [];
+    const selectedOfflineNotes = [];
 
     nodesData.forEach((n) => {
       if (filterNode !== 'all' && n.id !== filterNode) return;
       if (!n.online) {
-        unsupportedOfflineNotes.push(`${n.name || n.id}（当前离线）`);
+        if (filterNode !== 'all') selectedOfflineNotes.push(`${n.name || n.id} 当前离线`);
         return;
       }
       if (!n.supported) {
-        unsupportedOfflineNotes.push(`${n.name || n.id}（需更新部署以支持应用）`);
+        if (filterNode !== 'all') selectedOfflineNotes.push(`${n.name || n.id} 尚未支持应用`);
         return;
       }
       (n.mounts || []).forEach((m) => {
@@ -254,17 +253,17 @@
     });
 
     if (!cards.length) {
-      const note = unsupportedOfflineNotes.length
-        ? `<div class="web-empty-note">提示：${esc(unsupportedOfflineNotes.join('、'))}</div>`
+      const note = selectedOfflineNotes.length
+        ? `<div class="web-empty-note">${esc(selectedOfflineNotes.join('、'))}</div>`
         : '';
       if (q) {
         host.innerHTML = `<div class="web-empty"><div>未找到匹配 “${esc(searchQ)}” 的应用</div>${note}</div>`;
       } else {
         host.innerHTML = ui().emptyState({
           icon: 'grid',
-          title: '还没有添加任何应用',
-          subtitleHtml: '添加本地开发服务（如 <code>http://127.0.0.1:8188</code>）、路由器/NAS 内网面板，或需经节点网络访问的公网页面，即可在任意 Tailscale 设备内嵌打开。',
-          note: unsupportedOfflineNotes.length ? `提示：${unsupportedOfflineNotes.join('、')}` : '',
+          title: '暂无应用',
+          subtitle: '添加本地端口或内网网页服务',
+          note: selectedOfflineNotes.length ? selectedOfflineNotes.join('、') : '',
           actionHtml: ui().iconButton({ icon: 'plus', iconSize: 16, strokeWidth: 2.2, variant: 'tonal', title: '添加应用', ariaLabel: '添加应用', onclick: 'BridgeMounts.openModal()' }),
           compact: false,
         });
@@ -328,35 +327,20 @@
       );
     });
 
-    if (unsupportedOfflineNotes.length) {
-      sectionsHtml.push(`<div class="web-empty-note" style="margin-top:8px">其他节点：${esc(unsupportedOfflineNotes.join('、'))}</div>`);
+    if (selectedOfflineNotes.length) {
+      sectionsHtml.push(`<div class="web-empty-note" style="margin-top:8px">${esc(selectedOfflineNotes.join('、'))}</div>`);
     }
 
     host.innerHTML = sectionsHtml.join('');
   }
 
   function renderViewerBar() {
-    const strip = document.getElementById('webTabStrip');
-    if (strip) {
-      const items = Array.from(openTabs.values());
-      strip.innerHTML = items.map((t) => {
-        const on = t.key === activeTabKey;
-        const label = t.liveTitle || t.mount.name || t.mount.id;
-        const nodePrefix = nodesData.length > 1 ? `${t.nodeName} · ` : '';
-        const fav = `${embedPrefix(t.nodeId, t.mount.id)}/favicon.ico`;
-        const letter = esc((t.mount.name || t.mount.id || '?').trim().charAt(0).toUpperCase());
-        const [c1, c2] = monoColors(t.mount.id + (t.mount.name || ''));
-        return (
-          `<div class="web-tab${on ? ' active' : ''}" onclick="BridgeMounts.activateTab('${esc(t.key)}')" onauxclick="if(event.button===1){event.preventDefault();BridgeMounts.closeTab('${esc(t.key)}');}">` +
-          `<span class="web-tab-ico">` +
-          `<img src="${esc(fav)}" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">` +
-          `<span style="display:none;width:100%;height:100%;align-items:center;justify-content:center;background:linear-gradient(135deg,${c1},${c2})">${letter}</span>` +
-          `</span>` +
-          `<span class="web-tab-lbl" title="${esc(nodePrefix + label)}">${esc(nodePrefix + label)}</span>` +
-          `<button type="button" class="web-tab-x" title="关闭标签" aria-label="关闭" onclick="event.stopPropagation();BridgeMounts.closeTab('${esc(t.key)}')">${ui().icon('close', { size: 11, strokeWidth: 2.4 })}</button>` +
-          `</div>`
-        );
-      }).join('');
+    const active = openTabs.get(activeTabKey);
+    const homeBtn = document.getElementById('webViewerHomeBtn');
+    if (homeBtn) {
+      const lbl = active ? (active.liveTitle || active.mount.name || active.mount.id) : '';
+      homeBtn.title = lbl ? `返回应用列表（当前：${lbl}）` : '返回应用列表';
+      homeBtn.setAttribute('aria-label', '返回应用列表');
     }
     const vPop = document.getElementById('webViewerMorePop');
     if (vPop && vPop.classList.contains('on')) vPop.innerHTML = renderViewerMoreHtml();
@@ -457,10 +441,47 @@
       }) +
       `</div>` +
       `</div>`;
+    if (openTabs.size > 1) {
+      html += ui().menuSection('运行中');
+      openTabs.forEach((t) => {
+        const on = t.key === activeTabKey;
+        const label = t.liveTitle || t.mount.name || t.mount.id;
+        const fav = `${embedPrefix(t.nodeId, t.mount.id)}/favicon.ico`;
+        const letter = esc((t.mount.name || t.mount.id || '?').trim().charAt(0).toUpperCase());
+        const [c1, c2] = monoColors(t.mount.id + (t.mount.name || ''));
+        const icoHtml =
+          `<span class="wv-tab-ico">` +
+          `<img src="${esc(fav)}" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">` +
+          `<span style="display:none;width:100%;height:100%;align-items:center;justify-content:center;background:linear-gradient(135deg,${c1},${c2})">${letter}</span>` +
+          `</span>`;
+        const closeHtml = `<span role="button" tabindex="0" class="wv-tab-close" title="关闭标签" aria-label="关闭标签" onclick="event.stopPropagation();BridgeMounts.closeTab('${esc(t.key)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();event.stopPropagation();BridgeMounts.closeTab('${esc(t.key)}');}">${ui().icon('close', { size: 11, strokeWidth: 2.3 })}</span>`;
+        html += ui().menuItem({
+          variant: 'opt',
+          iconHtml: icoHtml,
+          label,
+          active: on,
+          trailingHtml: closeHtml,
+          onclick: `BridgeMounts.closeMenus();BridgeMounts.activateTab('${esc(t.key)}')`,
+        });
+      });
+      html += ui().menuDivider();
+    }
+    html += ui().menuItem({
+      variant: 'more',
+      icon: 'refresh',
+      label: '刷新页面',
+      onclick: "BridgeMounts.closeMenus();BridgeMounts.nav('reload')",
+    });
+    html += ui().menuItem({
+      variant: 'more',
+      icon: isFullscreen ? 'minimize' : 'fullscreen',
+      label: isFullscreen ? '退出全屏' : '全屏专注',
+      onclick: 'BridgeMounts.closeMenus();BridgeMounts.toggleFullscreen()',
+    });
     html += ui().menuItem({
       variant: 'more',
       icon: 'external',
-      label: '新标签直连打开',
+      label: '新标签打开',
       onclick: 'BridgeMounts.closeMenus();BridgeMounts.openExternal()',
     });
     html += ui().menuItem({
@@ -479,14 +500,14 @@
     html += ui().menuItem({
       variant: 'more',
       icon: 'edit',
-      label: '编辑应用配置',
+      label: '编辑配置',
       onclick: 'BridgeMounts.closeMenus();BridgeMounts.editActive()',
     });
     if (openTabs.size > 1) {
       html += ui().menuItem({
         variant: 'more',
         icon: 'close',
-        label: '关闭其他标签',
+        label: '关闭其他',
         onclick: 'BridgeMounts.closeMenus();BridgeMounts.closeOtherTabs()',
       });
     }
@@ -494,7 +515,7 @@
       variant: 'more',
       icon: 'cancelCircle',
       danger: true,
-      label: '关闭当前标签',
+      label: '关闭应用',
       onclick: 'BridgeMounts.closeMenus();BridgeMounts.closeActiveTab()',
     });
     return html;
@@ -504,6 +525,7 @@
     if (ev && ev.stopPropagation) ev.stopPropagation();
     const pop = document.getElementById('webViewerMorePop');
     const btn = document.getElementById('webViewerMoreBtn');
+    const ctrl = document.getElementById('webFloatCtrl');
     if (!pop) return;
     const willOpen = !pop.classList.contains('on');
     if (window.closePopMenus) window.closePopMenus();
@@ -512,8 +534,22 @@
       const h = renderViewerMoreHtml();
       if (!h) return;
       pop.innerHTML = h;
+      pop.style.left = '-9999px';
+      pop.style.top = '-9999px';
       pop.classList.add('on');
       if (btn) btn.classList.add('open');
+      if (ctrl) ctrl.classList.add('menu-open');
+      const pr = pop.getBoundingClientRect();
+      const anchor = (ctrl || btn).getBoundingClientRect();
+      let x = anchor.right - pr.width;
+      let y = anchor.bottom + 6;
+      if (y + pr.height > window.innerHeight - 8 && anchor.top - pr.height - 6 >= 8) {
+        y = anchor.top - pr.height - 6;
+      }
+      x = Math.max(8, Math.min(window.innerWidth - pr.width - 8, x));
+      y = Math.max(8, Math.min(window.innerHeight - pr.height - 8, y));
+      pop.style.left = Math.round(x) + 'px';
+      pop.style.top = Math.round(y) + 'px';
     }
   }
 
@@ -664,7 +700,7 @@
     if (hPop && hPop.classList.contains('on')) hPop.innerHTML = renderHomeMoreHtml();
     if (!loadedOnce) renderGrid();
     try {
-      const j = await fetch('/api/mounts/all').then((r) => r.json());
+      const j = await fetch(force ? '/api/mounts/all?fresh=1' : '/api/mounts/all').then((r) => r.json());
       if (j && j.ok && Array.isArray(j.nodes)) {
         nodesData = j.nodes;
         loadedOnce = true;
@@ -838,12 +874,13 @@
     }
     if (testRes) { testRes.textContent = ''; testRes.className = 'wm-test-res'; }
 
+    const advBox = document.getElementById('wmAdvBox');
     if (mountId) {
       const nid = nodeId || 'local';
       const m = findMount(nid, mountId);
       if (!m) { toast('未找到该应用'); return; }
       editingTarget = { nodeId: nid, mount: m };
-      if (titleEl) titleEl.textContent = `编辑应用 · ${m.name || m.id}`;
+      if (titleEl) titleEl.textContent = `编辑 · ${m.name || m.id}`;
       if (sel) { sel.value = nid; sel.disabled = true; }
       if (urlInp) urlInp.value = m.url || '';
       if (nameInp) nameInp.value = m.name || '';
@@ -852,6 +889,7 @@
       if (sysChk) sysChk.checked = m.useSystemProxy !== false;
       if (extChk) extChk.checked = m.proxyExternal !== false;
       if (tlsChk) tlsChk.checked = m.insecureTls !== false;
+      if (advBox) advBox.open = Boolean(m.group || m.useSystemProxy === false || m.proxyExternal === false || m.insecureTls === false);
     } else {
       editingTarget = null;
       const defNode = (filterNode !== 'all' ? filterNode : (app().getCurNode ? app().getCurNode() : 'local')) || 'local';
@@ -867,6 +905,7 @@
       if (sysChk) sysChk.checked = true;
       if (extChk) extChk.checked = true;
       if (tlsChk) tlsChk.checked = true;
+      if (advBox) advBox.open = false;
     }
 
     if (window.openModal) window.openModal('webMountModal');
@@ -1104,7 +1143,57 @@
     return items;
   }
 
-  function init() {
+  function initFloatCtrlDrag() {
+    const ctrl = document.getElementById('webFloatCtrl');
+    if (!ctrl) return;
+    let suppressedUntil = 0;
+    ctrl.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const startY = e.clientY;
+      const rect = ctrl.getBoundingClientRect();
+      const viewer = ctrl.parentElement;
+      const host = document.getElementById('webFrameHost');
+      const vRect = viewer ? viewer.getBoundingClientRect() : { top: 0, height: window.innerHeight };
+      const startTop = rect.top - vRect.top;
+      let moved = false;
+      const onMove = (me) => {
+        const dy = me.clientY - startY;
+        if (!moved && Math.abs(dy) > 6) {
+          moved = true;
+          ctrl.classList.add('dragging');
+          if (host) host.style.pointerEvents = 'none';
+          closeMenus();
+        }
+        if (moved) {
+          const maxTop = Math.max(10, (vRect.height || window.innerHeight) - rect.height - 10);
+          const nextTop = Math.max(10, Math.min(maxTop, startTop + dy));
+          ctrl.style.top = Math.round(nextTop) + 'px';
+        }
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        if (host) host.style.pointerEvents = '';
+        if (moved) {
+          ctrl.classList.remove('dragging');
+          suppressedUntil = Date.now() + 260;
+        }
+      };
+      window.addEventListener('pointermove', onMove, { passive: true });
+      window.addEventListener('pointerup', onUp, { passive: true });
+      window.addEventListener('pointercancel', onUp, { passive: true });
+    });
+    ctrl.addEventListener('click', (e) => {
+      if (Date.now() < suppressedUntil) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
+  }
+
+  function init(opt = {}) {
+    initFloatCtrlDrag();
     window.addEventListener('message', (e) => {
       const d = e.data;
       if (!d || d.type !== 'ab_proxy_nav') return;
@@ -1127,7 +1216,7 @@
       e.preventDefault();
       openSearch();
     });
-    load(false);
+    if (!(opt && opt.deferLoad)) load(false);
   }
 
   window.BridgeMounts = {

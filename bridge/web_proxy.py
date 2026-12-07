@@ -1736,13 +1736,22 @@ def _write_chunked_body(handler, resp):
     handler.wfile.flush()
 
 
-def _stream_sse_body(handler, resp):
-    while True:
-        chunk = resp.read1(65536)
-        if not chunk:
-            break
-        handler.wfile.write(chunk)
-        handler.wfile.flush()
+def _stream_sse_body(handler, resp, conn=None):
+    sock = getattr(conn, "sock", None) if conn is not None else None
+    if sock is not None:
+        try:
+            sock.settimeout(90.0)
+        except OSError:
+            pass
+    try:
+        while True:
+            chunk = resp.read1(65536)
+            if not chunk:
+                break
+            handler.wfile.write(chunk)
+            handler.wfile.flush()
+    except (TimeoutError, OSError):
+        pass
 
 
 def _handle_local_http_proxy(handler, method, mount, cur_scheme, cur_netloc, path_qs, prefix, cur_base_prefix):
@@ -1918,7 +1927,7 @@ def _handle_local_http_proxy(handler, method, mount, cur_scheme, cur_netloc, pat
             handler.close_connection = True
             handler.end_headers()
             handler.wfile.flush()
-            _stream_sse_body(handler, resp)
+            _stream_sse_body(handler, resp, conn=conn)
             reusable = False
             return
 
@@ -2065,7 +2074,7 @@ def _handle_remote_relay(handler, method, node, remote_subpath, query):
             handler.close_connection = True
             handler.end_headers()
             handler.wfile.flush()
-            _stream_sse_body(handler, resp)
+            _stream_sse_body(handler, resp, conn=conn)
             reusable = False
             return
 

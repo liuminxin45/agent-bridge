@@ -216,7 +216,7 @@ def _make_quota_metric(
     return item
 
 
-def _http_json_request(url, method="GET", headers=None, body_obj=None, timeout=10.0):
+def _http_json_request(url, method="GET", headers=None, body_obj=None, timeout=4.5):
     """Issue JSON HTTP request using dynamic system proxy first, falling back to direct on proxy/net errors."""
     req_headers = dict(headers or {})
     data = None
@@ -312,16 +312,25 @@ def _clear_rate_limit(agent):
         _cooldown_by_agent.pop(agent, None)
 
 
-def _run_cached_singleflight(agent, force, ttl_s, worker_fn):
-    """Run agent quota fetch with TTL cache and single-flight deduplication."""
+def _run_cached_singleflight(agent, force, ttl_s, worker_fn, fast_fallback_fn=None):
+    """Run agent quota fetch with TTL cache, single-flight dedupe, and non-blocking SWR."""
     now_s = time.time()
     is_owner = False
     ev = None
+    stale_payload = None
+    last_good_payload = None
+
     with _state_lock:
-        if not force:
-            cached = _cache_by_agent.get(agent)
-            if cached and (now_s - cached["ts"]) < ttl_s:
-                return copy.deepcopy(cached["payload"])
+        cached = _cache_by_agent.get(agent)
+        if not force and cached and (now_s - cached["ts"]) < ttl_s:
+            return copy.deepcopy(cached["payload"])
+        if cached and cached.get("payload"):
+            stale_payload = copy.deepcopy(cached["payload"])
+        else:
+            lg = _last_good_by_agent.get(agent)
+            if lg:
+                last_good_payload = copy.deepcopy(lg)
+
         inflight = _inflight_events.get(agent)
         if inflight is None:
             ev = threading.Event()
@@ -330,8 +339,51 @@ def _run_cached_singleflight(agent, force, ttl_s, worker_fn):
         else:
             ev = inflight
 
+    def _run_worker():
+        result = None
+        try:
+            result = worker_fn()
+            with _state_lock:
+                _inflight_results[agent] = copy.deepcopy(result)
+                if result.get("ok"):
+                    _cache_by_agent[agent] = {"ts": time.time(), "payload": copy.deepcopy(result)}
+                    if result.get("metrics") or result.get("customEndpoint"):
+                        _last_good_by_agent[agent] = copy.deepcopy(result)
+            return result
+        except Exception as exc:
+            err_res = {"ok": False, "agent": agent, "error": str(exc), "metrics": [], "quota": []}
+            with _state_lock:
+                _inflight_results[agent] = copy.deepcopy(err_res)
+            return err_res
+        finally:
+            with _state_lock:
+                cur_ev = _inflight_events.get(agent)
+                if cur_ev is ev:
+                    _inflight_events.pop(agent, None)
+                ev.set()
+
+    if not force:
+        if is_owner:
+            threading.Thread(target=_run_worker, daemon=True, name=f"quota-{agent}").start()
+        if stale_payload is not None:
+            stale_payload["refreshing"] = True
+            return stale_payload
+        if last_good_payload is not None:
+            last_good_payload["stale"] = True
+            last_good_payload["refreshing"] = True
+            return last_good_payload
+        if callable(fast_fallback_fn):
+            try:
+                fb = fast_fallback_fn()
+                if fb and fb.get("ok"):
+                    fb["refreshing"] = True
+                    return fb
+            except Exception:
+                pass
+        return {"ok": True, "agent": agent, "pending": True, "refreshing": True, "metrics": [], "quota": []}
+
     if not is_owner:
-        ev.wait(timeout=30.0)
+        ev.wait(timeout=12.0)
         with _state_lock:
             res = _inflight_results.get(agent)
             if res is not None:
@@ -341,22 +393,7 @@ def _run_cached_singleflight(agent, force, ttl_s, worker_fn):
                 return copy.deepcopy(cached["payload"])
         return {"ok": False, "agent": agent, "error": "配额查询超时", "metrics": [], "quota": []}
 
-    result = None
-    try:
-        result = worker_fn()
-        with _state_lock:
-            _inflight_results[agent] = copy.deepcopy(result)
-            if result.get("ok"):
-                _cache_by_agent[agent] = {"ts": time.time(), "payload": copy.deepcopy(result)}
-                if result.get("metrics") or result.get("customEndpoint"):
-                    _last_good_by_agent[agent] = copy.deepcopy(result)
-        return copy.deepcopy(result)
-    finally:
-        with _state_lock:
-            cur_ev = _inflight_events.get(agent)
-            if cur_ev is ev:
-                _inflight_events.pop(agent, None)
-            ev.set()
+    return copy.deepcopy(_run_worker())
 
 
 # ---------- Antigravity Helpers ----------
@@ -711,7 +748,7 @@ def _query_agy_cloud_code(access_token, home_dir, user_agent, now_ms):
                 method="POST",
                 headers=headers,
                 body_obj={"metadata": {"ideType": "ANTIGRAVITY"}},
-                timeout=10.0,
+                timeout=4.5,
             )
             if st == 401:
                 return {"unauthorized": True}
@@ -743,7 +780,7 @@ def _query_agy_cloud_code(access_token, home_dir, user_agent, now_ms):
             method="POST",
             headers=headers,
             body_obj=req_body,
-            timeout=10.0,
+            timeout=4.5,
         )
         if st == 401:
             return {"unauthorized": True}
@@ -769,7 +806,7 @@ def _query_agy_cloud_code(access_token, home_dir, user_agent, now_ms):
             method="POST",
             headers=headers,
             body_obj=req_body,
-            timeout=10.0,
+            timeout=4.5,
         )
         if st == 401:
             return {"unauthorized": True}
@@ -809,7 +846,7 @@ def _query_agy_cloud_code(access_token, home_dir, user_agent, now_ms):
             method="POST",
             headers=headers,
             body_obj=req_body,
-            timeout=10.0,
+            timeout=4.5,
         )
         if st == 401:
             return {"unauthorized": True}
@@ -836,7 +873,7 @@ def _query_agy_cloud_code(access_token, home_dir, user_agent, now_ms):
                 "User-Agent": user_agent,
                 "Accept": "application/json",
             },
-            timeout=10.0,
+            timeout=4.5,
         )
         if st == 401:
             return {"unauthorized": True}
@@ -1197,6 +1234,42 @@ def _read_latest_codex_jsonl_rate_limits(codex_home, max_files=15):
     return latest
 
 
+def _read_codex_jsonl_fallback(codex_home, reason_note=""):
+    """Read local Codex session JSONL files and normalize quota metrics without blocking subprocesses."""
+    snap = _read_latest_codex_jsonl_rate_limits(codex_home)
+    if not snap:
+        return None
+    plan_raw = str(snap.get("plan_type") or "").strip()
+    plan_lbl = format_codex_plan_label(plan_raw)
+    pw, sw, cr = snap.get("primary"), snap.get("secondary"), snap.get("credits") or {}
+    now_ms = _now_ms()
+    metrics = sort_quota_metrics(
+        _build_codex_metrics_from_windows([("primary", pw), ("secondary", sw)], now_ms=now_ms)
+    )
+    if not metrics:
+        return None
+    legacy_fb = [{
+        "id": "codex",
+        "name": "codex",
+        "plan": plan_raw or None,
+        "primary": _legacy_win_from_raw(pw, now_ms),
+        "secondary": _legacy_win_from_raw(sw, now_ms),
+        "credits": cr.get("balance") if cr.get("has_credits") else None,
+        "unlimited": bool(cr.get("unlimited")),
+    }]
+    return {
+        "ok": True,
+        "agent": "codex",
+        "planLabel": plan_lbl,
+        "metrics": metrics,
+        "quota": legacy_fb,
+        "stale": True,
+        "source": "jsonl",
+        "note": reason_note or "本地会话缓存",
+        "fetchedAt": now_ms,
+    }
+
+
 def fetch_codex_quota(*, codex_home=None, app_server_quota_fn=None, force=False):
     """Fetch Codex quota via wham/usage HTTP fast path, falling back to app-server and local JSONL."""
     base_codex = codex_home or os.path.join(os.path.expanduser("~"), ".codex")
@@ -1228,36 +1301,7 @@ def fetch_codex_quota(*, codex_home=None, app_server_quota_fn=None, force=False)
                 except Exception:
                     pass
 
-            snap = _read_latest_codex_jsonl_rate_limits(base_codex)
-            if snap:
-                plan_raw = str(snap.get("plan_type") or "").strip()
-                plan_lbl = format_codex_plan_label(plan_raw)
-                pw, sw, cr = snap.get("primary"), snap.get("secondary"), snap.get("credits") or {}
-                metrics = sort_quota_metrics(
-                    _build_codex_metrics_from_windows([("primary", pw), ("secondary", sw)], now_ms=_now_ms())
-                )
-                legacy_fb = [{
-                    "id": "codex",
-                    "name": "codex",
-                    "plan": plan_raw or None,
-                    "primary": _legacy_win_from_raw(pw, _now_ms()),
-                    "secondary": _legacy_win_from_raw(sw, _now_ms()),
-                    "credits": cr.get("balance") if cr.get("has_credits") else None,
-                    "unlimited": bool(cr.get("unlimited")),
-                }]
-                if metrics:
-                    return {
-                        "ok": True,
-                        "agent": "codex",
-                        "planLabel": plan_lbl,
-                        "metrics": metrics,
-                        "quota": legacy_fb,
-                        "stale": True,
-                        "source": "jsonl",
-                        "note": reason_note or "本地会话缓存",
-                        "fetchedAt": _now_ms(),
-                    }
-            return None
+            return _read_codex_jsonl_fallback(base_codex, reason_note=reason_note)
 
         cd_until = _check_cooldown("codex", now_s)
         if cd_until:
@@ -1278,7 +1322,7 @@ def fetch_codex_quota(*, codex_home=None, app_server_quota_fn=None, force=False)
             if account_id:
                 headers["ChatGPT-Account-Id"] = account_id
             try:
-                st, hdrs, raw = _http_json_request(CODEX_WHAM_USAGE_URL, method="GET", headers=headers, timeout=8.0)
+                st, hdrs, raw = _http_json_request(CODEX_WHAM_USAGE_URL, method="GET", headers=headers, timeout=4.5)
                 if st == 429:
                     _record_rate_limit("codex", hdrs, time.time())
                     lg = _fallback_from_last_good("codex", "接口限流冷却中（显示上次缓存）")
@@ -1313,4 +1357,10 @@ def fetch_codex_quota(*, codex_home=None, app_server_quota_fn=None, force=False)
             return {"ok": False, "agent": "codex", "error": "未检测到 Codex 登录或凭据", "metrics": [], "quota": []}
         return _fallback_from_last_good("codex", "联网刷新失败，显示上次缓存", "无法获取 Codex 额度")
 
-    return _run_cached_singleflight("codex", force=bool(force), ttl_s=_QUOTA_CACHE_TTL_S, worker_fn=_work)
+    return _run_cached_singleflight(
+        "codex",
+        force=bool(force),
+        ttl_s=_QUOTA_CACHE_TTL_S,
+        worker_fn=_work,
+        fast_fallback_fn=lambda: _read_codex_jsonl_fallback(base_codex, "本地会话缓存"),
+    )

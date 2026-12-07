@@ -1,8 +1,10 @@
 (function () {
   'use strict';
 
+  const IS_EMBEDDED_FRAME = (function () { try { return window.self !== window.top; } catch (e) { return true; } })();
+
   // ---------- 0. Service Worker ----------
-  if ('serviceWorker' in navigator) {
+  if ('serviceWorker' in navigator && !IS_EMBEDDED_FRAME && !location.pathname.startsWith('/p/') && !location.pathname.startsWith('/n/')) {
     navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
       .then((reg) => { reg.update().catch(() => {}); })
       .catch(() => {});
@@ -267,6 +269,7 @@
   const modelCatalogStore = new Map(); // `${nodeId}|${tab}` -> modelsResp
   const quotaStore = new Map(); // `${nodeId}|${tab}` -> { agent, nodeId, planLabel, metrics, note, fetchedAt }
   const quotaAutoTsByKey = new Map(); // `${nodeId}|${tab}` -> last auto fetch ts
+  const quotaPendingRetryAt = new Map(); // `${nodeId}|${tab}` -> last SWR retry ts
   const listInflightMap = new Map(); // `${storeKey}|fast|live` -> { abortCtl, promise }
 
   let nodeEpoch = 0;
@@ -400,22 +403,34 @@
   let rttEma = 0;
   let netFails = 0;
   let weakNetUntil = 0;
+  function isRttSamplePath(path, targetUrl, fetchOpt) {
+    const m = ((fetchOpt && fetchOpt.method) || 'GET').toUpperCase();
+    if (m !== 'GET') return false;
+    if (targetUrl.startsWith('/api/n/')) return false;
+    if (/\/(quota|mounts\/all|client\/launch|fs\/|transcript\/|admin\/update|send|create|stop|goal)/.test(path)) return false;
+    return true;
+  }
   async function api(path, opt = {}) {
     const t0 = performance.now();
     const { nodeId, ...fetchOpt } = opt || {};
     const targetUrl = nodeId ? nodeApiPath(nodeId, path) : nodePath(path);
+    const sampleRtt = isRttSamplePath(path, targetUrl, fetchOpt);
     try {
       const r = await fetch(targetUrl, fetchOpt);
       const j = await r.json();
       const dt = performance.now() - t0;
-      rttEma = rttEma ? (dt > rttEma ? rttEma * 0.4 + dt * 0.6 : rttEma * 0.88 + dt * 0.12) : dt;
-      if (dt >= 500) weakNetUntil = Math.max(weakNetUntil, Date.now() + 12000);
+      if (sampleRtt) {
+        rttEma = rttEma ? (dt > rttEma ? rttEma * 0.35 + dt * 0.65 : rttEma * 0.85 + dt * 0.15) : dt;
+        if (dt >= 1800 && rttEma > 1200) weakNetUntil = Math.max(weakNetUntil, Date.now() + 8000);
+        else if (dt < 350) weakNetUntil = 0;
+      }
       netFails = 0;
       return j;
     } catch (e) {
-      if (!(e && e.name === 'AbortError')) {
+      const isRemote = targetUrl.startsWith('/api/n/');
+      if (!(e && e.name === 'AbortError') && !isRemote && (navigator.onLine === false || e instanceof TypeError)) {
         netFails++;
-        weakNetUntil = Math.max(weakNetUntil, Date.now() + 12000);
+        weakNetUntil = Math.max(weakNetUntil, Date.now() + 8000);
       }
       throw e;
     }
@@ -444,7 +459,7 @@
   function isWeakNetwork() {
     const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
     const slowConn = Boolean(conn && (conn.saveData || /^(slow-)?2g|3g$/i.test(conn.effectiveType || '')));
-    return Boolean(rttEma > 450 || netFails > 0 || Date.now() < weakNetUntil || slowConn);
+    return Boolean(navigator.onLine === false || rttEma > 1200 || netFails >= 2 || Date.now() < weakNetUntil || slowConn);
   }
   function sessionSyncStamp(s) {
     if (!s) return '';
@@ -488,11 +503,14 @@
   function pollDelay() {
     let mult = rttEma < 400 ? 1 : (rttEma < 1200 ? 2 : 3);
     if (netFails > 0) mult = Math.max(mult, Math.min(4, 1 + netFails));
+    let delay;
     if (hasActiveChat() && isSessionRunningState(curLive) && !sseSource) {
-      return 2000 * Math.min(2, mult);
+      delay = 2000 * Math.min(2, mult);
+    } else {
+      const base = (!hasActiveChat() && hasRunningInTab(curTab)) ? 2500 : 4000;
+      delay = base * mult;
     }
-    const base = (!hasActiveChat() && hasRunningInTab(curTab)) ? 2500 : 4000;
-    return base * mult;
+    return IS_EMBEDDED_FRAME ? delay * 2 : delay;
   }
 
   // ---------- 4. Theme & Internal UI Registry ----------
@@ -2895,6 +2913,11 @@
         if (sc && sc.clientHeight) lastScrollerHeight = sc.clientHeight;
       });
     }
+    if (webMode) {
+      closeSse({ silent: true });
+    } else if (prevView === 'web' && cur && isSessionRunningState(curLive) && !sseSource) {
+      syncSseStream();
+    }
     renderGoal();
     updateStopAndLiveUI();
     updateModeTogglePill();
@@ -3078,6 +3101,7 @@
   }
 
   function getPreloadAllowance() {
+    if (IS_EMBEDDED_FRAME || webMode) return { allowed: false, waitMs: 0 };
     if (curNode !== 'local') {
       const nodeObj = Array.isArray(nodeList) ? nodeList.find((n) => n.id === curNode) : null;
       if (isWeakNetwork() || (nodeObj && nodeObj.quality === 'poor')) {
@@ -3751,7 +3775,7 @@
 
   function syncSseStream() {
     if (sseHandOffPending) return;
-    if (!cur || !apiBase().stream || curLive !== 'running') { closeSse(); return; }
+    if (webMode || !cur || !apiBase().stream || curLive !== 'running') { closeSse({ silent: true }); return; }
     if (sseSource && sseCid === cur) return;
     if (sseFails >= 2) return; // Fallback smoothly to delta polling
     closeSse({ silent: true });
@@ -4330,6 +4354,7 @@
   window.openWebMounts = function (nodeId = '', mountId = '') {
     const wasWeb = webMode;
     webMode = true;
+    closeSse({ silent: true });
     if (wsDrawerOpen) toggleWsDrawer(false);
     closePopMenus();
     syncLayoutState();
@@ -5227,7 +5252,7 @@
       let j = null, lastErr = null;
       for (let attempt = 1; attempt <= 2; attempt++) {
         const ctl = new AbortController();
-        const to = setTimeout(() => ctl.abort(), 25000);
+        const to = setTimeout(() => ctl.abort(), 45000);
         try {
           j = await api(apiBase().send, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -5238,7 +5263,9 @@
         } catch (e) {
           clearTimeout(to);
           lastErr = e;
-          if (attempt < 2) toast((e && e.name === 'AbortError') ? '响应较慢，正在重试发送…' : '网络不稳，重试发送中…');
+          if (e && e.name === 'AbortError') break;
+          if (attempt < 2 && navigator.onLine !== false) toast('请求重试中…');
+          else break;
         }
       }
       if (lastErr) throw lastErr;
@@ -5288,15 +5315,47 @@
         toast('发送失败：' + errTxt);
       }
     } catch (e) {
-      if (window.BridgeIDB) {
-        const q = await BridgeIDB.getOutbox();
-        q.push({ mid, cid: sendCur, text, attachments: attIds, url: nodePath(apiBase().send), ts: Date.now() });
-        await BridgeIDB.saveOutbox(q);
-        await syncOutboxUI();
+      if (e && e.name === 'AbortError') {
+        pend.done = true;
+        pend.ts = Date.now();
+        if (cur === sendCur) renderMsgs();
+        toast('会话启动较慢，后台正在处理…');
+        setTimeout(() => {
+          if (cur === sendCur) loadConv(sendCur, { silent: true });
+          loadList({ silent: true, force: true });
+        }, 2000);
+      } else {
+        let trulyOffline = (navigator.onLine === false);
+        if (!trulyOffline && (e instanceof TypeError)) {
+          try {
+            const pCtl = new AbortController();
+            const pTo = setTimeout(() => pCtl.abort(), 2000);
+            const pr = await fetch('/api/admin/status', { cache: 'no-store', signal: pCtl.signal });
+            clearTimeout(pTo);
+            trulyOffline = !pr.ok;
+          } catch (_) {
+            trulyOffline = true;
+          }
+        }
+        if (trulyOffline) {
+          if (window.BridgeIDB) {
+            const q = await BridgeIDB.getOutbox();
+            q.push({ mid, cid: sendCur, text, attachments: attIds, url: nodePath(apiBase().send), ts: Date.now() });
+            await BridgeIDB.saveOutbox(q);
+            await syncOutboxUI();
+          }
+          pend.queued = true;
+          if (cur === sendCur) renderMsgs();
+          toast('网络连接中断，已写入待发队列');
+        } else {
+          dropPend();
+          ta.value = rawUserText; pendingAtts = atts; pendingContexts = ctxs; autoGrow(ta); renderAttPreview(); saveDraft();
+          curSendErr = { error: (e && e.message) || '服务响应异常' };
+          renderInteractiveHost();
+          scrollToBottom(true);
+          toast('发送失败：服务响应异常');
+        }
       }
-      pend.queued = true;
-      if (cur === sendCur) renderMsgs();
-      toast('离线/极弱网：已写入待发队列，联网后自动送达');
     } finally {
       sending = false; btn.disabled = false; syncComposerActionBtn();
     }
@@ -5645,7 +5704,7 @@
     syncAgentTabStates();
   }
 
-  async function loadQuota(force = false, targetTab = null) {
+  async function loadQuota(force = false, targetTab = null, opt = {}) {
     if (targetTab == null) {
       return loadAllVisibleQuotas(force);
     }
@@ -5660,7 +5719,7 @@
     const epochSnap = nodeEpoch;
     const key = quotaStoreKey(nodeSnap, tabSnap);
     const cachedQ = quotaStore.get(key);
-    if (cachedQ && !force && (Date.now() - cachedQ.fetchedAt) < 60000) {
+    if (cachedQ && !force && !(opt && opt.bypassClientCache) && (Date.now() - cachedQ.fetchedAt) < 60000) {
       renderTabQuotaRing(tabSnap, nodeSnap);
       return;
     }
@@ -5679,6 +5738,24 @@
         return;
       }
       const norm = normalizeQuotaPayload(tabSnap, j, nodeSnap);
+      if (j.pending || j.refreshing) {
+        if (norm && norm.metrics.length) {
+          quotaStore.set(key, norm);
+          renderTabQuotaRing(tabSnap, nodeSnap);
+          syncAgentTabStates();
+        } else if (!quotaStore.has(key)) {
+          renderTabQuotaRing(tabSnap, nodeSnap);
+        }
+        if (Date.now() - (quotaPendingRetryAt.get(key) || 0) > 8000) {
+          quotaPendingRetryAt.set(key, Date.now());
+          setTimeout(() => {
+            if (epochSnap === nodeEpoch && nodeSnap === curNode) {
+              loadQuota(false, tabSnap, { bypassClientCache: true });
+            }
+          }, 3200);
+        }
+        return;
+      }
       if (!norm || !norm.metrics.length) {
         quotaStore.delete(key);
         renderTabQuotaRing(tabSnap, nodeSnap);
@@ -6175,6 +6252,7 @@
     focusComposerWith: (txt) => insertIntoComposer(txt),
     onPlanApproved: () => { curSessionMode = curTab === 'workbuddy' ? 'craft' : 'default'; updateModeTogglePill(); },
     pushModalState: (modalName) => pushNavState(location.hash || buildHash(curTab, cur, curNode), modalName, false),
+    isWeakNetwork: () => isWeakNetwork(),
   };
 
   // ---------- 18. Polling & DOM Events Boot ----------
@@ -6600,7 +6678,7 @@
     if (window.BridgeWebhooks) BridgeWebhooks.init();
     if (window.BridgeUpdater) BridgeUpdater.init();
     if (window.BridgeMounts) {
-      BridgeMounts.init();
+      BridgeMounts.init({ deferLoad: IS_EMBEDDED_FRAME && !init.web });
       if (init.web) BridgeMounts.open(init.node || '', init.mountId || '', false);
     }
 

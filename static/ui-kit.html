@@ -24,8 +24,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=6.0">
-  <link rel="stylesheet" href="/static/app/theme.css?v=6.0">
+  <link rel="stylesheet" href="/static/app/ui.css?v=6.1">
+  <link rel="stylesheet" href="/static/app/theme.css?v=6.1">
   <style>
     html, body {
       height: auto;
@@ -464,6 +464,13 @@
       </div>
       <div class="uk-panel">
         <div class="uk-row" id="ukOverlayTriggers"></div>
+        <div style="margin-top:12px">
+          <div class="uk-panel-title"><span>无顶栏应用视图悬浮胶囊</span><code>.web-float-ctrl (28px 纯 SVG 双键 · 纵向可拖拽)</code></div>
+          <div style="position:relative;height:52px;border-radius:12px;background:var(--curtain-bg);border:1px solid var(--line-subtle);display:flex;align-items:center;padding:0 12px;color:rgba(227,227,227,0.72);font-size:var(--text-sm)">
+            <span>全屏沉浸挂载网页区域</span>
+            <div class="web-float-ctrl" id="ukWebFloatDemo" style="top:9px;right:10px;opacity:1"></div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -520,8 +527,8 @@
 
   <div id="toast" class="toast"></div>
 
-  <script src="/static/app/ui.js?v=6.0"></script>
-  <script src="/static/app/cards.js?v=6.0"></script>
+  <script src="/static/app/ui.js?v=6.1"></script>
+  <script src="/static/app/cards.js?v=6.1"></script>
   <script>
     (function () {
       'use strict';
@@ -798,6 +805,9 @@
         UI.button({ label: '打开 Bottom Sheet 示例', onclick: "ABUI.sheet.open('ukSheet')" }) +
         UI.button({ label: '触发 Toast 通知', onclick: "ABUI.toast('ABUI.toast() 统一轻提示示例')" }) +
         `<button type="button" class="icon-btn" title="将鼠标悬停于此处查看 Google M3 Plain Tooltip">${UI.icon('info', { size: 15 })}</button>`;
+      document.getElementById('ukWebFloatDemo').innerHTML =
+        UI.iconButton({ size: 'sm', icon: 'grid', iconSize: 15, title: '返回应用列表', onclick: "ABUI.toast('返回应用列表')" }) +
+        UI.iconButton({ size: 'sm', icon: 'moreH', iconSize: 15, title: '更多操作', onclick: "ABUI.toast('打开运行标签与网页菜单')" });
 
       // Section 10: Bubbleless Chat, Scrollable Thought Disclosure, Context Chips & Center FAB
       const demoStepRows = Array.from({ length: 10 }, (_, idx) =>
