@@ -152,3 +152,17 @@ AI 完成回复、页面刷新、重开软件重进会话或守护进程重启�
    - 队列条目完整保存 `rawText`、`contexts` 与 `attMetas`（附件元数据），队列托盘在 `.qt-body` 中展示 2 行自适应正文与 `@文件`/附件微徽章（`.qt-meta-pill`），原地编辑使用多行 `<textarea id="qtEditInp">` 并通过焦点锁保护防止后台 `queue_updated` 打断键入；点击 `undo`（「撤回编辑」）通过 `POST /api/queue` `action: 'recall'` 无损还原原始正文、上下文芯片与附件。
    - `TurnQueueManager` 提供原子 `restore_front()`、`set_paused()` 与 `transfer_session()`（支持草稿 ID 晋升真实会话 ID 后无缝继承排队与暂停态）；`/api/queue` 执行 `steer` 或派遣下一步若遇 RPC/子进程失败，强制回滚至队首确保零丢指令。
    - **Codex 早期停止护栏与连续回合 SSE 无缝交接**：当 Codex 会话尚未收到 `turn/started`（`turn_id == ""`）即收到停止指令时，`codex_stop` 返回 `method: "bridge-deferred"` 并标记 `interrupt_on_turn_started = True` + 5 秒进程看门狗兜底，严禁另起进程触发 `thread-writer-locks` 冲突；服务端连续消化队列下一条指令时发送 `{"type": "turn_handoff"}` 保持同一条 SSE 连接不中断。
+
+---
+
+## 12. 精确执行步数统计、切出重进零截断及 5 分钟活跃扫光契约
+
+1. **精确计量「一次思考 / 一次工具执行 = +1 步」**：
+   - Antigravity ACP（`_agy_handle_session_update`）、Codex CLI/App Server（`_codex_record_notification_step`）与 WorkBuddy（`wb_api.py`）对流式连续 `thought` / `reasoning` chunk 赋予单段稳定 `step.id`，仅在同一思维块首次开启时计为 `+1` 步，严禁将流式 token 分片误算为多步导致步数虚高。
+   - Antigravity `transcript.jsonl` 解析（`read_transcript_bundle`）取消 `and not is_final` 限制，保留全部 `PLANNER_RESPONSE` 中的真实思考步骤；Codex 解析（`_items_from_sqlite` / `_items_from_rollout`）即使在加密无摘要 `reasoning`（`summary: []`）或 `subAgentActivity` / `imageView` / `contextCompaction` / `sleep` 场景下亦精确记步并按稳定 `id` 与内存实时步骤去重融合。
+2. **消除 `20 / 40 / 60` 截断与切出重进步数回退**：
+   - 将前后端单轮保留上限统一提升至 `MAX_TURN_STEPS_KEEP = 500` 并透传未截断整数字段 `liveStepCount`、`stepCount` 与 `turnCommittedStepCount`，彻底根除 40 步切回首页重进跌回 20 步的问题；SSE 每收到 `step` / `snapshot` 即同步更新前端 `hotTranscript` 缓存，切回首页秒级重进时零延迟呈现最新精准步数。
+   - `dedupeSseAgainstMessages()` 区分 `desktop` 与 `bridge` 数据源，采用 `committedById` + `stepCount` 准确对齐跨消息边界的实时步骤数。
+3. **「真实状态 + 5 分钟活跃窗口」扫光反馈闭环**：
+   - 统一 `ACTIVE_EXEC_WINDOW_S = 300`（`ACTIVE_SHIMMER_WINDOW_MS = 300000`）：Antigravity 检查 `transcript.jsonl` 与 `transcript_full.jsonl` 最新修改时间及尾部是否存在未完工具调用（优先校验 `tool_calls` 而非被中期 `content` 误判 idle），Codex 检查 rollout 尾部是否出现 `task_complete` / `turn_aborted` / `error`（结束即 0 秒灭灯，运行中命令行/深思最长维持 5 分钟窗口），WorkBuddy 同步过滤超 5 分钟僵尸 `inProgress` 状态。
+   - 运行中且距最近思考、输出或指令执行活动 `<= 5 分钟` 时，思考/执行条带平滑保持 `.steps-wrap.is-live`（0 步阶段挂载 `.is-placeholder` 原地占位），`reconcileStepsWrap` 原地协调文案与样式避免 `innerHTML` 重建打断扫光节奏；会话结束或静默超过 5 分钟即自动移除 `.is-live`。

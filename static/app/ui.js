@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '6.6';
+  const VERSION = '6.7';
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
@@ -403,17 +403,24 @@
     const summary = String(o.summary || '');
     const latest = String(o.latest || '');
     const rowsHtml = String(o.rowsHtml || '');
-    const openCls = o.open ? ' open' : '';
-    const clickAttr = o.onclick ? ` onclick="${esc(o.onclick)}"` : '';
+    const isLive = Boolean(o.live);
+    const collapsible = o.collapsible !== false;
+    const openCls = (collapsible && o.open) ? ' open' : '';
+    const liveCls = isLive ? ' is-live' : '';
+    const phCls = collapsible ? '' : ' is-placeholder';
+    const clickAttr = (collapsible && o.onclick) ? ` onclick="${esc(o.onclick)}"` : '';
+    const tabAttr = collapsible ? '' : ' tabindex="-1"';
     const latestHtml = latest ? `<span class="steps-latest">· ${esc(latest)}</span>` : '';
+    const chevHtml = collapsible ? `<span class="st-chev">${icon('chevDown', { size: 12, strokeWidth: 2.3 })}</span>` : '';
+    const listHtml = collapsible ? `<div class="steps-list">${rowsHtml}</div>` : '';
     return (
-      `<div class="steps-wrap${openCls}">` +
-      `<button type="button" class="steps-toggle"${clickAttr}>` +
+      `<div class="steps-wrap${openCls}${liveCls}${phCls}">` +
+      `<button type="button" class="steps-toggle"${tabAttr}${clickAttr}>` +
       `<span class="steps-summary">${icon('thought', { size: 13 })}<span>${esc(summary)}</span></span>` +
       `${latestHtml}` +
-      `<span class="st-chev">${icon('chevDown', { size: 12, strokeWidth: 2.3 })}</span>` +
+      `${chevHtml}` +
       `</button>` +
-      `<div class="steps-list">${rowsHtml}</div>` +
+      `${listHtml}` +
       `</div>`
     );
   }

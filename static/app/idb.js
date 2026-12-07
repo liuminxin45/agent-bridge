@@ -115,6 +115,8 @@
         lastMsgTs: Number(payload.lastMsgTs || 0),
         syncStamp: payload.syncStamp || '',
         liveSteps: payload.liveSteps || [],
+        liveStepCount: Number(payload.liveStepCount || 0),
+        turnCommittedStepCount: Number(payload.turnCommittedStepCount || 0),
         livePlanSteps: payload.livePlanSteps || [],
         lastTurnPlanSteps: payload.lastTurnPlanSteps || [],
         lastTurnPlanExplanation: payload.lastTurnPlanExplanation || '',

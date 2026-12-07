@@ -107,10 +107,22 @@ def _native_threads():
     return items
 
 
+def _wb_stale_running(state, upd_ms):
+    if state != 'inProgress':
+        return state
+    try:
+        u = int(upd_ms or 0)
+    except Exception:
+        u = 0
+    if u > 0 and (int(time.time() * 1000) - u) > 300000:
+        return 'idle'
+    return state
+
+
 def _summary(info):
     cwd = (info.get('space') or {}).get('cwd', '')
     upd = int(info.get('updatedAt') or 0)
-    state = info.get('state', '')
+    state = _wb_stale_running(info.get('state', ''), upd)
     return {'id': info.get('id', ''), 'title': info.get('title') or '新会话', 'cwd': cwd,
             'project_id': project_key(cwd) if cwd else None,
             'lm': info.get('updatedAt'), 'live': state,
@@ -157,11 +169,33 @@ def transcript(tid, limit=100, full=False):
         if state == 'completed':
             reply, _ = capture_files(tid, reply)
         steps = []
-        for b in (turn.get('assistantMessage') or {}).get('content', []):
-            if b.get('type') == 'tool':
+        for idx_b, b in enumerate((turn.get('assistantMessage') or {}).get('content', [])):
+            if not isinstance(b, dict):
+                continue
+            b_typ = str(b.get('type') or '')
+            if b_typ in ('thinking', 'reasoning', 'thought'):
+                th_txt = str(b.get('thinking') or b.get('text') or b.get('summary') or '').replace('\n', ' ').strip()
+                steps.append({
+                    'id': str(b.get('id') or f'wb_th_{ts}_{idx_b}'),
+                    'kind': 'thought',
+                    'name': '思考',
+                    'summary': th_txt[:140],
+                    'ts': ts,
+                })
+            elif b_typ == 'tool':
                 name = b.get('name') or b.get('toolName') or 'tool'
                 summary = b.get('summary') or b.get('title') or str(b.get('input') or '')[:120]
-                steps.append({'kind': 'tool', 'name': str(name), 'summary': str(summary), 'ts': ts})
+                steps.append({
+                    'id': str(b.get('id') or b.get('toolCallId') or f'wb_tc_{ts}_{idx_b}'),
+                    'kind': 'tool',
+                    'name': str(name),
+                    'summary': str(summary),
+                    'ts': ts,
+                })
+        if not any(s.get('kind') == 'thought' for s in steps):
+            turn_th = str(turn.get('thinking') or turn.get('reasoning') or '').replace('\n', ' ').strip()
+            if turn_th:
+                steps.insert(0, {'id': f'wb_th_{ts}_turn', 'kind': 'thought', 'name': '思考', 'summary': turn_th[:140], 'ts': ts})
         if reply:
             msg = {'role': 'assistant', 'text': reply if full else reply, 'ts': ts,
                    'phase': 'final_answer', 'status': state}
@@ -170,6 +204,7 @@ def transcript(tid, limit=100, full=False):
                 msg['planReview'] = {'plan': pm.group(1).strip(), 'ts': ts}
             if steps:
                 msg['steps'] = steps
+                msg['stepCount'] = len(steps)
             msgs.append(msg)
         elif state == 'inProgress' and steps:
             live_steps = steps
@@ -192,7 +227,7 @@ def transcript(tid, limit=100, full=False):
     mode = (cfg.get('mode') if isinstance(cfg, dict) else None) or ''
     thought_level = (cfg.get('thoughtLevel') if isinstance(cfg, dict) else None) or ''
     upd = int(info.get('updatedAt') or 0)
-    state = info.get('state', '')
+    state = _wb_stale_running(info.get('state', ''), upd)
     return {'ok': True, 'title': info.get('title', ''), 'ws': ws_cwd,
             'project': proj_name, 'live': state, 'model': model,
             'lastMsgTs': upd,
@@ -200,6 +235,7 @@ def transcript(tid, limit=100, full=False):
             'progressSig': f"wb:{state}:{upd}",
             'mode': mode, 'thoughtLevel': thought_level,
             'messages': msgs[-limit:], 'liveSteps': live_steps,
+            'liveStepCount': len(live_steps),
             'history_ready': bool(native.get('historyReady') or native.get('historyKnownEmpty')),
             'pending': bool(result.get('pending'))}
 
@@ -379,6 +415,9 @@ def is_running(tid):
             return False
         res = client().call('conversationGet', [tid], timeout=8) or {}
         info = res.get('info') or {}
+        upd = int(info.get('updatedAt') or 0)
+        if upd > 0 and (int(time.time() * 1000) - upd) > 300000:
+            return False
         if STATES.get(info.get('state')) == 'inProgress':
             return True
         rows = (res.get('history') or {}).get('requests', []) or []

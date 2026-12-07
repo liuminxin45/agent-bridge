@@ -130,7 +130,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 ### 4.8 Messages, Steps Disclosure, Context Chips & Center Scroll FAB
 - **消息流呈现**：取消全部消息的 `.m-meta` 角色时间头；用户消息为无边框 Tonal 胶囊（`--user-bg`）；AI 回复彻底无气泡化（透明背景、无边框、无投影、`padding: 2px 0`），且**禁止对 AI 回复做 `展开全文` 自动截断折叠**；代码块仅在超过 `48` 行时折叠且不显示冗余行数统计。
 - **底部动作与 `xxx ago`**：由 **`ABUI.msgFooter({ ts, agoText, showCopy, showQuote, statusHtml, onCopy, onQuote })`** 构建，通过 **`ABUI.formatAgo(ts)`**（`<45s -> just now`、`Xm ago`、`Xh ago`、`Xd ago`、`Xmo ago`、`Xy ago`）在引用按钮紧右侧展示相对时间（每 `30s` 自动原地刷新）。
-- **无边框思考/执行折叠器**：由 **`ABUI.stepsDisclosure({ summary, latest, rowsHtml, open, onclick })`** 构建。`.steps-toggle` 与 `.dd-trigger` 同源（无边框、透明底、轻量 hover 高亮，摘要简短如 `已执行 N 步`），默认收起；`.steps-list` 内置 `max-height: 196px; overflow-y: auto` 有界滚动容器，避免长推理列表撑爆对话流。
+- **无边框思考/执行折叠器与活跃扫光反馈**：由 **`ABUI.stepsDisclosure({ summary, latest, rowsHtml, open, live, collapsible, onclick })`** 构建。`.steps-toggle` 与 `.dd-trigger` 同源（无边框、透明底、摘要精确为 `已执行 N 步`），默认收起；`.steps-list` 内置 `max-height: 196px; overflow-y: auto` 有界滚动容器。当处于活跃执行窗口内（`live: true`）时挂载 `.steps-wrap.is-live`（0 步占位态加 `.is-placeholder` 显示 `正在思考…`/`正在输出…`），通过 `--steps-shimmer-bg`、105° 柔和光斑扫描 `@keyframes abStepsBarSweep`（`2.3s`）与文字微亮度渐变展现轻柔活跃扫光（遵守 `prefers-reduced-motion: reduce`）；更新步数与切换活跃态时必须由 `reconcileStepsWrap` 原地变更 DOM 与 class，严禁破坏性重建触发扫光闪断。
 - **附件式上下文引用芯片**：引用消息、引用代码块、工作区 `@文件` 引用与「修改计划」统一通过 `BridgeApp.addComposerContextChip(...)` 渲染 **`ABUI.contextChip({ idx, kind, title, meta, preview, tooltip, onRemove })`** 至 `#attPreview`，**绝不将全文塞入或覆盖 `#inp` 输入框**。
 - **居中回到底部按钮**：`.scroll-bottom-btn` 固定居中（`left: 50%; transform: translateX(-50%)`）、紧凑 `28px × 28px` 圆形配 `14px` `chevDown` 图标（移动端与桌面端一致）。
 
@@ -157,7 +157,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 ## 6. 工程落地与发版检查清单
 
 1. **组件复用原则**：新增或修改 UI 时，优先扩展并调用 [`static/app/ui.css`](../static/app/ui.css) 与 [`static/app/ui.js`](../static/app/ui.js) 中的 `ABUI.*`，**严禁** 在业务 JS 中散落手写重复 SVG 字符串或绕过 `--menu-item-gap` 使用 `display: block` 菜单容器；新增通用组件须同步补充至 [`static/ui-kit.html`](../static/ui-kit.html) 与本文档。交互层渲染约束须同时遵守 [`INTERACTION_SPEC.md`](INTERACTION_SPEC.md)。
-2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`6.6`**）：
+2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`6.7`**）：
    - [`index.html`](../index.html)（`ui.css`、`theme.css`、品牌图标及 `idb/ui/cards/webhooks/mounts/updater/main.js`）
    - [`static/sw.js`](../static/sw.js)（`CACHE_NAME = 'agent-bridge-shell-vX.Y'` 与 `PRECACHE_URLS`）
    - [`static/app/ui.js`](../static/app/ui.js)（`VERSION = 'X.Y'`）

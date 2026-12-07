@@ -222,7 +222,7 @@ def _is_agent_busy(agent, sid):
     if ag == "agy":
         return _agy_is_running(sid) or _agy_is_externally_running(sid)
     if ag == "codex":
-        return _codex_is_running(sid) or bool(_codex_active_turn(sid))
+        return _codex_is_running(sid) or _codex_is_externally_running(sid) or bool(_codex_active_turn(sid))
     if ag == "workbuddy":
         try:
             import wb_api
@@ -1390,6 +1390,9 @@ _draft_redirects = {}  # draft_id -> (real_id, ts)
 _agy_models_lock = threading.Lock()
 _agy_models_cache = {"ts": 0.0, "val": None}
 
+MAX_TURN_STEPS_KEEP = 500
+ACTIVE_EXEC_WINDOW_S = 300
+
 _agy_stream_lock = threading.Lock()
 _agy_stream_subs = {}   # cid -> set[queue.Queue]
 _agy_live_state = {}    # cid -> {"text": str, "steps": list, "ts": int}
@@ -1516,9 +1519,10 @@ def _turn_mark_interrupted(agent, sid, reason, wal_rec=None, started_ms=0, user_
         if wal_rec.get("text"):
             entry["partialText"] = str(wal_rec["text"])[-60000:]
         if wal_rec.get("steps"):
-            entry["partialSteps"] = list(wal_rec["steps"])[-40:]
+            entry["partialSteps"] = list(wal_rec["steps"])[-MAX_TURN_STEPS_KEEP:]
+            entry["partialStepCount"] = len(wal_rec["steps"])
         if wal_rec.get("planSteps"):
-            entry["partialPlanSteps"] = list(wal_rec["planSteps"])[-40:]
+            entry["partialPlanSteps"] = list(wal_rec["planSteps"])[-MAX_TURN_STEPS_KEEP:]
         if wal_rec.get("planReview"):
             entry["partialPlanReview"] = wal_rec["planReview"]
     with _turn_persist_lock:
@@ -1584,9 +1588,10 @@ def _turn_recover_interrupted_on_startup():
                 if wal_rec.get("text"):
                     entry["partialText"] = str(wal_rec["text"])[-60000:]
                 if wal_rec.get("steps"):
-                    entry["partialSteps"] = list(wal_rec["steps"])[-40:]
+                    entry["partialSteps"] = list(wal_rec["steps"])[-MAX_TURN_STEPS_KEEP:]
+                    entry["partialStepCount"] = len(wal_rec["steps"])
                 if wal_rec.get("planSteps"):
-                    entry["partialPlanSteps"] = list(wal_rec["planSteps"])[-40:]
+                    entry["partialPlanSteps"] = list(wal_rec["planSteps"])[-MAX_TURN_STEPS_KEEP:]
                 if wal_rec.get("planReview"):
                     entry["partialPlanReview"] = wal_rec["planReview"]
             _wal.clear(agent, sid)
@@ -1610,9 +1615,10 @@ def _turn_recover_interrupted_on_startup():
             if wal_rec.get("text"):
                 entry["partialText"] = str(wal_rec["text"])[-60000:]
             if wal_rec.get("steps"):
-                entry["partialSteps"] = list(wal_rec["steps"])[-40:]
+                entry["partialSteps"] = list(wal_rec["steps"])[-MAX_TURN_STEPS_KEEP:]
+                entry["partialStepCount"] = len(wal_rec["steps"])
             if wal_rec.get("planSteps"):
-                entry["partialPlanSteps"] = list(wal_rec["planSteps"])[-40:]
+                entry["partialPlanSteps"] = list(wal_rec["planSteps"])[-MAX_TURN_STEPS_KEEP:]
             if wal_rec.get("planReview"):
                 entry["partialPlanReview"] = wal_rec["planReview"]
             _wal.clear(agent, sid)
@@ -2122,7 +2128,11 @@ def _agy_handle_session_update(cid, params):
         txt = _agy_extract_update_text(upd)
         if txt:
             with _agy_stream_lock:
-                st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "seq": 0})
+                st = _agy_live_state.setdefault(cid, {
+                    "text": "", "steps": [], "planSteps": [], "planReview": None,
+                    "ts": now_ms, "seq": 0, "step_seq": 0, "step_count": 0, "thought_open": False, "last_anon_tc_id": "",
+                })
+                st["thought_open"] = False
                 if st.get("msg_boundary"):
                     if st["text"] and not st["text"].endswith("\n") and not txt.startswith("\n"):
                         txt = "\n\n" + txt
@@ -2136,19 +2146,36 @@ def _agy_handle_session_update(cid, params):
     elif kind in ("agent_thought_chunk", "agentThoughtChunk"):
         txt = _agy_extract_update_text(upd)
         if txt:
-            step = {"kind": "thought", "name": "思考", "summary": txt.replace("\n", " ")[:140], "ts": now_ms}
             with _agy_stream_lock:
-                st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "seq": 0})
-                if st["steps"] and st["steps"][-1].get("kind") == "thought":
+                st = _agy_live_state.setdefault(cid, {
+                    "text": "", "steps": [], "planSteps": [], "planReview": None,
+                    "ts": now_ms, "seq": 0, "step_seq": 0, "step_count": 0, "thought_open": False, "last_anon_tc_id": "",
+                })
+                if st.get("thought_open") and st["steps"] and st["steps"][-1].get("kind") == "thought":
                     st["steps"][-1]["summary"] = (st["steps"][-1]["summary"] + txt.replace("\n", " "))[:160]
                     st["steps"][-1]["ts"] = now_ms
+                    emitted_step = dict(st["steps"][-1])
                 else:
-                    st["steps"].append(step)
+                    st["step_seq"] = int(st.get("step_seq") or 0) + 1
+                    st["step_count"] = max(int(st.get("step_count") or 0), len(st["steps"])) + 1
+                    emitted_step = {
+                        "id": f"agy_th_{st['step_seq']}",
+                        "kind": "thought",
+                        "name": "思考",
+                        "summary": txt.replace("\n", " ")[:140],
+                        "ts": now_ms,
+                    }
+                    st["steps"].append(emitted_step)
+                    if len(st["steps"]) > MAX_TURN_STEPS_KEEP:
+                        st["steps"] = st["steps"][-MAX_TURN_STEPS_KEEP:]
+                    st["thought_open"] = True
+                    emitted_step = dict(emitted_step)
+                step_cnt = max(int(st.get("step_count") or 0), len(st["steps"]))
                 st["ts"] = now_ms
                 st["seq"] = int(st.get("seq") or 0) + 1
                 snap_text, snap_steps, snap_plan, snap_rev = st["text"], list(st["steps"]), list(st.get("planSteps") or []), st.get("planReview")
             _wal.update("agy", cid, text=snap_text, steps=snap_steps, plan_steps=snap_plan, plan_review=snap_rev)
-            _agy_stream_emit(cid, {"type": "step", "step": step, "ts": now_ms})
+            _agy_stream_emit(cid, {"type": "step", "step": emitted_step, "stepCount": step_cnt, "ts": now_ms})
     elif kind in ("plan", "plan_update", "planUpdate"):
         raw_steps = upd.get("entries") or upd.get("steps") or []
         plan_steps = normalize_agy_steps({"steps": raw_steps})
@@ -2201,35 +2228,74 @@ def _agy_handle_session_update(cid, params):
                 _emit_bus_event("session.interaction.question", subject=f"agy:{cid}", agent="agy", sessionId=cid,
                                 interactionId=rec["interactionId"], question=qs[0].get("question", ""))
 
-        step_kind = "cmd" if ("exec" in ck or "bash" in ck or "cmd" in ck or "command" in low_title) else (
-            "file" if ("edit" in ck or "write" in ck or "read" in ck or "file" in low_title) else "tool"
-        )
-        step = {"id": tc_id, "kind": step_kind, "name": title[:80], "summary": status or title, "ts": now_ms}
+        if isinstance(raw_in, dict) and raw_in:
+            summ = _agy_summarize_tool_call({"name": title, "args": raw_in})
+            step_kind = summ["kind"]
+            step_name = summ["name"]
+            rich_sum = summ["summary"]
+        else:
+            step_kind = "cmd" if ("exec" in ck or "bash" in ck or "cmd" in ck or "command" in low_title) else (
+                "file" if ("edit" in ck or "write" in ck or "read" in ck or "file" in low_title) else "tool"
+            )
+            step_name = title[:60]
+            rich_sum = ""
+        clean_status = "" if status.strip().lower() in ("", "pending", "in_progress", "completed", "success", "running", "ok") else status.strip()[:160]
         is_non_plan_tool = not any(k in low_title for k in ("exit_plan_mode", "enter_plan_mode", "ask_question"))
         auto_resolved_pr = None
         with _agy_stream_lock:
-            st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "seq": 0})
+            st = _agy_live_state.setdefault(cid, {
+                "text": "", "steps": [], "planSteps": [], "planReview": None,
+                "ts": now_ms, "seq": 0, "step_seq": 0, "step_count": 0, "thought_open": False, "last_anon_tc_id": "",
+            })
+            st["thought_open"] = False
             if kind in ("tool_call", "toolCall") and st.get("text"):
                 st["msg_boundary"] = True
             if is_non_plan_tool and isinstance(st.get("planReview"), dict) and not st["planReview"].get("approved"):
                 st["planReview"] = {**st["planReview"], "status": "resolved", "approved": True}
                 auto_resolved_pr = dict(st["planReview"])
             if tc_id:
-                idx = next((i for i, x in enumerate(st["steps"]) if x.get("id") == tc_id), -1)
-                if idx >= 0:
-                    st["steps"][idx].update({k: v for k, v in step.items() if v})
-                else:
-                    st["steps"].append(step)
+                step_id = f"tc_{tc_id}"
+            elif kind in ("tool_call", "toolCall"):
+                st["step_seq"] = int(st.get("step_seq") or 0) + 1
+                step_id = f"agy_tc_{st['step_seq']}"
+                st["last_anon_tc_id"] = step_id
             else:
-                st["steps"].append(step)
-            st["steps"] = st["steps"][-40:]
+                step_id = st.get("last_anon_tc_id") or ""
+                if not step_id:
+                    st["step_seq"] = int(st.get("step_seq") or 0) + 1
+                    step_id = f"agy_tc_{st['step_seq']}"
+                    st["last_anon_tc_id"] = step_id
+            idx = next((i for i, x in enumerate(st["steps"]) if x.get("id") == step_id), -1)
+            if idx >= 0:
+                existing_st = st["steps"][idx]
+                if step_name and step_name != "tool":
+                    existing_st["name"] = step_name
+                if step_kind and (existing_st.get("kind") in ("", "tool") or step_kind != "tool"):
+                    existing_st["kind"] = step_kind
+                if rich_sum:
+                    existing_st["summary"] = rich_sum
+                elif clean_status:
+                    existing_st["summary"] = clean_status
+                elif not existing_st.get("summary") and title != "tool":
+                    existing_st["summary"] = title[:160]
+                existing_st["ts"] = now_ms
+                emitted_step = dict(existing_st)
+            else:
+                init_sum = rich_sum or clean_status or ("" if title == "tool" else title[:160])
+                new_step = {"id": step_id, "kind": step_kind, "name": step_name or "tool", "summary": init_sum, "ts": now_ms}
+                st["step_count"] = max(int(st.get("step_count") or 0), len(st["steps"])) + 1
+                st["steps"].append(new_step)
+                if len(st["steps"]) > MAX_TURN_STEPS_KEEP:
+                    st["steps"] = st["steps"][-MAX_TURN_STEPS_KEEP:]
+                emitted_step = dict(new_step)
+            step_cnt = max(int(st.get("step_count") or 0), len(st["steps"]))
             st["ts"] = now_ms
             st["seq"] = int(st.get("seq") or 0) + 1
             snap_text, snap_steps = st["text"], list(st["steps"])
         _wal.update("agy", cid, text=snap_text, steps=snap_steps, plan_review=auto_resolved_pr)
         if auto_resolved_pr:
             _agy_stream_emit(cid, {"type": "plan_review", "planReview": auto_resolved_pr, "ts": now_ms})
-        _agy_stream_emit(cid, {"type": "step", "step": step, "ts": now_ms})
+        _agy_stream_emit(cid, {"type": "step", "step": emitted_step, "stepCount": step_cnt, "ts": now_ms})
 
 
 def _agy_cid_lock(cid):
@@ -2291,20 +2357,27 @@ def _agy_inspect_turn_tail(cid):
         if typ in ("SYSTEM_MESSAGE", "CHECKPOINT"):
             continue
         if typ == "PLANNER_RESPONSE":
-            if (o.get("content") or "").strip():
-                return {"complete": True, "last_type": "PLANNER_RESPONSE_TEXT", "last_ts": ts}
             tcs = o.get("tool_calls") or []
+            has_interactive = False
             for tc in tcs:
                 if not isinstance(tc, dict):
                     continue
                 tn = str(tc.get("name") or "").lower()
                 if tn in ("ask_question", "exit_plan_mode"):
-                    return {"complete": True, "last_type": "PLANNER_RESPONSE_INTERACTIVE", "last_ts": ts}
+                    has_interactive = True
+                    break
                 if tn in ("write_file", "edit_file"):
                     targs = _parse_json_maybe(tc.get("args"))
                     art_meta = _parse_json_maybe(targs.get("ArtifactMetadata"))
                     if isinstance(art_meta, dict) and art_meta.get("RequestFeedback") is True:
-                        return {"complete": True, "last_type": "PLANNER_RESPONSE_INTERACTIVE", "last_ts": ts}
+                        has_interactive = True
+                        break
+            if tcs:
+                if has_interactive:
+                    return {"complete": True, "last_type": "PLANNER_RESPONSE_INTERACTIVE", "last_ts": ts}
+                return {"complete": False, "last_type": "PLANNER_RESPONSE_TOOL_ONLY", "last_ts": ts}
+            if (o.get("content") or "").strip():
+                return {"complete": True, "last_type": "PLANNER_RESPONSE_TEXT", "last_ts": ts}
             return {"complete": False, "last_type": "PLANNER_RESPONSE_TOOL_ONLY", "last_ts": ts}
         if typ in ("USER_INPUT", "GENERIC", "ERROR_MESSAGE"):
             if typ == "USER_INPUT" and src != "USER_EXPLICIT":
@@ -2354,19 +2427,30 @@ def _agy_recent_acp_error(stderr_lines=None, since_ms=0):
     return ""
 
 
-def _agy_transcript_tail_running(cid, max_age_s=180):
+def _agy_transcript_tail_running(cid, max_age_s=ACTIVE_EXEC_WINDOW_S):
     """通过 transcript.jsonl 尾部快速识别桌面端（或外部 CLI）是否正在进行尚未完成的一轮对话。"""
     tp = _agy_transcript_path(cid)
     if not tp:
         return False
-    try:
-        st = os.stat(tp)
-    except OSError:
+    full_p = os.path.join(os.path.dirname(tp), "transcript_full.jsonl")
+    st = None
+    max_mtime = 0.0
+    max_size = 0
+    for idx_f, fp_cand in enumerate((tp, full_p)):
+        try:
+            f_st = os.stat(fp_cand)
+            if idx_f == 0:
+                st = f_st
+            max_mtime = max(max_mtime, float(f_st.st_mtime))
+            max_size = max(max_size, int(f_st.st_size))
+        except OSError:
+            pass
+    if st is None:
         return False
-    age = time.time() - st.st_mtime
+    age = time.time() - max_mtime
     if age < -5 or age > max_age_s or st.st_size <= 0:
         return False
-    if _turn_interrupted_info("agy", cid, int(st.st_mtime * 1000)):
+    if _turn_interrupted_info("agy", cid, int(max_mtime * 1000)):
         return False
     try:
         read_bytes = min(int(st.st_size), 65536)
@@ -2392,10 +2476,24 @@ def _agy_transcript_tail_running(cid, max_age_s=180):
         if typ in ("SYSTEM_MESSAGE", "CHECKPOINT"):
             continue
         if typ == "PLANNER_RESPONSE":
-            if (o.get("content") or "").strip():
-                return False
             tcs = o.get("tool_calls") or []
-            if any(str((tc or {}).get("name") or "").lower() in ("ask_question", "exit_plan_mode") for tc in tcs if isinstance(tc, dict)):
+            if tcs:
+                has_interactive = False
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    tn = str(tc.get("name") or "").lower()
+                    if tn in ("ask_question", "exit_plan_mode"):
+                        has_interactive = True
+                        break
+                    if tn in ("write_file", "edit_file"):
+                        targs = _parse_json_maybe(tc.get("args"))
+                        art_meta = _parse_json_maybe(targs.get("ArtifactMetadata"))
+                        if isinstance(art_meta, dict) and art_meta.get("RequestFeedback") is True:
+                            has_interactive = True
+                            break
+                return not has_interactive
+            if (o.get("content") or "").strip():
                 return False
             return True
         if typ == "USER_INPUT" and src == "USER_EXPLICIT":
@@ -2708,21 +2806,30 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
             return False, err_detail
         auto_resume_count += 1
         now_ms = int(time.time() * 1000)
-        retry_step = {
-            "kind": "error",
-            "name": f"上游接口/进程瞬态中断，自动续接 ({auto_resume_count}/2)",
-            "summary": str(err_detail or "")[:140],
-            "ts": now_ms,
-        }
         with _agy_stream_lock:
-            st_r = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "seq": 0})
+            st_r = _agy_live_state.setdefault(cid, {
+                "text": "", "steps": [], "planSteps": [], "planReview": None,
+                "ts": now_ms, "seq": 0, "step_seq": 0, "step_count": 0, "thought_open": False, "last_anon_tc_id": "",
+            })
+            st_r["thought_open"] = False
+            st_r["step_seq"] = int(st_r.get("step_seq") or 0) + 1
+            retry_step = {
+                "id": f"agy_retry_{auto_resume_count}_{st_r['step_seq']}",
+                "kind": "error",
+                "name": f"上游接口/进程瞬态中断，自动续接 ({auto_resume_count}/2)",
+                "summary": str(err_detail or "")[:140],
+                "ts": now_ms,
+            }
+            st_r["step_count"] = max(int(st_r.get("step_count") or 0), len(st_r["steps"])) + 1
             st_r["steps"].append(retry_step)
-            st_r["steps"] = st_r["steps"][-40:]
+            if len(st_r["steps"]) > MAX_TURN_STEPS_KEEP:
+                st_r["steps"] = st_r["steps"][-MAX_TURN_STEPS_KEEP:]
+            retry_step_cnt = max(int(st_r.get("step_count") or 0), len(st_r["steps"]))
             st_r["ts"] = now_ms
             st_r["seq"] = int(st_r.get("seq") or 0) + 1
             snap_txt, snap_st, snap_ps, snap_pr = st_r["text"], list(st_r["steps"]), list(st_r.get("planSteps") or []), st_r.get("planReview")
         _wal.update("agy", cid, text=snap_txt, steps=snap_st, plan_steps=snap_ps, plan_review=snap_pr)
-        _agy_stream_emit(cid, {"type": "step", "step": retry_step, "ts": now_ms})
+        _agy_stream_emit(cid, {"type": "step", "step": retry_step, "stepCount": retry_step_cnt, "ts": now_ms})
         try:
             audit("agy_acp_auto_resume", id=cid, attempt=auto_resume_count, respawn=bool(need_respawn), reason=str(err_detail)[:200])
         except Exception:
@@ -2833,7 +2940,11 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
         leg_started_ms = turn_started_ms
         auto_resume_count = 0
         with _agy_stream_lock:
-            _agy_live_state[cid] = {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": turn_started_ms, "turnTs": turn_started_ms, "seq": 0}
+            _agy_live_state[cid] = {
+                "text": "", "steps": [], "planSteps": [], "planReview": None,
+                "ts": turn_started_ms, "turnTs": turn_started_ms, "seq": 0,
+                "step_seq": 0, "step_count": 0, "thought_open": False, "last_anon_tc_id": "",
+            }
         _wal.clear("agy", cid)
         _turn_clear_interrupted("agy", cid)
         try:
@@ -3128,7 +3239,11 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
         accepted_ev = threading.Event()
         turn_start_ms = int(time.time() * 1000)
         with _agy_stream_lock:
-            _agy_live_state[target_cid] = {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": turn_start_ms, "turnTs": turn_start_ms, "seq": 0}
+            _agy_live_state[target_cid] = {
+                "text": "", "steps": [], "planSteps": [], "planReview": None,
+                "ts": turn_start_ms, "turnTs": turn_start_ms, "seq": 0,
+                "step_seq": 0, "step_count": 0, "thought_open": False, "last_anon_tc_id": "",
+            }
         _wal.update("agy", target_cid, text="", steps=[], plan_steps=[], force=True)
         with _agy_turns_lock:
             _agy_active_turns[target_cid] = state
@@ -3728,7 +3843,7 @@ def _agy_progress_info(cid, summary_dict=None, kids=None, last_msg_ts=0, tp=None
         live = _agy_live_state.get(cid) or {}
         live_ts = int(live.get("ts") or 0)
         live_seq = int(live.get("seq") or 0)
-        live_steps_n = len(live.get("steps") or ())
+        live_steps_n = max(int(live.get("step_count") or 0), len(live.get("steps") or ()))
         live_text_len = len(live.get("text") or "")
 
     file_mtime_ms = 0
@@ -4069,7 +4184,7 @@ def _agy_single_session_meta(cid):
         prog_ts, prog_sig = _agy_progress_info(cid, summary, kids, lm_ts)
         bridge_run = _agy_is_running(cid)
         inter_chk = None if bridge_run else _turn_interrupted_info("agy", cid, prog_ts)
-        db_ext_run = ("RUNNING" in st) or bool(nfi)
+        db_ext_run = (("RUNNING" in st) or bool(nfi)) and ((int(time.time() * 1000) - prog_ts) <= ACTIVE_EXEC_WINDOW_S * 1000)
         ext_run = (not bridge_run) and (db_ext_run or (not inter_chk and _agy_transcript_tail_running(cid)))
         live_source = "bridge" if bridge_run else ("desktop" if ext_run else "")
         if bridge_run or ext_run:
@@ -4223,7 +4338,7 @@ def _collect_uncached(visible_only=True, archived_only=False):
             tp_ver_ts = int(_turn_plans_ver("agy", cid)[1] or 0)
             prog_ts = max(file_mtime_ms, _iso_ms(sum_lm), int(lm_ts or 0), tp_ver_ts)
             prog_sig = f"agy:{steps}:{sub_steps}:{file_size}:0:0:0:{tp_ver_ts}"
-            if (int(time.time() * 1000) - file_mtime_ms) < 300000:
+            if (int(time.time() * 1000) - file_mtime_ms) < ACTIVE_EXEC_WINDOW_S * 1000:
                 tail_ext_run = _agy_transcript_tail_running(cid)
         else:
             tp = _agy_transcript_path(cid)
@@ -4233,7 +4348,13 @@ def _collect_uncached(visible_only=True, archived_only=False):
                 tp_stat = None
             lm_ts = _agy_last_msg_ts(cid, tp=tp, st_obj=tp_stat)
             prog_ts, prog_sig = _agy_progress_info(cid, d, kids, lm_ts, tp=tp, tp_stat=tp_stat)
-            if not killed and tp_stat is not None and (time.time() - tp_stat.st_mtime) < 180:
+            freshest_mtime = float(tp_stat.st_mtime) if tp_stat is not None else 0.0
+            try:
+                full_st = os.stat(os.path.join(os.path.dirname(tp), "transcript_full.jsonl"))
+                freshest_mtime = max(freshest_mtime, float(full_st.st_mtime))
+            except OSError:
+                pass
+            if not killed and freshest_mtime > 0 and (time.time() - freshest_mtime) < ACTIVE_EXEC_WINDOW_S:
                 tail_ext_run = _agy_transcript_tail_running(cid)
             if not is_active and not tail_ext_run:
                 f_mt, f_sz = 0, 0
@@ -4253,7 +4374,7 @@ def _collect_uncached(visible_only=True, archived_only=False):
 
         bridge_run = _agy_is_running(cid)
         inter_chk = None if bridge_run else _turn_interrupted_info("agy", cid, prog_ts)
-        db_ext_run = ("RUNNING" in st) or bool(nfi)
+        db_ext_run = (("RUNNING" in st) or bool(nfi)) and ((int(time.time() * 1000) - prog_ts) <= ACTIVE_EXEC_WINDOW_S * 1000)
         ext_run = (not bridge_run) and (db_ext_run or (not inter_chk and tail_ext_run))
         live_source = "bridge" if bridge_run else ("desktop" if ext_run else "")
         if bridge_run or ext_run:
@@ -4500,6 +4621,8 @@ def read_transcript_bundle(cid, limit=100, full=False):
                         "messages": copy.deepcopy(all_msgs[-limit:]),
                         "allMessages": all_msgs,
                         "liveSteps": copy.deepcopy(hit["liveSteps"]),
+                        "liveStepCount": int(hit.get("liveStepCount") if hit.get("liveStepCount") is not None else len(hit["liveSteps"])),
+                        "turnCommittedStepCount": int(hit.get("turnCommittedStepCount") or 0),
                         "livePlanSteps": copy.deepcopy(hit["livePlanSteps"]),
                         "lastTurnPlanSteps": copy.deepcopy(hit.get("lastTurnPlanSteps") or []),
                         "lastTurnPlanExplanation": str(hit.get("lastTurnPlanExplanation") or ""),
@@ -4507,6 +4630,7 @@ def read_transcript_bundle(cid, limit=100, full=False):
                     }
     out = []
     pending_steps = []
+    pending_step_count = 0
     turn_plan_steps = []
     turn_plan_expl = ""
     turn_start_out_idx = 0
@@ -4567,7 +4691,7 @@ def read_transcript_bundle(cid, limit=100, full=False):
         return {**rec, "ts": pp["ts"]}
 
     def _flush_pending_card(answered, model_name=""):
-        nonlocal pending_q, pending_plan, pending_steps
+        nonlocal pending_q, pending_plan, pending_steps, pending_step_count
         if not pending_q and not pending_plan:
             return
         card_ts = (pending_plan or pending_q)["ts"]
@@ -4581,7 +4705,9 @@ def read_transcript_bundle(cid, limit=100, full=False):
         }
         if pending_steps:
             msg["steps"] = list(pending_steps)
+            msg["stepCount"] = int(pending_step_count or len(pending_steps))
             pending_steps = []
+            pending_step_count = 0
         if pending_q:
             msg["questionCard"] = _materialize_q(pending_q, answered)
             pending_q = None
@@ -4681,15 +4807,25 @@ def read_transcript_bundle(cid, limit=100, full=False):
                     if typ == "ERROR_MESSAGE":
                         err_txt = str(o.get("error") or content or "").strip()
                         if err_txt:
-                            pending_steps.append({"kind": "error", "name": "网络/接口重试", "summary": err_txt.replace("\n", " ")[:140], "ts": ts})
-                            if len(pending_steps) > 60:
-                                pending_steps = pending_steps[-60:]
+                            pending_steps.append({"id": f"err_{idx_line}", "kind": "error", "name": "网络/接口重试", "summary": err_txt.replace("\n", " ")[:140], "ts": ts})
+                            pending_step_count += 1
+                            if len(pending_steps) > MAX_TURN_STEPS_KEEP:
+                                pending_steps = pending_steps[-MAX_TURN_STEPS_KEEP:]
                         continue
 
                     if typ == "PLANNER_RESPONSE":
                         th = (o.get("thinking") or "").strip()
-                        if th and not is_final:
-                            pending_steps.append({"kind": "thought", "name": "思考", "summary": th.replace("\n", " ")[:140], "ts": ts})
+                        has_th = bool(th or ("thinking" in (o.get("truncated_fields") or ())))
+                        s_idx_key = o.get("step_index") if o.get("step_index") is not None else idx_line
+                        if has_th:
+                            pending_steps.append({
+                                "id": f"th_{s_idx_key}_{idx_line}",
+                                "kind": "thought",
+                                "name": "思考",
+                                "summary": th.replace("\n", " ")[:140] if th else "",
+                                "ts": ts,
+                            })
+                            pending_step_count += 1
                         tool_calls_list = o.get("tool_calls") or []
                         trunc_fields = o.get("truncated_fields") or ()
                         if (
@@ -4700,15 +4836,17 @@ def read_transcript_bundle(cid, limit=100, full=False):
                             fo = _read_full_line_obj(idx_line, o.get("created_at") or "", o.get("step_index"))
                             if fo and isinstance(fo.get("tool_calls"), list):
                                 tool_calls_list = fo["tool_calls"]
-                        for tc in tool_calls_list:
+                        for tc_i, tc in enumerate(tool_calls_list):
                             if not isinstance(tc, dict):
                                 continue
                             raw_args = tc.get("args")
                             targs = raw_args if isinstance(raw_args, dict) else _parse_json_maybe(raw_args)
                             tc_norm = tc if isinstance(raw_args, dict) else dict(tc, args=targs)
                             st = _agy_summarize_tool_call(tc_norm)
+                            st["id"] = str(tc.get("id") or f"tc_{s_idx_key}_{tc_i}")
                             st["ts"] = ts
                             pending_steps.append(st)
+                            pending_step_count += 1
                             tname = str(tc.get("name") or "").lower()
                             if pending_plan and tname not in ("exit_plan_mode", "enter_plan_mode", "ask_question"):
                                 pending_plan["auto_executed"] = True
@@ -4731,8 +4869,8 @@ def read_transcript_bundle(cid, limit=100, full=False):
                                     ptxt = str(targs.get("Content") or "").strip()
                                     if ptxt:
                                         pending_plan = {"id": f"agy_p_{cid}_{ts or idx_line}", "plan": ptxt, "ts": ts, "auto_executed": False}
-                        if len(pending_steps) > 60:
-                            pending_steps = pending_steps[-60:]
+                        if len(pending_steps) > MAX_TURN_STEPS_KEEP:
+                            pending_steps = pending_steps[-MAX_TURN_STEPS_KEEP:]
 
                     if not (is_user or is_final or is_bridge):
                         continue
@@ -4771,6 +4909,7 @@ def read_transcript_bundle(cid, limit=100, full=False):
                         cur_turn_user_ts = ts
                         content = clean_u
                         pending_steps = []
+                        pending_step_count = 0
 
                     if not content:
                         continue
@@ -4787,7 +4926,9 @@ def read_transcript_bundle(cid, limit=100, full=False):
                     if is_final:
                         if pending_steps:
                             msg["steps"] = list(pending_steps)
+                            msg["stepCount"] = int(pending_step_count or len(pending_steps))
                             pending_steps = []
+                            pending_step_count = 0
                         if pending_q:
                             msg["questionCard"] = _materialize_q(pending_q, False)
                             pending_q = None
@@ -4848,8 +4989,13 @@ def read_transcript_bundle(cid, limit=100, full=False):
         inter = _turn_interrupted_info("agy", cid, prog_ts)
         if inter and inter.get("partialPlanSteps") and not turn_plan_steps and int(inter.get("interrupted_ms") or 0) >= last_turn_user_ts:
             turn_plan_steps = list(inter["partialPlanSteps"])
-        if inter and (inter.get("partialText") or inter.get("partialSteps") or (inter.get("partialPlanSteps") and not any(m.get("role") == "model" for m in out[turn_start_out_idx:]))):
+        if inter and (inter.get("partialText") or inter.get("partialSteps") or pending_steps or (inter.get("partialPlanSteps") and not any(m.get("role") == "model" for m in out[turn_start_out_idx:]))):
             p_text = str(inter.get("partialText") or "").strip()
+            p_steps = list(inter.get("partialSteps") or [])
+            p_step_cnt = int(inter.get("partialStepCount") or len(p_steps))
+            if len(pending_steps) > len(p_steps):
+                p_steps = list(pending_steps)
+                p_step_cnt = int(pending_step_count or len(pending_steps))
             last_model_txt = next((m.get("text") or "" for m in reversed(out) if m.get("role") == "model"), "")
             has_turn_model = any(m.get("role") == "model" for m in out[turn_start_out_idx:])
             if (p_text and p_text[:120] not in last_model_txt) or (not p_text and not has_turn_model):
@@ -4860,7 +5006,8 @@ def read_transcript_bundle(cid, limit=100, full=False):
                     "ts": int(inter.get("interrupted_ms") or 0),
                     "model": "",
                     "text": p_text,
-                    "steps": list(inter.get("partialSteps") or []),
+                    "steps": p_steps,
+                    "stepCount": p_step_cnt,
                     "interruptedPartial": True,
                 })
         _finalize_turn_plan(next_user_ts=0, capture_orphan=True)
@@ -4888,10 +5035,20 @@ def read_transcript_bundle(cid, limit=100, full=False):
     indexed = _with_idx(out)
     _ix_mgr().sync_static_active("agy", cid, active_static_ids)
     pending_ix = _ix_mgr().list_pending(session_id=cid, agent="agy")
+    last_u_for_cnt = next((i for i in range(len(indexed) - 1, -1, -1) if indexed[i].get("role") == "user"), -1)
+    turn_committed_steps = sum(
+        int(m.get("stepCount") or len(m.get("steps") or ()))
+        for m in indexed[last_u_for_cnt + 1:]
+        if m.get("role") == "model"
+    )
+    eff_live_steps = list(pending_steps)
+    eff_live_step_cnt = int(pending_step_count or len(eff_live_steps))
     result = {
         "messages": indexed[-limit:],
         "allMessages": indexed,
-        "liveSteps": pending_steps[-20:],
+        "liveSteps": eff_live_steps,
+        "liveStepCount": eff_live_step_cnt,
+        "turnCommittedStepCount": turn_committed_steps,
         "livePlanSteps": live_plan_steps_out,
         "lastTurnPlanSteps": orphan_last_plan_steps,
         "lastTurnPlanExplanation": orphan_last_plan_expl,
@@ -4904,6 +5061,8 @@ def read_transcript_bundle(cid, limit=100, full=False):
             _AGY_BUNDLE_CACHE[cache_key] = {
                 "allMessages": copy.deepcopy(indexed),
                 "liveSteps": copy.deepcopy(result["liveSteps"]),
+                "liveStepCount": eff_live_step_cnt,
+                "turnCommittedStepCount": turn_committed_steps,
                 "livePlanSteps": copy.deepcopy(result["livePlanSteps"]),
                 "lastTurnPlanSteps": copy.deepcopy(result["lastTurnPlanSteps"]),
                 "lastTurnPlanExplanation": result["lastTurnPlanExplanation"],
@@ -4975,6 +5134,79 @@ def codex_collect(visible_only=True, archived_only=False):
     return v
 
 
+def _codex_rollout_tail_running(rp, max_age_s=ACTIVE_EXEC_WINDOW_S):
+    """通过 Codex rollout JSONL 尾部事件判断外部 Codex CLI/App 是否正在主动执行回合。"""
+    if not rp:
+        return False
+    try:
+        st = os.stat(rp)
+    except OSError:
+        return False
+    if st.st_size <= 0:
+        return False
+    age = time.time() - st.st_mtime
+    if age < -5 or age > max_age_s:
+        return False
+    try:
+        read_bytes = min(int(st.st_size), 32768)
+        with open(rp, "rb") as f:
+            if st.st_size > read_bytes:
+                f.seek(st.st_size - read_bytes)
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    lines = chunk.splitlines()
+    if st.st_size > read_bytes and lines:
+        lines = lines[1:]
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            o = json.loads(raw)
+        except Exception:
+            continue
+        typ = str(o.get("type") or "")
+        p = o.get("payload") if isinstance(o.get("payload"), dict) else {}
+        ptyp = str(p.get("type") or "")
+        prole = str(p.get("role") or "")
+        if typ == "event_msg" and ptyp in ("task_complete", "turn_aborted", "shutdown", "error"):
+            return False
+        if typ == "event_msg" and ptyp in ("task_started", "item_started", "exec_command_begin", "agent_reasoning"):
+            return True
+        if typ == "response_item" and (
+            ptyp in ("reasoning", "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output", "agent_message")
+            or (ptyp == "message" and prole in ("user", "assistant"))
+        ):
+            return True
+    return False
+
+
+def _codex_is_externally_running(tid):
+    """判断 Codex 会话是否正在桌面端或外部 CLI 运行中。"""
+    if _codex_is_running(tid):
+        return False
+    if not os.path.exists(CODEX_STATE):
+        return False
+    s, h = codex_conn()
+    try:
+        r = s.execute("select rollout_path, updated_at_ms, updated_at from threads where id=?", (tid,)).fetchone()
+        if not r:
+            return False
+        rp = _norm_path(r["rollout_path"])
+        if rp and _codex_rollout_tail_running(rp, max_age_s=ACTIVE_EXEC_WINDOW_S):
+            return True
+        trow = h.execute("select status from thread_turns where thread_id=? order by rollout_ordinal desc limit 1", (tid,)).fetchone()
+        st = trow["status"] if trow else ""
+        upd = int(r["updated_at_ms"] or (r["updated_at"] or 0) * 1000)
+        return bool((not rp or not os.path.exists(rp)) and st == "inProgress" and upd and (int(time.time() * 1000) - upd) <= ACTIVE_EXEC_WINDOW_S * 1000)
+    except Exception:
+        return False
+    finally:
+        s.close()
+        h.close()
+
+
 def _codex_single_session_meta(tid, t_row, s_conn, h_conn):
     """单点查询 Codex 会话元数据与进度签名，避免 codex_transcript 触发全量扫描与击穿列表缓存。"""
     c = _COLLECT_CACHE
@@ -5028,16 +5260,22 @@ def _codex_single_session_meta(tid, t_row, s_conn, h_conn):
             roll_size = int(rst.st_size)
         except OSError:
             pass
-    fresh = roll_age <= 120
+    fresh = roll_age <= ACTIVE_EXEC_WINDOW_S
     lm_ts = _CodexLastMsg(h_conn).get(tid, upd)
     with _codex_turns_lock:
         live_meta = dict(_codex_live_ts.get(tid) or {})
-        live_steps_n = len(_codex_live_steps.get(tid) or ())
+        live_steps_n = max(int(_codex_live_step_counts.get(tid) or 0), len(_codex_live_steps.get(tid) or ()))
     tp_ver_ts = int(_turn_plans_ver("codex", tid)[1] or 0)
     prog_ts = max(int(live_meta.get("ts") or 0), roll_mtime_ms, int(upd or 0), int(lm_ts or 0), tp_ver_ts)
     prog_sig = f"codex:{roll_size}:{upd}:{int(live_meta.get('seq') or 0)}:{live_steps_n}:{tp_ver_ts}"
     inter_info = None
-    if _codex_is_running(tid) or (st == "inProgress" and fresh):
+    ext_running = False
+    if not _codex_is_running(tid):
+        if rp and fresh:
+            ext_running = _codex_rollout_tail_running(rp, max_age_s=ACTIVE_EXEC_WINDOW_S)
+        elif (not rp or roll_size == 0) and st == "inProgress" and upd and (int(time.time() * 1000) - upd) <= ACTIVE_EXEC_WINDOW_S * 1000:
+            ext_running = True
+    if _codex_is_running(tid) or ext_running:
         live = "running"
     else:
         inter_info = _turn_interrupted_info("codex", tid, prog_ts)
@@ -5133,7 +5371,7 @@ def _codex_collect(visible_only=True, archived_only=False):
             if st != "inProgress" and tid not in codex_live_tid_set and not _codex_is_running(tid):
                 with _CODEX_ROLLOUT_LOCK:
                     hit_rc = _CODEX_ROLLOUT_CACHE.get(tid)
-                    if hit_rc and hit_rc[0] == upd and hit_rc[1] == rp and (now_s - hit_rc[2]) > 120:
+                    if hit_rc and hit_rc[0] == upd and hit_rc[1] == rp and (now_s - hit_rc[2]) > ACTIVE_EXEC_WINDOW_S:
                         cached_rc = hit_rc
             if cached_rc is not None:
                 roll_mtime_ms, roll_size = cached_rc[3], cached_rc[4]
@@ -5150,19 +5388,25 @@ def _codex_collect(visible_only=True, archived_only=False):
                         _CODEX_ROLLOUT_CACHE[tid] = (upd, rp, rst.st_mtime, roll_mtime_ms, roll_size)
                 except OSError:
                     pass
-            fresh = roll_age <= 120  # 2 分钟内有写入才算活跃
+            fresh = roll_age <= ACTIVE_EXEC_WINDOW_S
             pid, pname = project_of(t["cwd"])
             if t["project_id"] and t["project_id"] in proj_by_id:
                 pid, pname = t["project_id"], proj_by_id[t["project_id"]]
             with _codex_turns_lock:
                 live_meta = dict(_codex_live_ts.get(tid) or {})
-                live_steps_n = len(_codex_live_steps.get(tid) or ())
+                live_steps_n = max(int(_codex_live_step_counts.get(tid) or 0), len(_codex_live_steps.get(tid) or ()))
             lm_ts = last_msg.get(tid, upd)
             tp_ver_ts = int(_turn_plans_ver("codex", tid)[1] or 0)
             prog_ts = max(int(live_meta.get("ts") or 0), roll_mtime_ms, int(upd or 0), int(lm_ts or 0), tp_ver_ts)
             prog_sig = f"codex:{roll_size}:{upd}:{int(live_meta.get('seq') or 0)}:{live_steps_n}:{tp_ver_ts}"
             inter_info = None
-            if _codex_is_running(tid) or (st == "inProgress" and fresh):
+            ext_running = False
+            if not _codex_is_running(tid):
+                if rp and fresh:
+                    ext_running = _codex_rollout_tail_running(rp, max_age_s=ACTIVE_EXEC_WINDOW_S)
+                elif (not rp or roll_size == 0) and st == "inProgress" and upd and (now_ms - upd) <= ACTIVE_EXEC_WINDOW_S * 1000:
+                    ext_running = True
+            if _codex_is_running(tid) or ext_running:
                 live = "running"
             else:
                 inter_info = _turn_interrupted_info("codex", tid, prog_ts)
@@ -5204,7 +5448,7 @@ def _codex_collect(visible_only=True, archived_only=False):
             pid, pname = project_of(cwd_p)
             with _codex_turns_lock:
                 live_meta = dict(_codex_live_ts.get(atid) or {})
-                live_steps_n = len(_codex_live_steps.get(atid) or ())
+                live_steps_n = max(int(_codex_live_step_counts.get(atid) or 0), len(_codex_live_steps.get(atid) or ()))
             seen_ids.add(atid)
             rows.append({
                 "id": atid,
@@ -5276,14 +5520,49 @@ def codex_projects():
         s.close()
 
 
+def _codex_item_to_step(it_type, obj, ts_ms, fallback_id=""):
+    if not isinstance(obj, dict):
+        return None
+    item_id = str(obj.get("id") or fallback_id or "")
+    if it_type == "reasoning":
+        sm = " ".join(str(x) for x in (obj.get("summary") or []) if x).replace("\n", " ").strip()
+        return {"id": item_id, "kind": "thought", "name": "思考", "summary": sm[:140], "ts": ts_ms}
+    if it_type == "commandExecution":
+        return {"id": item_id, "kind": "cmd", "name": "执行命令", "summary": str(obj.get("command") or "")[:160], "ts": ts_ms}
+    if it_type == "fileChange":
+        chs = obj.get("changes") or []
+        names = ", ".join(str(c.get("path") or c.get("file") or "") for c in chs[:4] if isinstance(c, dict))
+        return {"id": item_id, "kind": "file", "name": "修改文件", "summary": (names or (f"{len(chs)} 个文件" if chs else "工作区变更"))[:160], "ts": ts_ms}
+    if it_type in ("mcpToolCall", "webSearch"):
+        nm = str(obj.get("tool") or obj.get("server") or ("搜索" if it_type == "webSearch" else "工具"))
+        sm = str(obj.get("query") or obj.get("arguments") or "")[:140]
+        return {"id": item_id, "kind": "tool", "name": nm[:60], "summary": sm, "ts": ts_ms}
+    if it_type in ("subAgentActivity", "collabAgentToolCall"):
+        if str(obj.get("kind") or "").lower() == "completed" or item_id.startswith("subagent-completed-"):
+            return None
+        ap = str(obj.get("agentPath") or obj.get("prompt") or obj.get("agentThreadId") or "").strip()
+        return {"id": item_id, "kind": "tool", "name": "子智能体", "summary": ap[:140], "ts": ts_ms}
+    if it_type == "imageView":
+        p = str(obj.get("path") or "")
+        return {"id": item_id, "kind": "file", "name": "查看图片", "summary": (os.path.basename(p) or p)[:140], "ts": ts_ms}
+    if it_type == "contextCompaction":
+        return {"id": item_id, "kind": "tool", "name": "压缩上下文", "summary": "", "ts": ts_ms}
+    if it_type == "sleep":
+        dur = int(obj.get("durationMs") or 0)
+        return {"id": item_id, "kind": "tool", "name": "等待", "summary": (f"{dur / 1000:g}s" if dur > 0 else ""), "ts": ts_ms}
+    return None
+
+
 def _items_from_sqlite(h, tid, limit, full=False):
     codex_mode = str(_codex_prefs_get(tid).get("mode") or "default").strip()
     out = []
     pending_steps = []
+    pending_step_count = 0
+    seen_step_ids = set()
     cap = 200000
     q = (
         "select item_type,item_json,created_at_ms,rollout_ordinal from thread_items "
-        "where thread_id=? and item_type in ('userMessage','agentMessage','reasoning','commandExecution','fileChange','mcpToolCall','webSearch','plan') "
+        "where thread_id=? and item_type in ('userMessage','agentMessage','reasoning','commandExecution','fileChange','mcpToolCall','webSearch','subAgentActivity','collabAgentToolCall','imageView','contextCompaction','sleep','plan') "
         "order by rollout_ordinal,created_at_ms"
     )
     for r in h.execute(q, (tid,)):
@@ -5293,23 +5572,17 @@ def _items_from_sqlite(h, tid, limit, full=False):
             continue
         it = r["item_type"]
         ms = r["created_at_ms"] or 0
-        if it == "reasoning":
-            sm = " ".join(str(x) for x in (o.get("summary") or []) if x).replace("\n", " ").strip()
-            if sm:
-                pending_steps.append({"kind": "thought", "name": "思考", "summary": sm[:140], "ts": ms})
-            continue
-        if it == "commandExecution":
-            pending_steps.append({"kind": "cmd", "name": "执行命令", "summary": str(o.get("command") or "")[:160], "ts": ms})
-            continue
-        if it == "fileChange":
-            chs = o.get("changes") or []
-            names = ", ".join(str(c.get("path") or c.get("file") or "") for c in chs[:4] if isinstance(c, dict))
-            pending_steps.append({"kind": "file", "name": "修改文件", "summary": (names or f"{len(chs)} 个文件")[:160], "ts": ms})
-            continue
-        if it in ("mcpToolCall", "webSearch"):
-            nm = str(o.get("tool") or o.get("server") or ("搜索" if it == "webSearch" else "工具"))
-            sm = str(o.get("query") or o.get("arguments") or "")[:140]
-            pending_steps.append({"kind": "tool", "name": nm[:60], "summary": sm, "ts": ms})
+        if it in ("reasoning", "commandExecution", "fileChange", "mcpToolCall", "webSearch", "subAgentActivity", "collabAgentToolCall", "imageView", "contextCompaction", "sleep"):
+            step = _codex_item_to_step(it, o, ms, fallback_id=f"sq_{r['rollout_ordinal']}")
+            if step:
+                sid_k = step.get("id") or ""
+                if not sid_k or sid_k not in seen_step_ids:
+                    if sid_k:
+                        seen_step_ids.add(sid_k)
+                    pending_steps.append(step)
+                    pending_step_count += 1
+                    if len(pending_steps) > MAX_TURN_STEPS_KEEP:
+                        pending_steps = pending_steps[-MAX_TURN_STEPS_KEEP:]
             continue
 
         if it == "userMessage":
@@ -5323,6 +5596,8 @@ def _items_from_sqlite(h, tid, limit, full=False):
                 continue
             role = "user"
             pending_steps = []
+            pending_step_count = 0
+            seen_step_ids = set()
         else:
             text = (o.get("text") or "").strip()
             if not text:
@@ -5346,8 +5621,11 @@ def _items_from_sqlite(h, tid, limit, full=False):
                 if pm and pm.group(1).strip():
                     msg["planReview"] = {"plan": pm.group(1).strip(), "ts": ms}
             if pending_steps:
-                msg["steps"] = list(pending_steps[-60:])
+                msg["steps"] = list(pending_steps)
+                msg["stepCount"] = int(pending_step_count or len(pending_steps))
                 pending_steps = []
+                pending_step_count = 0
+                seen_step_ids = set()
         out.append(msg)
     # 仅 Plan 模式且位于会话末尾的计划卡片才可作为 pending 审批卡，其余（含历史轮次）一律标为 resolved
     active_codex_ids = set()
@@ -5366,18 +5644,21 @@ def _items_from_sqlite(h, tid, limit, full=False):
                 pr["status"] = "resolved"
                 pr["approved"] = True
     _ix_mgr().sync_static_active("codex", tid, active_codex_ids)
-    return _with_idx(out)[-limit:], pending_steps[-20:]
+    return _with_idx(out)[-limit:], list(pending_steps), int(pending_step_count or len(pending_steps))
 
 
 def _items_from_rollout(path, limit, full=False):
-    """旧会话兜底：从 rollout jsonl 解析 user/assistant 消息。"""
+    """旧会话兜底：从 rollout jsonl 解析 user/assistant 消息与执行步骤。"""
     out = []
+    pending_steps = []
+    pending_step_count = 0
+    seen_ids = set()
     cap = 200000
     path = _norm_path(path)
     if not path or not os.path.exists(path):
-        return out
+        return out, pending_steps, 0
     with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
+        for line_i, line in enumerate(f):
             try:
                 o = json.loads(line)
             except Exception:
@@ -5385,7 +5666,35 @@ def _items_from_rollout(path, limit, full=False):
             if o.get("type") != "response_item":
                 continue
             p = o.get("payload", {})
-            if p.get("type") != "message" or p.get("role") not in ("user", "assistant"):
+            pt = str(p.get("type") or "")
+            ts = o.get("timestamp", "")
+            ts_ms = _iso_ms(ts)
+            if pt == "reasoning":
+                sm = " ".join(str(x.get("text") if isinstance(x, dict) else x) for x in (p.get("summary") or []) if x).replace("\n", " ").strip()
+                sid_k = str(p.get("id") or f"ro_th_{line_i}")
+                if sid_k not in seen_ids:
+                    seen_ids.add(sid_k)
+                    pending_steps.append({"id": sid_k, "kind": "thought", "name": "思考", "summary": sm[:140], "ts": ts_ms})
+                    pending_step_count += 1
+                    if len(pending_steps) > MAX_TURN_STEPS_KEEP:
+                        pending_steps = pending_steps[-MAX_TURN_STEPS_KEEP:]
+                continue
+            if pt in ("function_call", "custom_tool_call"):
+                nm = str(p.get("name") or "tool")
+                args_str = str(p.get("arguments") or p.get("input") or "")
+                parsed = _parse_json_maybe(args_str)
+                st_obj = _agy_summarize_tool_call({"name": nm, "args": parsed if isinstance(parsed, dict) and parsed else {"input": args_str}})
+                sid_k = str(p.get("call_id") or p.get("id") or f"ro_tc_{line_i}")
+                if sid_k not in seen_ids:
+                    seen_ids.add(sid_k)
+                    st_obj["id"] = sid_k
+                    st_obj["ts"] = ts_ms
+                    pending_steps.append(st_obj)
+                    pending_step_count += 1
+                    if len(pending_steps) > MAX_TURN_STEPS_KEEP:
+                        pending_steps = pending_steps[-MAX_TURN_STEPS_KEEP:]
+                continue
+            if pt != "message" or p.get("role") not in ("user", "assistant"):
                 continue
             parts = []
             for c in p.get("content", []):
@@ -5396,22 +5705,34 @@ def _items_from_rollout(path, limit, full=False):
                 continue
             if len(text) > cap:
                 text = text[:cap] + "\n\n…（内容过长已截断）"
-            ts = o.get("timestamp", "")
-            out.append({
-                "role": "user" if p["role"] == "user" else "model",
+            is_u = (p["role"] == "user")
+            if is_u:
+                pending_steps = []
+                pending_step_count = 0
+                seen_ids = set()
+            msg = {
+                "role": "user" if is_u else "model",
                 "type": "message",
                 "time": ts[11:16] if ts else "",
-                "ts": _iso_ms(ts),
+                "ts": ts_ms,
                 "model": "",
                 "text": text,
-            })
-    return _with_idx(out)[-limit:]
+            }
+            if not is_u and pending_steps:
+                msg["steps"] = list(pending_steps)
+                msg["stepCount"] = int(pending_step_count or len(pending_steps))
+                pending_steps = []
+                pending_step_count = 0
+                seen_ids = set()
+            out.append(msg)
+    return _with_idx(out)[-limit:], list(pending_steps), int(pending_step_count or len(pending_steps))
 
 
 _codex_turns_lock = threading.Lock()
 _codex_active_turns = {}  # tid -> active app-server turn state
 _codex_cid_locks = {}     # tid -> Lock
 _codex_live_steps = {}    # tid -> list[step]
+_codex_live_step_counts = {}  # tid -> int (uncapped true count)
 _codex_live_ts = {}       # tid -> {"ts": int, "seq": int}
 _codex_stream_lock = threading.Lock()
 _codex_stream_subs = {}   # tid -> set[queue.Queue]
@@ -5447,6 +5768,11 @@ def _codex_is_running(tid):
 def _codex_get_live_steps(tid):
     with _codex_turns_lock:
         return list(_codex_live_steps.get(tid) or ())
+
+
+def _codex_get_live_step_count(tid):
+    with _codex_turns_lock:
+        return max(int(_codex_live_step_counts.get(tid) or 0), len(_codex_live_steps.get(tid) or ()))
 
 
 def _codex_build_input_blocks(content, attachments=None):
@@ -5560,7 +5886,8 @@ def _codex_record_notification_step(tid, method, params):
         delta = str((params or {}).get("delta") or "")
         if delta:
             with _codex_stream_lock:
-                st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+                st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+                st["thought_open"] = False
                 if st.get("msg_boundary"):
                     if st["text"] and not st["text"].endswith("\n") and not delta.startswith("\n"):
                         delta = "\n\n" + delta
@@ -5576,7 +5903,7 @@ def _codex_record_notification_step(tid, method, params):
     if method == "turn/plan/updated":
         plan_steps, expl = normalize_codex_plan(params)
         with _codex_stream_lock:
-            st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "turnTs": now_ms, "seq": 0})
+            st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "turnTs": now_ms, "seq": 0})
             st["planSteps"] = plan_steps
             st["ts"] = now_ms
             st["seq"] = int(st.get("seq") or 0) + 1
@@ -5591,7 +5918,7 @@ def _codex_record_notification_step(tid, method, params):
         delta = str((params or {}).get("delta") or "")
         if delta and str(_codex_prefs_get(tid).get("mode") or "default").strip() == "plan":
             with _codex_stream_lock:
-                st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+                st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
                 st["planText"] = str(st.get("planText") or "") + delta
                 st["planReview"] = {"plan": st["planText"], "ts": now_ms}
                 st["ts"] = now_ms
@@ -5604,6 +5931,30 @@ def _codex_record_notification_step(tid, method, params):
     if method == "item/completed":
         it = (params or {}).get("item") or {}
         it_type = str(it.get("type") or "")
+        if it_type == "reasoning":
+            it_id = str(it.get("id") or "")
+            sm = " ".join(str(x) for x in (it.get("summary") or []) if x).replace("\n", " ").strip()
+            if it_id and sm:
+                updated_step = None
+                with _codex_turns_lock:
+                    arr = _codex_live_steps.get(tid) or []
+                    for x in arr:
+                        if x.get("id") == it_id:
+                            x["summary"] = sm[:160]
+                            x["ts"] = now_ms
+                            updated_step = dict(x)
+                            break
+                    steps_copy = list(arr)
+                    step_cnt = max(int(_codex_live_step_counts.get(tid) or 0), len(arr))
+                if updated_step:
+                    with _codex_stream_lock:
+                        st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+                        st["steps"] = steps_copy
+                        st["step_count"] = step_cnt
+                        st["ts"] = now_ms
+                    _wal.update("codex", tid, steps=steps_copy)
+                    _codex_stream_emit(tid, {"type": "step", "step": updated_step, "stepCount": step_cnt, "ts": now_ms})
+            return
         if it_type == "agentMessage":
             with _codex_stream_lock:
                 st = _codex_live_state.get(tid)
@@ -5616,7 +5967,7 @@ def _codex_record_notification_step(tid, method, params):
                 rec = _ix_mgr().upsert_static(f"codex_p_{tid}_{now_ms}", "codex", tid, "plan_review", [], plan=ptxt, created_ms=now_ms)
                 pr_obj = {**rec, "ts": now_ms}
                 with _codex_stream_lock:
-                    st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+                    st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
                     st["planText"] = ptxt
                     st["planReview"] = pr_obj
                     st["ts"] = now_ms
@@ -5625,54 +5976,82 @@ def _codex_record_notification_step(tid, method, params):
                 _emit_bus_event("session.interaction.plan_ready", subject=f"codex:{tid}", agent="codex", sessionId=tid)
         return
 
-    step = None
-    if method == "item/reasoning/summaryTextDelta":
+    if method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
         delta = str((params or {}).get("delta") or "").replace("\n", " ").strip()
         if delta:
+            item_id = str((params or {}).get("itemId") or "")
             with _codex_turns_lock:
                 arr = _codex_live_steps.setdefault(tid, [])
-                if arr and arr[-1].get("kind") == "thought":
-                    arr[-1]["summary"] = (arr[-1]["summary"] + " " + delta)[:160]
-                    arr[-1]["ts"] = now_ms
-                    step = dict(arr[-1])
+                cnt = int(_codex_live_step_counts.get(tid) or len(arr))
+                target = None
+                if item_id:
+                    target = next((x for x in arr if x.get("id") == item_id), None)
+                if target is not None:
+                    target["summary"] = (f"{target.get('summary') or ''} {delta}".strip())[:160]
+                    target["ts"] = now_ms
+                    step = dict(target)
+                elif not item_id and arr and arr[-1].get("kind") == "thought":
+                    with _codex_stream_lock:
+                        t_open = bool((_codex_live_state.get(tid) or {}).get("thought_open"))
+                    if t_open:
+                        arr[-1]["summary"] = (f"{arr[-1].get('summary') or ''} {delta}".strip())[:160]
+                        arr[-1]["ts"] = now_ms
+                        step = dict(arr[-1])
+                    else:
+                        cnt += 1
+                        step = {"id": f"cx_th_{cnt}", "kind": "thought", "name": "思考", "summary": delta[:140], "ts": now_ms}
+                        arr.append(step)
+                        _codex_live_step_counts[tid] = cnt
+                        step = dict(step)
                 else:
-                    step = {"kind": "thought", "name": "思考", "summary": delta[:140], "ts": now_ms}
+                    cnt += 1
+                    step = {"id": item_id or f"cx_th_{cnt}", "kind": "thought", "name": "思考", "summary": delta[:140], "ts": now_ms}
                     arr.append(step)
-                if len(arr) > 40:
-                    _codex_live_steps[tid] = arr[-40:]
+                    _codex_live_step_counts[tid] = cnt
+                    step = dict(step)
+                if len(arr) > MAX_TURN_STEPS_KEEP:
+                    _codex_live_steps[tid] = arr[-MAX_TURN_STEPS_KEEP:]
+                steps_copy = list(_codex_live_steps[tid])
+                step_cnt = max(int(_codex_live_step_counts.get(tid) or 0), len(steps_copy))
             with _codex_stream_lock:
-                st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
-                st["steps"] = list(_codex_live_steps.get(tid) or [])
+                st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": True, "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+                st["steps"] = steps_copy
+                st["step_count"] = step_cnt
+                st["thought_open"] = True
                 st["ts"] = now_ms
-            _wal.update("codex", tid, steps=st["steps"])
-            _codex_stream_emit(tid, {"type": "step", "step": step, "ts": now_ms})
-            return
-    elif method == "item/started":
+            _wal.update("codex", tid, steps=steps_copy)
+            _codex_stream_emit(tid, {"type": "step", "step": step, "stepCount": step_cnt, "ts": now_ms})
+        return
+    if method == "item/started":
         it = (params or {}).get("item") or {}
         tp = str(it.get("type") or "")
-        if tp == "commandExecution":
-            step = {"kind": "cmd", "name": "执行命令", "summary": str(it.get("command") or "")[:160], "ts": now_ms}
-        elif tp == "fileChange":
-            chs = it.get("changes") or []
-            names = ", ".join(str(c.get("path") or "") for c in chs[:4] if isinstance(c, dict))
-            step = {"kind": "file", "name": "修改文件", "summary": (names or "工作区变更")[:160], "ts": now_ms}
-        elif tp in ("mcpToolCall", "webSearch"):
-            nm = str(it.get("tool") or it.get("server") or ("搜索" if tp == "webSearch" else "工具"))
-            sm = str(it.get("query") or it.get("arguments") or "")[:140]
-            step = {"kind": "tool", "name": nm[:60], "summary": sm, "ts": now_ms}
-    if step:
-        with _codex_turns_lock:
-            arr = _codex_live_steps.setdefault(tid, [])
-            arr.append(step)
-            if len(arr) > 40:
-                _codex_live_steps[tid] = arr[-40:]
-            steps_copy = list(_codex_live_steps[tid])
-        with _codex_stream_lock:
-            st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
-            st["steps"] = steps_copy
-            st["ts"] = now_ms
-        _wal.update("codex", tid, steps=steps_copy)
-        _codex_stream_emit(tid, {"type": "step", "step": step, "ts": now_ms})
+        step = _codex_item_to_step(tp, it, now_ms, fallback_id=f"cx_{now_ms}_{int(time.monotonic() * 1000) % 100000}")
+        if step:
+            sid_k = step.get("id") or ""
+            with _codex_turns_lock:
+                arr = _codex_live_steps.setdefault(tid, [])
+                cnt = int(_codex_live_step_counts.get(tid) or len(arr))
+                existing = next((x for x in arr if sid_k and x.get("id") == sid_k), None)
+                if existing is not None:
+                    existing.update({k: v for k, v in step.items() if v != ""})
+                    emitted = dict(existing)
+                else:
+                    cnt += 1
+                    arr.append(step)
+                    _codex_live_step_counts[tid] = cnt
+                    if len(arr) > MAX_TURN_STEPS_KEEP:
+                        _codex_live_steps[tid] = arr[-MAX_TURN_STEPS_KEEP:]
+                    emitted = dict(step)
+                steps_copy = list(_codex_live_steps[tid])
+                step_cnt = max(int(_codex_live_step_counts.get(tid) or 0), len(steps_copy))
+            with _codex_stream_lock:
+                st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+                st["steps"] = steps_copy
+                st["step_count"] = step_cnt
+                st["thought_open"] = (tp == "reasoning")
+                st["ts"] = now_ms
+            _wal.update("codex", tid, steps=steps_copy)
+            _codex_stream_emit(tid, {"type": "step", "step": emitted, "stepCount": step_cnt, "ts": now_ms})
 
 
 def _codex_apply_mode_to_turn_params(turn_params, prefs, fallback_model=""):
@@ -5922,8 +6301,11 @@ def _codex_drive_turn(tid, state):
                 turn_error_msg = ""
                 turn_started_ms = int(time.time() * 1000)
                 last_activity_ts = time.monotonic()
+                with _codex_turns_lock:
+                    _codex_live_steps[tid] = []
+                    _codex_live_step_counts[tid] = 0
                 with _codex_stream_lock:
-                    _codex_live_state[tid] = {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": turn_started_ms, "turnTs": turn_started_ms, "seq": 0}
+                    _codex_live_state[tid] = {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "ts": turn_started_ms, "turnTs": turn_started_ms, "seq": 0}
                 _wal.clear("codex", tid)
                 _turn_clear_interrupted("codex", tid)
                 state["next_id"] += 1
@@ -5963,6 +6345,7 @@ def _codex_drive_turn(tid, state):
             if _codex_active_turns.get(tid) is state:
                 _codex_active_turns.pop(tid, None)
             _codex_live_steps.pop(tid, None)
+            _codex_live_step_counts.pop(tid, None)
             _codex_live_ts.pop(tid, None)
         for st_it in reversed(unacked_steers):
             if isinstance(st_it, dict):
@@ -6152,10 +6535,11 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
         }
         with _codex_turns_lock:
             _codex_active_turns[real_tid] = state
-            _codex_live_steps.setdefault(real_tid, [])
+            _codex_live_steps[real_tid] = []
+            _codex_live_step_counts[real_tid] = 0
         turn_start_ms = int(time.time() * 1000)
         with _codex_stream_lock:
-            _codex_live_state[real_tid] = {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": turn_start_ms, "turnTs": turn_start_ms, "seq": 0}
+            _codex_live_state[real_tid] = {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "ts": turn_start_ms, "turnTs": turn_start_ms, "seq": 0}
         _wal.update("codex", real_tid, text="", steps=[], plan_steps=[], force=True)
         _turn_mark_active("codex", real_tid)
         threading.Thread(target=_codex_drive_turn, args=(real_tid, state), daemon=True).start()
@@ -6220,19 +6604,20 @@ def codex_transcript(tid, limit=100, full=False):
                     "mode": pr.get("mode") or "default",
                     "live": "running",
                     "liveSteps": _codex_get_live_steps(tid),
+                    "liveStepCount": _codex_get_live_step_count(tid),
+                    "turnCommittedStepCount": 0,
                     "livePlanSteps": list(live_st.get("planSteps") or []),
                     "pendingInteractions": _ix_mgr().list_pending(session_id=tid, agent="codex"),
                     "goal": None,
                     "messages": [],
                     "lastMsgTs": 0,
                     "lastProgressTs": int(live_meta.get("ts") or 0),
-                    "progressSig": f"codex-active:{int(live_meta.get('seq') or 0)}:{len(_codex_get_live_steps(tid))}",
+                    "progressSig": f"codex-active:{int(live_meta.get('seq') or 0)}:{_codex_get_live_step_count(tid)}",
                 }
             raise RuntimeError("会话不存在")
-        all_items, live_steps = _items_from_sqlite(h, tid, 10 ** 6, full=full)
+        all_items, live_steps, live_step_count = _items_from_sqlite(h, tid, 10 ** 6, full=full)
         if not all_items:
-            all_items = _items_from_rollout(t["rollout_path"], 10 ** 6, full=full)
-            live_steps = []
+            all_items, live_steps, live_step_count = _items_from_rollout(t["rollout_path"], 10 ** 6, full=full)
         info = _codex_single_session_meta(tid, t, s, h)
         is_run = _codex_is_running(tid)
         live = "running" if is_run else info.get("live", "")
@@ -6275,6 +6660,11 @@ def codex_transcript(tid, limit=100, full=False):
                     orphan_last_plan_steps = list(saved_ps)
                     orphan_last_plan_expl = saved_expl
 
+        turn_committed_steps = sum(
+            int(m.get("stepCount") or len(m.get("steps") or ()))
+            for m in all_items[last_user_idx + 1:]
+            if m.get("role") == "model"
+        )
         if is_active_codex:
             live_plan_steps = list(live_st.get("planSteps") or [])
             if not live_plan_steps:
@@ -6290,16 +6680,39 @@ def codex_transcript(tid, limit=100, full=False):
                     st_codex = _codex_live_state.get(tid)
                     if isinstance(st_codex, dict) and not st_codex.get("planSteps"):
                         st_codex["planSteps"] = list(live_plan_steps)
-            if not live_steps:
-                live_steps = _codex_get_live_steps(tid)
+            committed_ids = {
+                st_it.get("id")
+                for m in all_items[last_user_idx + 1:]
+                if m.get("role") == "model"
+                for st_it in (m.get("steps") or ())
+                if isinstance(st_it, dict) and st_it.get("id")
+            }
+            live_mem = [st_it for st_it in _codex_get_live_steps(tid) if not st_it.get("id") or st_it.get("id") not in committed_ids]
+            mem_total = _codex_get_live_step_count(tid)
+            if live_mem:
+                merged_live = list(live_steps)
+                seen_l = {st_it.get("id") for st_it in merged_live if isinstance(st_it, dict) and st_it.get("id")}
+                for st_it in live_mem:
+                    sid_s = st_it.get("id") if isinstance(st_it, dict) else ""
+                    if not sid_s or sid_s not in seen_l:
+                        if sid_s:
+                            seen_l.add(sid_s)
+                        merged_live.append(st_it)
+                live_steps = merged_live[-MAX_TURN_STEPS_KEEP:]
+                live_step_count = max(int(live_step_count or 0), len(live_steps), max(0, mem_total - turn_committed_steps))
         else:
             live_plan_steps = []
             cand_plan = list(live_st.get("planSteps") or []) if int(live_st.get("ts") or 0) >= last_user_ts else []
             inter = _turn_interrupted_info("codex", tid, info.get("lastProgressTs", 0))
             if inter and inter.get("partialPlanSteps") and not cand_plan and int(inter.get("interrupted_ms") or 0) >= last_user_ts:
                 cand_plan = list(inter["partialPlanSteps"])
-            if inter and (inter.get("partialText") or inter.get("partialSteps") or (cand_plan and not any(m.get("role") == "model" for m in all_items[last_user_idx + 1:]))):
+            if inter and (inter.get("partialText") or inter.get("partialSteps") or live_steps or (cand_plan and not any(m.get("role") == "model" for m in all_items[last_user_idx + 1:]))):
                 p_text = str(inter.get("partialText") or "").strip()
+                p_steps = list(inter.get("partialSteps") or [])
+                p_step_cnt = int(inter.get("partialStepCount") or len(p_steps))
+                if len(live_steps) > len(p_steps):
+                    p_steps = list(live_steps)
+                    p_step_cnt = int(live_step_count or len(live_steps))
                 last_model_txt = next((m.get("text") or "" for m in reversed(all_items) if m.get("role") == "model"), "")
                 has_turn_model = any(m.get("role") == "model" for m in all_items[last_user_idx + 1:])
                 if (p_text and p_text[:120] not in last_model_txt) or (not p_text and not has_turn_model):
@@ -6310,7 +6723,8 @@ def codex_transcript(tid, limit=100, full=False):
                         "ts": int(inter.get("interrupted_ms") or 0),
                         "model": "",
                         "text": p_text,
-                        "steps": list(inter.get("partialSteps") or []),
+                        "steps": p_steps,
+                        "stepCount": p_step_cnt,
                         "interruptedPartial": True,
                     })
             if cand_plan:
@@ -6341,6 +6755,8 @@ def codex_transcript(tid, limit=100, full=False):
             "lastProgressTs": info.get("lastProgressTs", 0),
             "progressSig": info.get("progressSig", ""),
             "liveSteps": live_steps,
+            "liveStepCount": int(live_step_count or len(live_steps)),
+            "turnCommittedStepCount": turn_committed_steps,
             "livePlanSteps": live_plan_steps,
             "lastTurnPlanSteps": orphan_last_plan_steps,
             "lastTurnPlanExplanation": orphan_last_plan_expl,
@@ -8678,6 +9094,8 @@ class Handler(BaseHTTPRequestHandler):
                             "source": "desktop",
                             "text": "",
                             "steps": bundle["liveSteps"],
+                            "stepCount": int(bundle.get("liveStepCount") or len(bundle["liveSteps"])),
+                            "stepsFromTurnStart": False,
                             "planSteps": bundle["livePlanSteps"],
                             "pendingInteractions": bundle["pendingInteractions"],
                             **_queue_state_dict(agent, sid),
@@ -8695,6 +9113,42 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                         last_ping = now
                     time.sleep(0.8)
+                return
+            elif agent == "codex" and (not is_running_fn(sid)) and _codex_is_externally_running(sid):
+                last_payload_sig = None
+                last_ping = time.monotonic()
+                deadline = time.monotonic() + float(ACTIVE_EXEC_WINDOW_S)
+                while time.monotonic() < deadline:
+                    if _restart_state.get("restarting") or is_running_fn(sid):
+                        break
+                    try:
+                        d_cx = codex_transcript(sid, limit=12, full=False)
+                        ev_snap = {
+                            "type": "snapshot",
+                            "source": "desktop",
+                            "text": "",
+                            "steps": d_cx.get("liveSteps") or [],
+                            "stepCount": int(d_cx.get("liveStepCount") or len(d_cx.get("liveSteps") or ())),
+                            "stepsFromTurnStart": False,
+                            "planSteps": d_cx.get("livePlanSteps") or [],
+                            "pendingInteractions": d_cx.get("pendingInteractions") or [],
+                            **_queue_state_dict(agent, sid),
+                        }
+                        psig = json.dumps(ev_snap, ensure_ascii=False, sort_keys=True)
+                        if psig != last_payload_sig:
+                            last_payload_sig = psig
+                            _write_ev(ev_snap)
+                    except Exception:
+                        pass
+                    if not _codex_is_externally_running(sid):
+                        _write_ev({"type": "done", "source": "desktop"})
+                        return
+                    now = time.monotonic()
+                    if now - last_ping >= 12.0:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        last_ping = now
+                    time.sleep(1.0)
                 return
             elif is_running_fn(sid) or snap or _ix_mgr().list_pending(session_id=sid, agent=agent) or _turn_q().list_items(agent, sid):
                 snap_plan = list((snap or {}).get("planSteps") or [])
@@ -8714,11 +9168,19 @@ class Handler(BaseHTTPRequestHandler):
                             snap_plan = list(saved_ps or [])
                         except Exception:
                             snap_plan = []
+                snap_steps_out = (snap or {}).get("steps", [])
+                snap_step_cnt = max(int((snap or {}).get("step_count") or 0), len(snap_steps_out))
+                if agent == "codex" and is_running_fn(sid) and not snap_steps_out:
+                    snap_steps_out = _codex_get_live_steps(sid)
+                    snap_step_cnt = max(snap_step_cnt, _codex_get_live_step_count(sid), len(snap_steps_out))
                 _write_ev({
                     "type": "snapshot",
                     "event_id": latest_eid,
+                    "source": "bridge",
                     "text": (snap or {}).get("text", ""),
-                    "steps": (snap or {}).get("steps", []),
+                    "steps": snap_steps_out,
+                    "stepCount": snap_step_cnt,
+                    "stepsFromTurnStart": True,
                     "planSteps": snap_plan,
                     "planReview": (snap or {}).get("planReview"),
                     "pendingInteractions": _ix_mgr().list_pending(session_id=sid, agent=agent),
@@ -9325,14 +9787,31 @@ class Handler(BaseHTTPRequestHandler):
                 bundle = read_transcript_bundle(cid, 10 ** 6 if after_idx is not None else limit, full=False)
                 base_msgs = bundle["allMessages"] if after_idx is not None else bundle["messages"]
                 sliced_msgs, total_cnt, is_delta = apply_delta_transcript(base_msgs, after_idx)
-                live_steps = bundle["liveSteps"]
+                live_steps = list(bundle["liveSteps"])
+                live_step_count = int(bundle.get("liveStepCount") or len(live_steps))
+                committed_n = int(bundle.get("turnCommittedStepCount") or 0)
                 is_run = _agy_is_running(cid)
                 ext_run = (not is_run) and (info.get("live") == "running" or _agy_is_externally_running(cid))
                 live = "running" if (is_run or ext_run) else info.get("live", "")
                 live_source = "bridge" if is_run else ("desktop" if ext_run else "")
-                if is_run and not live_steps:
+                if is_run:
                     with _agy_stream_lock:
-                        live_steps = list((_agy_live_state.get(cid) or {}).get("steps") or [])
+                        live_st = dict(_agy_live_state.get(cid) or {})
+                        mem_steps = list(live_st.get("steps") or ())
+                        mem_total = max(int(live_st.get("step_count") or 0), len(mem_steps))
+                        if mem_total > committed_n:
+                            uncommitted_cnt = mem_total - committed_n
+                            if uncommitted_cnt >= live_step_count:
+                                if len(mem_steps) >= mem_total:
+                                    live_steps = mem_steps[committed_n:]
+                                else:
+                                    live_steps = mem_steps[-min(len(mem_steps), uncommitted_cnt):]
+                                live_step_count = uncommitted_cnt
+                        elif not mem_steps and live_steps:
+                            cur_st = _agy_live_state.get(cid)
+                            if isinstance(cur_st, dict):
+                                cur_st["steps"] = list(live_steps)
+                                cur_st["step_count"] = committed_n + live_step_count
                 inter_info = _turn_interrupted_info("agy", cid, info.get("lastProgressTs", 0)) if live != "running" else None
                 self._json({
                     "ok": True,
@@ -9348,6 +9827,8 @@ class Handler(BaseHTTPRequestHandler):
                     "interruptedReason": (inter_info or {}).get("reason") or info.get("interruptedReason", ""),
                     "interruptedInfo": inter_info,
                     "liveSteps": live_steps,
+                    "liveStepCount": live_step_count,
+                    "turnCommittedStepCount": committed_n,
                     "livePlanSteps": bundle["livePlanSteps"],
                     "lastTurnPlanSteps": bundle.get("lastTurnPlanSteps") or [],
                     "lastTurnPlanExplanation": bundle.get("lastTurnPlanExplanation") or "",

@@ -48,6 +48,9 @@
   --bg-code-head: #242936;
   --glass-bg: rgba(255, 255, 255, 0.88);
   --curtain-bg: #131314;
+  --steps-shimmer-bg: rgba(26, 115, 232, 0.045);
+  --steps-shimmer-band: rgba(26, 115, 232, 0.12);
+  --steps-shimmer-ink: #1a73e8;
 
   --ink: #1f1f1f;
   --ink-secondary: #444746;
@@ -175,6 +178,9 @@ html[data-theme="dark"] {
   --bg-code-head: #181b22;
   --glass-bg: rgba(19, 19, 20, 0.86);
   --curtain-bg: #131314;
+  --steps-shimmer-bg: rgba(168, 199, 250, 0.055);
+  --steps-shimmer-band: rgba(168, 199, 250, 0.14);
+  --steps-shimmer-ink: #d2e3fc;
 
   --ink: #e3e3e3;
   --ink-secondary: #c4c7c5;
@@ -1423,6 +1429,57 @@ html[data-theme="dark"] .ev-tab.active {
   white-space: nowrap;
   box-sizing: border-box;
   outline: none;
+  transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.steps-wrap.is-placeholder > .steps-toggle {
+  pointer-events: none;
+  cursor: default;
+}
+.steps-wrap.is-live > .steps-toggle {
+  position: relative;
+  overflow: hidden;
+  background: var(--steps-shimmer-bg);
+  color: var(--ink-secondary);
+}
+.steps-wrap.is-live > .steps-toggle::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 65%;
+  background: linear-gradient(105deg, transparent 0%, var(--steps-shimmer-band) 50%, transparent 100%);
+  transform: translateX(-140%);
+  animation: abStepsBarSweep 2.3s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
+  will-change: transform;
+}
+.steps-wrap.is-live .steps-summary svg {
+  color: var(--accent);
+  opacity: 0.95;
+}
+.steps-wrap.is-live .steps-summary > span {
+  background: linear-gradient(90deg, var(--ink-secondary) 0%, var(--ink-secondary) 35%, var(--steps-shimmer-ink) 50%, var(--ink-secondary) 65%, var(--ink-secondary) 100%);
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: abStepsTextShimmer 2.3s linear infinite;
+}
+@keyframes abStepsBarSweep {
+  0% { transform: translateX(-140%); }
+  100% { transform: translateX(260%); }
+}
+@keyframes abStepsTextShimmer {
+  0% { background-position: 100% 50%; }
+  100% { background-position: -100% 50%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .steps-wrap.is-live > .steps-toggle::after { animation: none; opacity: 0; }
+  .steps-wrap.is-live .steps-summary > span {
+    animation: none;
+    background: none;
+    -webkit-text-fill-color: currentColor;
+    color: var(--accent-ink);
+  }
 }
 .st-chev {
   display: inline-flex;

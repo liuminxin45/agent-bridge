@@ -74,6 +74,10 @@
   let curSubagents = [];
   let curGoal = null;
   let curLiveSteps = [];
+  let curLiveStepCount = 0;
+  let curTurnCommittedStepCount = 0;
+  let curLastActivityTs = 0;
+  let curLastProgSig = '';
   let curLivePlanSteps = [];
   let curOrphanPlanSteps = [];
   let curOrphanPlanExpl = '';
@@ -99,6 +103,10 @@
     curSubagents = [];
     curGoal = null;
     curLiveSteps = [];
+    curLiveStepCount = 0;
+    curTurnCommittedStepCount = 0;
+    curLastActivityTs = 0;
+    curLastProgSig = '';
     curLivePlanSteps = [];
     curOrphanPlanSteps = [];
     curOrphanPlanExpl = '';
@@ -2322,7 +2330,7 @@
     const ps = (curLivePlanSteps || []).map((x) => `${x.step}:${x.status}`).join('|');
     const ix = (curPendingInteractions || []).map((x) => `${x.interactionId || ''}:${x.status || ''}`).join('|');
     const stSig = (curLiveSteps || []).map((x) => `${x.kind || ''}:${x.name || ''}:${(x.summary || '').slice(0, 40)}`).join('|').slice(-180);
-    return `${curLive}|${curLiveSource}|${(curLiveSteps || []).length}|${stSig}|${ps}|${ix}|${curInterruptedInfo ? 1 : 0}|${curSendErr ? 1 : 0}`;
+    return `${curLive}|${curLiveSource}|${curLiveStepCount}|${(curLiveSteps || []).length}|${isLiveExecutionActive() ? 1 : 0}|${stSig}|${ps}|${ix}|${curInterruptedInfo ? 1 : 0}|${curSendErr ? 1 : 0}`;
   }
 
   function planReviewFingerprint(pr) {
@@ -2360,6 +2368,37 @@
     return arr.slice(lastUserIdx + 1).filter((m) => m && m.role !== 'user' && !isSystemNoticeMsg(m));
   }
 
+  const ACTIVE_SHIMMER_WINDOW_MS = 300000;
+
+  function isLiveExecutionActive() {
+    if (!cur || !isSessionRunningState(curLive)) return false;
+    const refTs = Number(curLastActivityTs || 0);
+    if (!refTs) return Boolean(sseSource && sseCid === cur);
+    return (Date.now() - refTs) <= ACTIVE_SHIMMER_WINDOW_MS;
+  }
+
+  function computeTotalTurnStepsCount() {
+    const turnModels = getCurrentTurnModelMsgs(msgData);
+    return turnModels.reduce((acc, m) => acc + Math.max(Number(m.stepCount || 0), (m.steps || []).length), 0);
+  }
+
+  function syncHotLiveSteps(targetId, stepsArr, stepCnt) {
+    if (!targetId) return;
+    const arr = Array.isArray(stepsArr) ? stepsArr : [];
+    const cnt = Math.max(Number(stepCnt || 0), arr.length);
+    if (cur === targetId) {
+      curLiveSteps = arr.slice();
+      curLiveStepCount = cnt;
+    }
+    const hot = getHotTranscript(curNode, curTab, targetId);
+    if (hot && typeof hot === 'object') {
+      hot.liveSteps = arr.slice();
+      hot.liveStepCount = cnt;
+      hot.lastProgressTs = Date.now();
+      hot.ts = Date.now();
+    }
+  }
+
   function dedupeSseAgainstMessages() {
     const turnModels = getCurrentTurnModelMsgs(msgData);
     let remText = String(sseState.text || '');
@@ -2379,35 +2418,35 @@
       }
     });
 
+    const allSseSteps = Array.isArray(sseState.steps) ? sseState.steps : [];
+    const rawTotalCount = Math.max(Number(sseState.stepCount || 0), allSseSteps.length);
+    if (sseState.source === 'desktop' || !sseState.stepsFromTurnStart) {
+      return { text: remText, steps: allSseSteps.slice(), stepCount: rawTotalCount };
+    }
+
     const committedById = new Set();
-    const committedAnonCounts = new Map();
+    let totalCommittedCount = 0;
     turnModels.forEach((m) => {
+      const mCnt = Math.max(Number(m.stepCount || 0), (m.steps || []).length);
+      totalCommittedCount += mCnt;
       (m.steps || []).forEach((s) => {
-        if (!s) return;
-        if (s.id) committedById.add(s.id);
-        else {
-          const sk = `${s.kind || ''}|${s.name || ''}|${String(s.summary || '').slice(0, 60)}`;
-          committedAnonCounts.set(sk, (committedAnonCounts.get(sk) || 0) + 1);
-        }
+        if (s && s.id) committedById.add(s.id);
       });
     });
-    const remSteps = [];
-    (sseState.steps || []).forEach((s) => {
+    let matchedByIdCount = 0;
+    const afterIdFilter = [];
+    allSseSteps.forEach((s) => {
       if (!s) return;
-      if (s.id) {
-        if (committedById.has(s.id)) return;
-        remSteps.push(s);
+      if (s.id && committedById.has(s.id)) {
+        matchedByIdCount++;
         return;
       }
-      const sk = `${s.kind || ''}|${s.name || ''}|${String(s.summary || '').slice(0, 60)}`;
-      const cnt = committedAnonCounts.get(sk) || 0;
-      if (cnt > 0) {
-        committedAnonCounts.set(sk, cnt - 1);
-        return;
-      }
-      remSteps.push(s);
+      afterIdFilter.push(s);
     });
-    return { text: remText, steps: remSteps };
+    const unmatchedToDrop = Math.max(0, totalCommittedCount - matchedByIdCount);
+    const remSteps = unmatchedToDrop > 0 ? afterIdFilter.slice(unmatchedToDrop) : afterIdFilter;
+    const remStepCount = Math.max(remSteps.length, rawTotalCount - totalCommittedCount);
+    return { text: remText, steps: remSteps, stepCount: remStepCount };
   }
 
   function isSystemNoticeMsg(m) {
@@ -2428,7 +2467,11 @@
     const kind = isSystemNoticeMsg(m) ? 'notice' : (m.type || '');
     const isStoppedPartial = Boolean(m.userStopped || (curInterruptedInfo && curInterruptedInfo.userStopped && msgData && msgData.length && msgData[msgData.length - 1] === m));
     const partSt = m.interruptedPartial ? (isStoppedPartial ? 'paused' : 'partial') : '';
-    return `${m.role}|${kind}|${m.ts}|${(m.text || '').length}|${full.length}|${m.truncated ? 1 : 0}|${(m.steps || []).length}|${qSt}|${pSt}|${(m.attachments || []).length}|${partSt}`;
+    const stepsN = Math.max(Number(m.stepCount || 0), (m.steps || []).length);
+    const lastSt = (m.steps && m.steps.length) ? m.steps[m.steps.length - 1] : null;
+    const stSum = lastSt ? `${lastSt.id || ''}:${String(lastSt.summary || '').slice(0, 32)}` : '';
+    const isMsgLive = Boolean(m.role !== 'user' && m.status === 'inProgress' && isLiveExecutionActive() && msgData && msgData.length && msgData[msgData.length - 1] === m);
+    return `${m.role}|${kind}|${m.ts}|${(m.text || '').length}|${full.length}|${m.truncated ? 1 : 0}|${stepsN}|${stSum}|${isMsgLive ? 1 : 0}|${qSt}|${pSt}|${(m.attachments || []).length}|${partSt}`;
   }
 
   function msgPlanSig(m, allowPlanSteps = true) {
@@ -2475,47 +2518,83 @@
   }
 
   function stepsHtml(steps, opt = {}) {
-    if (!steps || !steps.length) return '';
-    const summary = `已执行 ${steps.length} 步`;
-    const liveKey = opt.liveKey ? String(opt.liveKey) : '';
+    const o = (typeof opt === 'string') ? { liveKey: opt } : (opt || {});
+    const arr = Array.isArray(steps) ? steps : [];
+    const effCount = Math.max(Number(o.stepCount || 0), arr.length);
+    const isLive = Boolean(o.live);
+    if (effCount <= 0) {
+      if (!isLive) return '';
+      return UI.stepsDisclosure({
+        summary: String(o.placeholderText || (o.streamingText ? '正在输出…' : '正在思考…')),
+        rowsHtml: '',
+        live: true,
+        collapsible: false,
+      });
+    }
+    const summary = `已执行 ${effCount} 步`;
+    const liveKey = o.liveKey ? String(o.liveKey) : '';
     let latestText = '';
-    if (liveKey) {
-      const last = steps[steps.length - 1] || {};
-      latestText = cleanStepSummaryText(last.summary) || String(last.name || '').trim();
+    if (liveKey || isLive) {
+      const last = arr[arr.length - 1] || {};
+      latestText = cleanStepSummaryText(last.summary) || String(last.name || '').trim() || (o.streamingText ? '正在输出回复…' : '');
     }
     const isOpen = liveKey ? (liveStepsOpenByKey.get(liveKey) === true) : false;
     const clickExpr = liveKey ? `toggleStepsWrap(this,'${esc(liveKey)}')` : `toggleStepsWrap(this,'')`;
     return UI.stepsDisclosure({
       summary,
       latest: latestText,
-      rowsHtml: buildStepRowsHtml(steps),
+      rowsHtml: buildStepRowsHtml(arr),
       open: isOpen,
+      live: isLive,
       liveKey,
       onclick: clickExpr,
     });
   }
 
-  function reconcileStepsWrap(slotEl, steps, liveKey) {
+  function reconcileStepsWrap(slotEl, steps, opt = {}) {
     if (!slotEl) return;
-    if (!steps || !steps.length) {
-      if (slotEl.firstChild) slotEl.innerHTML = '';
+    const o = (typeof opt === 'string') ? { liveKey: opt } : (opt || {});
+    const arr = Array.isArray(steps) ? steps : [];
+    const effCount = Math.max(Number(o.stepCount || 0), arr.length);
+    const isLive = Boolean(o.live);
+    const liveKey = o.liveKey ? String(o.liveKey) : '';
+
+    if (effCount <= 0) {
+      if (!isLive) {
+        if (slotEl.firstChild) slotEl.innerHTML = '';
+        return;
+      }
+      const phLabel = String(o.placeholderText || (o.streamingText ? '正在输出…' : '正在思考…'));
+      const phWrap = slotEl.querySelector(':scope > .steps-wrap.is-placeholder');
+      if (phWrap) {
+        phWrap.classList.toggle('is-live', true);
+        const sSpan = phWrap.querySelector('.steps-summary > span');
+        if (sSpan && sSpan.textContent !== phLabel) sSpan.textContent = phLabel;
+        return;
+      }
+      slotEl.innerHTML = UI.stepsDisclosure({ summary: phLabel, rowsHtml: '', live: true, collapsible: false });
       return;
     }
-    const sig = steps.map((s) => `${s.kind || ''}|${s.name || ''}|${String(s.summary || '').slice(0, 60)}`).join('\n');
+
+    const sig = `${effCount}|${isLive ? 1 : 0}|${o.streamingText ? 1 : 0}|` +
+      arr.map((s) => `${s.id || ''}|${s.kind || ''}|${s.name || ''}|${String(s.summary || '').slice(0, 60)}`).join('\n');
     let wrap = slotEl.querySelector(':scope > .steps-wrap');
-    if (!wrap) {
-      slotEl.innerHTML = stepsHtml(steps, { liveKey });
+    if (!wrap || wrap.classList.contains('is-placeholder')) {
+      slotEl.innerHTML = stepsHtml(arr, { ...o, stepCount: effCount, live: isLive, liveKey });
       wrap = slotEl.querySelector(':scope > .steps-wrap');
       if (wrap) wrap.dataset.stepsSig = sig;
       return;
     }
+    wrap.classList.toggle('is-live', isLive);
     if (wrap.dataset.stepsSig === sig) return;
     wrap.dataset.stepsSig = sig;
     const sumSpan = wrap.querySelector('.steps-summary > span');
-    const nextSummary = `已执行 ${steps.length} 步`;
+    const nextSummary = `已执行 ${effCount} 步`;
     if (sumSpan && sumSpan.textContent !== nextSummary) sumSpan.textContent = nextSummary;
-    const last = steps[steps.length - 1] || {};
-    const latestText = liveKey ? (cleanStepSummaryText(last.summary) || String(last.name || '').trim()) : '';
+    const last = arr[arr.length - 1] || {};
+    const latestText = (liveKey || isLive)
+      ? (cleanStepSummaryText(last.summary) || String(last.name || '').trim() || (o.streamingText ? '正在输出回复…' : ''))
+      : '';
     const toggleBtn = wrap.querySelector('.steps-toggle');
     let latestEl = wrap.querySelector('.steps-latest');
     if (latestText) {
@@ -2532,7 +2611,7 @@
     const listEl = wrap.querySelector('.steps-list');
     if (listEl) {
       const wasAtBottom = (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight) < 24;
-      listEl.innerHTML = buildStepRowsHtml(steps);
+      listEl.innerHTML = buildStepRowsHtml(arr);
       if (wasAtBottom) listEl.scrollTop = listEl.scrollHeight;
     }
   }
@@ -2601,9 +2680,15 @@
     el.dataset.msgPlanSig = msgPlanSig(m, allowPlanSteps);
     el.dataset.msgSig = sig;
 
-    if (!isUser && m.steps && m.steps.length) {
+    const isMsgLive = Boolean(!isUser && m.status === 'inProgress' && isLiveExecutionActive() && msgData && msgData.length && msgData[msgData.length - 1] === m);
+    if (!isUser && ((m.steps && m.steps.length) || Number(m.stepCount || 0) > 0 || isMsgLive)) {
       const tmp = document.createElement('div');
-      tmp.innerHTML = stepsHtml(m.steps);
+      tmp.innerHTML = stepsHtml(m.steps || [], {
+        stepCount: m.stepCount,
+        live: isMsgLive,
+        liveKey: isMsgLive ? `${curNode}|${curTab}|${cur}:msg:${key}` : '',
+        placeholderText: (m.text || '') ? '正在输出…' : '正在思考…',
+      });
       if (tmp.firstChild) el.appendChild(tmp.firstChild);
     }
 
@@ -2853,7 +2938,21 @@
     }
 
     let renderedPollPlanSteps = false;
-    if (isSessionRunningState(curLive) && !sseRenderedSteps) {
+    const liveActive = isLiveExecutionActive();
+    const hasInProgressTailMsg = Boolean(
+      isSessionRunningState(curLive) &&
+      msgData && msgData.length &&
+      msgData[msgData.length - 1] &&
+      msgData[msgData.length - 1].role === 'model' &&
+      msgData[msgData.length - 1].status === 'inProgress' &&
+      !(curLiveSteps && curLiveSteps.length) &&
+      curLiveStepCount <= 0
+    );
+    const shouldRenderPollLive = Boolean(
+      isSessionRunningState(curLive) && !sseRenderedSteps &&
+      ((curLiveSteps && curLiveSteps.length) || curLiveStepCount > 0 || (liveActive && !hasInProgressTailMsg))
+    );
+    if (shouldRenderPollLive) {
       let wrap = prevMap.get('poll_live');
       if (!wrap) {
         wrap = document.createElement('div');
@@ -2863,14 +2962,13 @@
       }
       const stepsSlot = wrap.querySelector('.poll-steps-slot');
       const planSlot = wrap.querySelector('.poll-plan-slot');
-      if (curLiveSteps && curLiveSteps.length) {
-        const lkey = `${curNode}|${curTab}|${cur}`;
-        reconcileStepsWrap(stepsSlot, curLiveSteps, lkey);
-      } else if (stepsSlot) {
-        if (!stepsSlot.querySelector('.steps-toggle.live-idle-hint')) {
-          stepsSlot.innerHTML = `<div class="steps-wrap"><span class="steps-toggle live-idle-hint" style="pointer-events:none"><span class="steps-summary">${ICON_THOUGHT}<span>正在思考与执行中…</span></span></span></div>`;
-        }
-      }
+      const lkey = `${curNode}|${curTab}|${cur}`;
+      reconcileStepsWrap(stepsSlot, curLiveSteps, {
+        liveKey: lkey,
+        live: liveActive,
+        stepCount: curLiveStepCount,
+        placeholderText: '正在思考与执行中…',
+      });
       if (planSlot && !sseRenderedPlanSteps && curLivePlanSteps && curLivePlanSteps.length && window.BridgeCards) {
         const existingCard = planSlot.querySelector('.ab-steps-card');
         if (existingCard && BridgeCards.updatePlanStepsCard(existingCard, curLivePlanSteps, { live: true })) {
@@ -3085,6 +3183,10 @@
       curWsPath = '';
       curLiveSource = '';
       curLiveSteps = [];
+      curLiveStepCount = 0;
+      curTurnCommittedStepCount = 0;
+      curLastActivityTs = 0;
+      curLastProgSig = '';
       curLivePlanSteps = [];
       curPendingInteractions = [];
       curInterruptedInfo = null;
@@ -3103,6 +3205,7 @@
       kbPinBottomUntil = 0;
       closePopMenus();
       renderQueuedTray();
+      renderInteractiveHost();
     } else {
       requestAnimationFrame(() => {
         const sc = document.getElementById('msgScroll');
@@ -3284,6 +3387,8 @@
         lastMsgTs: resolvedLastMsgTs,
         syncStamp: stamp,
         liveSteps: finalResp.liveSteps || [],
+        liveStepCount: Math.max(Number(finalResp.liveStepCount || 0), (finalResp.liveSteps || []).length),
+        turnCommittedStepCount: Number(finalResp.turnCommittedStepCount || 0),
         livePlanSteps: finalResp.livePlanSteps || [],
         lastTurnPlanSteps: finalResp.lastTurnPlanSteps || [],
         lastTurnPlanExplanation: finalResp.lastTurnPlanExplanation || '',
@@ -3571,6 +3676,22 @@
     curSubagents = data.subagents || [];
     curGoal = data.goal || null;
     curLiveSteps = isRunningNow ? (data.liveSteps || []) : [];
+    curLiveStepCount = isRunningNow ? Math.max(Number(data.liveStepCount || 0), curLiveSteps.length) : 0;
+    curTurnCommittedStepCount = isRunningNow ? Number(data.turnCommittedStepCount || 0) : 0;
+    const srvProgTs = Number(data.lastProgressTs || 0);
+    const srvProgSig = String(data.progressSig || '');
+    if (isRunningNow) {
+      if (curLastProgSig && srvProgSig && srvProgSig !== curLastProgSig) {
+        curLastActivityTs = Math.max(curLastActivityTs || 0, srvProgTs || 0, Date.now());
+      } else if (srvProgTs > 0) {
+        curLastActivityTs = Math.max(curLastActivityTs || 0, srvProgTs);
+      } else if (!curLastActivityTs) {
+        curLastActivityTs = Date.now();
+      }
+    } else {
+      curLastActivityTs = 0;
+    }
+    curLastProgSig = srvProgSig;
 
     hydratePlanStateFromPayload(id, data, merged, isRunningNow);
 
@@ -3667,6 +3788,10 @@
       busyQueueIds.clear();
       window.curInterruptedReason = '';
       curLiveSteps = [];
+      curLiveStepCount = 0;
+      curTurnCommittedStepCount = 0;
+      curLastActivityTs = 0;
+      curLastProgSig = '';
       curLivePlanSteps = [];
       curOrphanPlanSteps = [];
       curOrphanPlanExpl = '';
@@ -3700,6 +3825,11 @@
         if (cached.interruptedReason !== undefined) window.curInterruptedReason = cached.interruptedReason;
         const cachedRunningNow = isSessionRunningState(curLive);
         curLiveSteps = cachedRunningNow ? (cached.liveSteps || []) : [];
+        curLiveStepCount = cachedRunningNow ? Math.max(Number(cached.liveStepCount || 0), curLiveSteps.length) : 0;
+        curTurnCommittedStepCount = cachedRunningNow ? Number(cached.turnCommittedStepCount || 0) : 0;
+        const cachedProgTs = Number((metaLiveHint && metaLiveHint.lastProgressTs) || cached.lastProgressTs || cached.ts || 0);
+        curLastActivityTs = cachedRunningNow ? (cachedProgTs || Date.now()) : 0;
+        curLastProgSig = String((metaLiveHint && metaLiveHint.progressSig) || cached.progressSig || '');
         hydratePlanStateFromPayload(id, cached, msgData, cachedRunningNow);
         curPendingInteractions = cached.pendingInteractions || [];
         curQueuedMsgs = Array.isArray(cached.queuedMessages) ? cached.queuedMessages : [];
@@ -3801,9 +3931,10 @@
   let sseStreamRafId = 0;
   let sseRenderedPlanSteps = false;
   let sseRenderedSteps = false;
+  let sseThoughtClosed = false;
   const sseRenderedIids = new Set();
   const sseRenderedPlanFps = new Set();
-  let sseState = { text: '', steps: [], planSteps: [], planExplanation: '', planReview: null, interactions: [], source: '' };
+  let sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, interactions: [], source: '' };
 
   function resetSseBackoff() {
     sseFails = 0;
@@ -3830,9 +3961,10 @@
     sseStreamLastMdTs = 0;
     sseRenderedPlanSteps = false;
     sseRenderedSteps = false;
+    sseThoughtClosed = false;
     sseRenderedIids.clear();
     sseRenderedPlanFps.clear();
-    sseState = { text: '', steps: [], planSteps: [], planExplanation: '', planReview: null, interactions: [], source: '' };
+    sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, interactions: [], source: '' };
     const host = document.getElementById('sseStreamHost');
     if (host) host.innerHTML = '';
     if (!opt.silent && cur) renderInteractiveHost();
@@ -3906,8 +4038,10 @@
       return;
     }
 
-    const { text: remText, steps: remSteps } = dedupeSseAgainstMessages();
+    const { text: remText, steps: remSteps, stepCount: remStepCount } = dedupeSseAgainstMessages();
     const effSteps = remSteps.length ? remSteps : (curLiveSteps || []);
+    const effStepCount = remSteps.length ? remStepCount : Math.max(curLiveStepCount || 0, effSteps.length);
+    const liveActive = isLiveExecutionActive() && !sseHandOffPending;
     const { iids: committedIids, planFps: committedPlanFps } = getCommittedInteractionSets();
     const pendingIxs = (sseState.interactions || []).filter((ix) => {
       if (!ix || ix.status !== 'pending' || ix.kind === 'permission') return false;
@@ -3928,7 +4062,7 @@
       !committedPlanFps.has(planReviewFingerprint(prObj))
     );
     const activePlanSteps = (sseState.planSteps && sseState.planSteps.length) ? sseState.planSteps : curLivePlanSteps;
-    const hasContent = Boolean(remText || effSteps.length || (activePlanSteps && activePlanSteps.length) || showSsePlanReview || pendingIxs.length);
+    const hasContent = Boolean(remText || effStepCount > 0 || effSteps.length || liveActive || (activePlanSteps && activePlanSteps.length) || showSsePlanReview || pendingIxs.length);
     if (!hasContent) {
       if (host.firstChild) host.innerHTML = '';
       if (!opt.fromRenderMsgs) renderInteractiveHost();
@@ -3938,9 +4072,21 @@
     const wasNear = isNearBottom();
     const { stepsSlot, planSlot, bubbleSlot, cardsSlot } = ensureSseShell(host);
 
-    if (effSteps.length) {
+    const hasInProgressTailMsg = Boolean(
+      msgData && msgData.length &&
+      msgData[msgData.length - 1] &&
+      msgData[msgData.length - 1].role === 'model' &&
+      msgData[msgData.length - 1].status === 'inProgress' &&
+      effStepCount <= 0
+    );
+    if (effStepCount > 0 || effSteps.length || (liveActive && !hasInProgressTailMsg)) {
       const lkey = `${curNode}|${curTab}|${cur}`;
-      reconcileStepsWrap(stepsSlot, effSteps, lkey);
+      reconcileStepsWrap(stepsSlot, effSteps, {
+        liveKey: lkey,
+        live: liveActive,
+        stepCount: effStepCount,
+        streamingText: Boolean(remText),
+      });
       if (stepsSlot.firstChild) sseRenderedSteps = true;
     } else if (stepsSlot.firstChild) {
       stepsSlot.innerHTML = '';
@@ -4062,6 +4208,12 @@
             sseStreamRenderedLen = sseState.text.length;
           }
           sseState.steps = Array.isArray(d.steps) ? d.steps : [];
+          sseState.stepCount = Math.max(Number(d.stepCount || 0), sseState.steps.length);
+          sseState.stepsFromTurnStart = Boolean(d.stepsFromTurnStart !== undefined ? d.stepsFromTurnStart : (d.source !== 'desktop'));
+          sseThoughtClosed = false;
+          if (sseState.text || sseState.steps.length || d.source === 'bridge') curLastActivityTs = Date.now();
+          const snapDeduped = dedupeSseAgainstMessages();
+          syncHotLiveSteps(targetId, snapDeduped.steps, snapDeduped.stepCount);
           sseState.planSteps = Array.isArray(d.planSteps) ? d.planSteps : [];
           sseState.planExplanation = d.explanation || '';
           if (sseState.planSteps.length) {
@@ -4106,11 +4258,16 @@
           if (sseStreamRafId) { cancelAnimationFrame(sseStreamRafId); sseStreamRafId = 0; }
           sseHandOffPending = false;
           if (sseHandOffTimer) { clearTimeout(sseHandOffTimer); sseHandOffTimer = null; }
-          sseState = { text: '', steps: [], planSteps: [], planExplanation: '', planReview: null, interactions: [], source: sseState.source || curLiveSource || 'bridge' };
+          sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, interactions: [], source: sseState.source || curLiveSource || 'bridge' };
           sseStreamRenderedLen = 0;
           sseStreamLastMdTs = 0;
           sseRenderedPlanSteps = false;
           sseRenderedSteps = false;
+          sseThoughtClosed = false;
+          curLiveSteps = [];
+          curLiveStepCount = 0;
+          curTurnCommittedStepCount = 0;
+          curLastActivityTs = Date.now();
           sseRenderedIids.clear();
           sseRenderedPlanFps.clear();
           if (typeof d.queuePaused === 'boolean') curQueuePaused = d.queuePaused;
@@ -4137,17 +4294,31 @@
           loadList({ silent: true, force: true });
         } else if (d.type === 'delta') {
           sseHasReceivedEvent = true;
+          sseThoughtClosed = true;
+          curLastActivityTs = Date.now();
           sseState.text += d.text || '';
           scheduleSseRender();
         } else if (d.type === 'step' && d.step) {
           sseHasReceivedEvent = true;
-          const idx = d.step.id ? sseState.steps.findIndex((x) => x.id === d.step.id) : -1;
-          if (idx >= 0) sseState.steps[idx] = Object.assign({}, sseState.steps[idx], d.step);
-          else sseState.steps.push(d.step);
-          sseState.steps = sseState.steps.slice(-40);
+          curLastActivityTs = Date.now();
+          const stArr = sseState.steps;
+          const idx = d.step.id ? stArr.findIndex((x) => x.id === d.step.id) : -1;
+          if (idx >= 0) {
+            stArr[idx] = Object.assign({}, stArr[idx], d.step);
+          } else if (!d.step.id && d.step.kind === 'thought' && !sseThoughtClosed && stArr.length && stArr[stArr.length - 1].kind === 'thought') {
+            stArr[stArr.length - 1] = Object.assign({}, stArr[stArr.length - 1], d.step);
+          } else {
+            stArr.push(d.step);
+          }
+          sseThoughtClosed = (d.step.kind !== 'thought');
+          if (stArr.length > 500) sseState.steps = stArr.slice(-500);
+          sseState.stepCount = Math.max(Number(d.stepCount || 0), sseState.steps.length);
+          const stepDeduped = dedupeSseAgainstMessages();
+          syncHotLiveSteps(targetId, stepDeduped.steps, stepDeduped.stepCount);
           renderSseStream();
         } else if (d.type === 'plan_steps' && Array.isArray(d.planSteps)) {
           sseHasReceivedEvent = true;
+          curLastActivityTs = Date.now();
           sseState.planSteps = d.planSteps;
           sseState.planExplanation = d.explanation || '';
           curLivePlanSteps = d.planSteps.slice();
@@ -4159,6 +4330,7 @@
           else renderSseStream();
         } else if (d.type === 'plan_delta' || d.type === 'plan_review') {
           sseHasReceivedEvent = true;
+          curLastActivityTs = Date.now();
           if (d.planReview) sseState.planReview = d.planReview;
           renderSseStream();
         } else if (d.type === 'interaction' && d.interaction) {
@@ -4758,7 +4930,7 @@
       const sl = document.getElementById('sideList');
       if (sl) savedSideScroll = sl.scrollTop;
     }
-    closeSse();
+    closeSse({ silent: true });
     resetSseBackoff(); sseLastEid = 0;
     cur = id;
     resetActiveChatTransientState();
@@ -4791,7 +4963,7 @@
       syncLayoutState();
       return;
     }
-    closeSse();
+    closeSse({ silent: true });
     if (wsDrawerOpen) toggleWsDrawer(false);
     if (history.state && history.state.abNav && history.state.fromList && history.state.depth > 0) {
       history.back();
@@ -4861,7 +5033,7 @@
     }
 
     cur = targetId || '';
-    closeSse(); resetSseBackoff(); sseLastEid = 0;
+    closeSse({ silent: true }); resetSseBackoff(); sseLastEid = 0;
     if (!cur) {
       resetActiveChatTransientState(); msgSignature = '';
       syncLayoutState();
@@ -5803,6 +5975,9 @@
     const sendCur = cur;
     if (!isSessionRunningState(curLive)) {
       curLiveSteps = [];
+      curLiveStepCount = 0;
+      curTurnCommittedStepCount = 0;
+      curLastActivityTs = Date.now();
       curLivePlanSteps = [];
       curOrphanPlanSteps = [];
       curOrphanPlanExpl = '';
@@ -5872,6 +6047,7 @@
         if (cur === nextId) {
           curLive = 'running';
           curLiveSource = 'bridge';
+          curLastActivityTs = Date.now();
           resetSseBackoff();
           updateStopAndLiveUI();
           syncSseStream();
@@ -7688,6 +7864,11 @@
         quotaUiTimer = setInterval(() => {
           renderAllQuotaRings();
           refreshMessageAgoLabels();
+          if (cur && isSessionRunningState(curLive) && !sseSource && !isLiveExecutionActive()) {
+            renderSseStream();
+            renderInteractiveHost();
+            renderMsgs();
+          }
         }, 30000);
       }
       if (cur) ensureModelCatalog(bootNode2, bootTab2);
