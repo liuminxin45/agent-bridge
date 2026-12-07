@@ -45,6 +45,7 @@ _REFERER_PROXY_RE = re.compile(
 _MAX_REWRITE_BYTES = 10 * 1024 * 1024
 _MAX_REQ_BODY_BYTES = 64 * 1024 * 1024
 _POOL_IDLE_MAX_SEC = 25.0
+_LOOPBACK_POOL_IDLE_MAX_SEC = 4.0
 _STALE_CONN_ERRORS = (
     http.client.RemoteDisconnected,
     http.client.BadStatusLine,
@@ -578,6 +579,27 @@ def _open_upstream_socket(scheme, host, port, proxy_url=None, insecure_tls=True,
 
 # ---------- Keep-Alive Upstream HTTP Pool ----------
 
+def _set_tcp_nodelay(sock):
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+class _FastHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        super().connect()
+        _set_tcp_nodelay(self.sock)
+
+
+class _FastHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        super().connect()
+        _set_tcp_nodelay(self.sock)
+
+
 class _SocksHTTPConnection(http.client.HTTPConnection):
     def __init__(self, host, port, proxy_url, timeout=15):
         super().__init__(host, port=port, timeout=timeout)
@@ -585,6 +607,7 @@ class _SocksHTTPConnection(http.client.HTTPConnection):
 
     def connect(self):
         self.sock = _open_socks5_socket(self._proxy_url, self.host, self.port, timeout=self.timeout)
+        _set_tcp_nodelay(self.sock)
 
 
 class _SocksHTTPSConnection(http.client.HTTPSConnection):
@@ -594,6 +617,7 @@ class _SocksHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self):
         sock = _open_socks5_socket(self._proxy_url, self.host, self.port, timeout=self.timeout)
+        _set_tcp_nodelay(sock)
         try:
             self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
         except Exception:
@@ -634,6 +658,7 @@ class _UpstreamHostPool:
         self.port = int(port)
         self.proxy_url = proxy_url or ""
         self.insecure_tls = bool(insecure_tls)
+        self._idle_max_sec = _LOOPBACK_POOL_IDLE_MAX_SEC if _is_loopback_host(host) else _POOL_IDLE_MAX_SEC
         self._q = queue.LifoQueue(maxsize=maxsize)
 
     def _new_conn(self, timeout):
@@ -641,8 +666,8 @@ class _UpstreamHostPool:
         tls_ctx = _make_ssl_ctx(self.insecure_tls) if self.scheme == "https" else None
         if not px:
             if self.scheme == "https":
-                return http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=tls_ctx)
-            return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+                return _FastHTTPSConnection(self.host, self.port, timeout=timeout, context=tls_ctx)
+            return _FastHTTPConnection(self.host, self.port, timeout=timeout)
 
         pu = urlsplit(px)
         ps = (pu.scheme or "http").lower()
@@ -654,9 +679,9 @@ class _UpstreamHostPool:
         phost = pu.hostname
         pport = pu.port or (443 if ps == "https" else 8080)
         if ps == "https":
-            conn = http.client.HTTPSConnection(phost, pport, timeout=timeout, context=_make_ssl_ctx(False))
+            conn = _FastHTTPSConnection(phost, pport, timeout=timeout, context=_make_ssl_ctx(False))
         else:
-            conn = http.client.HTTPConnection(phost, pport, timeout=timeout)
+            conn = _FastHTTPConnection(phost, pport, timeout=timeout)
         if self.scheme == "https":
             auth = _proxy_auth_header(px)
             hdrs = {"Proxy-Authorization": auth} if auth else None
@@ -677,7 +702,7 @@ class _UpstreamHostPool:
             sock = getattr(conn, "sock", None)
             if (
                 (pending_resp is None or pending_resp.isclosed())
-                and idle_age <= _POOL_IDLE_MAX_SEC
+                and idle_age <= self._idle_max_sec
                 and _is_pooled_socket_alive(sock)
             ):
                 try:
@@ -1138,6 +1163,43 @@ PROXY_SHIM_JS = r"""(function(){
     }
   }catch(e){}
 
+  try{
+    if(navigator && navigator.serviceWorker){
+      var swProto = Object.getPrototypeOf(navigator.serviceWorker) || navigator.serviceWorker;
+      var swPrefix = prefix ? (prefix.charAt(0) === '/' ? prefix : '/' + prefix) : '';
+      try{
+        Object.defineProperty(navigator.serviceWorker, 'register', {
+          configurable: true,
+          value: function(){ return Promise.reject(new Error('ServiceWorker disabled inside AgentBridge proxy')); }
+        });
+      }catch(eReg){
+        if(swProto && swProto.register){
+          swProto.register = function(){ return Promise.reject(new Error('ServiceWorker disabled inside AgentBridge proxy')); };
+        }
+      }
+      var origGetRegs = navigator.serviceWorker.getRegistrations && navigator.serviceWorker.getRegistrations.bind(navigator.serviceWorker);
+      if(origGetRegs){
+        var wrappedGetRegs = function(){
+          return origGetRegs().then(function(regs){
+            if(!swPrefix || !Array.isArray(regs)) return [];
+            var scopedBase = location.origin + swPrefix + '/';
+            return regs.filter(function(r){ return r && typeof r.scope === 'string' && r.scope.indexOf(scopedBase) === 0; });
+          }).catch(function(){ return []; });
+        };
+        try{
+          Object.defineProperty(navigator.serviceWorker, 'getRegistrations', {
+            configurable: true,
+            value: wrappedGetRegs
+          });
+        }catch(eRegs){
+          if(swProto && swProto.getRegistrations){
+            swProto.getRegistrations = wrappedGetRegs;
+          }
+        }
+      }
+    }
+  }catch(e){}
+
   function notifyParent(){
     try{
       if(window.parent && window.parent !== window){
@@ -1575,7 +1637,13 @@ def _build_upstream_req_headers(handler, cur_scheme, cur_netloc, prefix, cur_bas
     if ref:
         hdrs["Referer"] = ref
     if not for_ws:
-        hdrs["Accept-Encoding"] = "gzip, deflate"
+        client_ae = (handler.headers.get("Accept-Encoding") or "").lower()
+        encs = []
+        if "gzip" in client_ae:
+            encs.append("gzip")
+        if "deflate" in client_ae:
+            encs.append("deflate")
+        hdrs["Accept-Encoding"] = ", ".join(encs) if encs else "identity"
     return hdrs
 
 
@@ -1755,6 +1823,7 @@ def _stream_sse_body(handler, resp, conn=None):
 
 
 def _handle_local_http_proxy(handler, method, mount, cur_scheme, cur_netloc, path_qs, prefix, cur_base_prefix):
+    _set_tcp_nodelay(getattr(handler, "connection", None))
     primary_scheme, primary_netloc, _ = split_mount_url(mount["url"])
     proxy_external = bool(mount.get("proxyExternal", True))
     insecure_tls = bool(mount.get("insecureTls", True))
@@ -1772,7 +1841,7 @@ def _handle_local_http_proxy(handler, method, mount, cur_scheme, cur_netloc, pat
 
     target_url = f"{cur_scheme}://{cur_netloc}{path_qs}"
     px = resolve_proxy_for_url(target_url, use_system_proxy=use_sys_proxy)
-    timeout = 45 if method in ("POST", "PUT", "PATCH", "DELETE") else 25
+    timeout = 60 if method in ("POST", "PUT", "PATCH", "DELETE") else 30
 
     try:
         pool, conn, resp, _ = _upstream_open(
@@ -1918,6 +1987,11 @@ def _handle_local_http_proxy(handler, method, mount, cur_scheme, cur_netloc, pat
             elif status not in (204, 304) and method != "HEAD":
                 handler.send_header("Content-Length", "0")
             handler.end_headers()
+            handler.wfile.flush()
+            try:
+                resp.read()
+            except Exception:
+                pass
             reusable = (resp.getheader("Connection") or "").lower() != "close" and not resp.will_close
             return
 
@@ -1956,6 +2030,7 @@ def _handle_local_http_proxy(handler, method, mount, cur_scheme, cur_netloc, pat
 # ---------- 1-Hop Remote Node Relay (/n/<nid>/p/...) ----------
 
 def _handle_remote_relay(handler, method, node, remote_subpath, query):
+    _set_tcp_nodelay(getattr(handler, "connection", None))
     node_url = (node.get("url") or "").rstrip("/")
     nu = urlsplit(node_url)
     r_scheme = (nu.scheme or "http").lower()
@@ -2034,7 +2109,7 @@ def _handle_remote_relay(handler, method, node, remote_subpath, query):
     if req_body is not None:
         req_hdrs["Content-Length"] = str(len(req_body))
 
-    timeout = 45 if method in ("POST", "PUT", "PATCH", "DELETE") else 25
+    timeout = 70 if method in ("POST", "PUT", "PATCH", "DELETE") else 35
     try:
         # Bypass system proxy for Tailscale inter-node calls (proxy_url=None)
         pool, conn, resp, _ = _upstream_open(
@@ -2065,6 +2140,11 @@ def _handle_remote_relay(handler, method, node, remote_subpath, query):
             elif status not in (204, 304) and method != "HEAD":
                 handler.send_header("Content-Length", "0")
             handler.end_headers()
+            handler.wfile.flush()
+            try:
+                resp.read()
+            except Exception:
+                pass
             reusable = (resp.getheader("Connection") or "").lower() != "close" and not resp.will_close
             return
 
