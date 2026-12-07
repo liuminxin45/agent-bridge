@@ -139,15 +139,19 @@ function Wait-ReleaseWorkflow([string]$Tag, [datetime]$StartedUtc, [int]$Timeout
                 break
             }
         }
-        $relJson = gh release view $Tag --json tagName,isDraft 2>$null
-        if ($LASTEXITCODE -eq 0 -and $relJson) {
-            try {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $relJson = gh release view $Tag --json tagName,isDraft 2>$null
+            if ($LASTEXITCODE -eq 0 -and $relJson) {
                 $relObj = $relJson | ConvertFrom-Json
                 if ($relObj.tagName -eq $Tag -and -not $relObj.isDraft) {
                     Write-Host "  已检测到 Release $Tag 发布完成。"
                     return
                 }
-            } catch {}
+            }
+        } catch {} finally {
+            $ErrorActionPreference = $prevEap
         }
         Start-Sleep -Seconds 3
     }
