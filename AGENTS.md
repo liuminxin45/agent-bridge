@@ -37,3 +37,7 @@
 
 - **防重复触发与验收闭环**：`.\release.ps1` 会先运行 `scripts/build_release.py --check-only` 预检，提交 `VERSION` 时自动附加 `[skip release]` 避免分支与 `v*` Tag 重复触发，再实时跟踪 `release.yml` 执行状态并通过 `gh release view` 校验 3 个 Release 制品非空发布。
 - **辅助参数**：`.\release.ps1 -DryRun` 仅做预检与版本号预览；`.\release.ps1 -VerifyOnly -Version 0.4.0` 仅校验指定 Release 制品是否完整。
+
+## UI 与交互设计规范
+
+所有前端样式、图标、Tooltip 交互、无边界渐变顶栏、M3 柔和动效与静态缓存版本同步要求均记录在 [docs/UI_DESIGN_SPEC.md](docs/UI_DESIGN_SPEC.md)。改动任意 `index.html` / `static/app/*` / 品牌图标前请先阅读并遵守该规范。

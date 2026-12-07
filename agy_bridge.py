@@ -36,6 +36,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 
@@ -54,7 +55,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, unquote, urlencode
+from urllib.parse import urlparse, parse_qs, unquote, urlencode, quote
 
 from bridge import (
     BridgeError,
@@ -65,9 +66,12 @@ from bridge import (
     compute_ver,
     dispatch_web_proxy,
     err_response,
+    fetch_agy_quota,
+    fetch_codex_quota,
     get_event_bus,
     get_interaction_manager,
     get_sse_buffer,
+    get_turn_queue,
     get_update_manager,
     get_web_mount_store,
     pool_request,
@@ -102,6 +106,63 @@ def _ix_mgr():
 
 def _sse_buf():
     return get_sse_buffer()
+
+
+def _turn_q():
+    return get_turn_queue()
+
+
+_ext_queue_lock = threading.Lock()
+_ext_queue_watchers = set()
+
+
+def _emit_queue_state(agent, sid, ev_type="queue_updated", **extra):
+    q_snap = _turn_q().list_items(agent, sid)
+    payload = {"type": ev_type, "queuedMessages": q_snap, **extra}
+    if agent == "codex":
+        _codex_stream_emit(sid, payload)
+    elif agent == "agy":
+        _agy_stream_emit(sid, payload)
+    return q_snap
+
+
+def _ensure_external_queue_watcher(agent, sid):
+    """Watch external desktop run for finish and auto-dispatch queued user messages in order."""
+    if agent != "agy":
+        return
+    key = (agent, sid)
+    with _ext_queue_lock:
+        if key in _ext_queue_watchers:
+            return
+        _ext_queue_watchers.add(key)
+
+    def _watch():
+        try:
+            idle_streak = 0
+            while True:
+                if _agy_is_running(sid):
+                    return
+                if not _turn_q().list_items("agy", sid):
+                    return
+                if not _agy_is_externally_running(sid):
+                    idle_streak += 1
+                    if idle_streak >= 2:
+                        nxt, _ = _turn_q().pop_next("agy", sid)
+                        _emit_queue_state("agy", sid, "queue_updated")
+                        if nxt:
+                            _emit_queue_state("agy", sid, "queued_dispatched", item=_turn_q().to_public(nxt))
+                            agy_send(sid, nxt.get("text", ""), attachments=nxt.get("attachments") or [], mid=nxt.get("mid", ""))
+                        return
+                else:
+                    idle_streak = 0
+                time.sleep(0.8)
+        except Exception:
+            pass
+        finally:
+            with _ext_queue_lock:
+                _ext_queue_watchers.discard(key)
+
+    threading.Thread(target=_watch, daemon=True).start()
 
 
 def _mounts():
@@ -300,35 +361,49 @@ def resolve_ls_exe():
 
 
 _agy_cli_lock = threading.Lock()
-_agy_ver_cache = {}  # (exe_path, mtime) -> version str
+_agy_ver_cache = {}  # (exe_path, mtime) -> version str (only non-empty cached)
+_agy_cli_last_ok_ver = ""
 _agy_cli_cache = (None, 0.0)
 
 
-def _agy_cli_version(exe_path):
-    """读取 `agy --version` 并按路径+mtime 缓存。"""
+def _agy_cli_version_detail(exe_path):
+    """读取 `agy --version`，返回 (version_str, timed_out)；绝不永久缓存空值/失败。"""
+    global _agy_cli_last_ok_ver
     try:
         mtime = os.path.getmtime(exe_path)
     except OSError:
-        return ""
+        return "", False
     cache_key = (os.path.normcase(os.path.realpath(exe_path)), mtime)
     with _agy_cli_lock:
         cached = _agy_ver_cache.get(cache_key)
-    if cached is not None:
-        return cached
+    if cached:
+        return cached, False
     ver = ""
+    timed_out = False
     try:
         r = subprocess.run(
             [exe_path, "--version"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         out = (r.stdout or "").strip() or (r.stderr or "").strip()
         if r.returncode == 0 and out:
             ver = out.splitlines()[0].strip()
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        ver = ""
     except Exception:
         ver = ""
-    with _agy_cli_lock:
-        _agy_ver_cache[cache_key] = ver
+    if ver:
+        with _agy_cli_lock:
+            _agy_ver_cache[cache_key] = ver
+            _agy_cli_last_ok_ver = ver
+    return ver, timed_out
+
+
+def _agy_cli_version(exe_path):
+    """读取 `agy --version` 并按路径+mtime 缓存有效版本（失败不缓存）。"""
+    ver, _ = _agy_cli_version_detail(exe_path)
     return ver
 
 
@@ -443,13 +518,13 @@ def _codex_version_key(exe_path):
     cache_key = (os.path.normcase(os.path.realpath(exe_path)), mtime)
     with _codex_exe_lock:
         cached = _codex_ver_cache.get(cache_key)
-    if cached is not None:
+    if cached is not None and cached != (0, 0, 0, 0, 0):
         return cached
     ver = (0, 0, 0, 0, 0)
     try:
         r = subprocess.run(
             [exe_path, "--version"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=12,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         out = (r.stdout or "") + "\n" + (r.stderr or "")
@@ -464,8 +539,9 @@ def _codex_version_key(exe_path):
             ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if pre else 1, pre_num)
     except Exception:
         ver = (0, 0, 0, 0, 0)
-    with _codex_exe_lock:
-        _codex_ver_cache[cache_key] = ver
+    if ver != (0, 0, 0, 0, 0):
+        with _codex_exe_lock:
+            _codex_ver_cache[cache_key] = ver
     return ver
 
 
@@ -1425,18 +1501,22 @@ def _turn_recover_interrupted_on_startup():
 
 
 def _reap_stale_turns_loop():
-    """定时检查托管的子进程是否已退出但状态未回收，防止僵尸会话卡死重启排空。"""
+    """定时检查托管的子进程是否已退出或取消超时但状态未回收，防止僵尸会话卡死重启排空与后续发送。"""
     while True:
         time.sleep(5)
         now = time.time()
+        now_mono = time.monotonic()
         reaped = []
         try:
             with _agy_turns_lock:
                 for cid, state in list(_agy_active_turns.items()):
                     proc = state.get("proc")
-                    if proc and proc.poll() is not None:
+                    cancel_hung = bool(state.get("cancel_sent") and state.get("cancel_ts") and (now_mono - float(state.get("cancel_ts") or 0)) >= 15.0)
+                    if cancel_hung and proc and proc.poll() is None:
+                        _agy_acp_close_proc(proc, state.get("stdin_lock"))
+                    if cancel_hung or (proc and proc.poll() is not None):
                         ex = state.setdefault("_exited_at", now)
-                        if now - ex >= 4.0:
+                        if cancel_hung or (now - ex >= 4.0):
                             _agy_active_turns.pop(cid, None)
                             reaped.append(("agy", cid, state))
             with _codex_turns_lock:
@@ -1473,9 +1553,9 @@ def session_recover(agent, sid, action, prompt=""):
     if act not in ("continue", "retry", "dismiss"):
         raise ValueError("不支持的恢复操作")
     info = _turn_interrupted_info(agent, sid) or {}
-    _turn_clear_interrupted(agent, sid)
-    _wal.clear(agent, sid)
     if act == "dismiss":
+        _turn_clear_interrupted(agent, sid)
+        _wal.clear(agent, sid)
         return {"ok": True, "id": sid, "agent": agent, "action": "dismiss"}
 
     send_text = str(prompt or "").strip()
@@ -1509,7 +1589,11 @@ def session_recover(agent, sid, action, prompt=""):
         res = wb_api.send(sid, send_text, mid="rec_" + uuid.uuid4().hex[:10])
     else:
         raise ValueError("未知 Agent 类型")
-    return {"ok": bool(res.get("ok", True)), "id": res.get("id", sid), "action": act, "result": res}
+    ok = bool(res.get("ok", True))
+    if ok:
+        _turn_clear_interrupted(agent, sid)
+        _wal.clear(agent, sid)
+    return {"ok": ok, "id": res.get("id", sid), "action": act, "error": res.get("error", ""), "result": res}
 
 
 def _active_bridge_turns():
@@ -1971,7 +2055,74 @@ def _agy_cid_lock(cid):
 
 def _agy_is_running(cid):
     with _agy_turns_lock:
-        return cid in _agy_active_turns
+        state = _agy_active_turns.get(cid)
+        if not state:
+            return False
+        proc = state.get("proc")
+        if proc and proc.poll() is not None and not state.get("queue"):
+            return False
+        return True
+
+
+def _agy_transcript_tail_running(cid, max_age_s=180):
+    """通过 transcript.jsonl 尾部快速识别桌面端（或外部 CLI）是否正在进行尚未完成的一轮对话。"""
+    tp = _agy_transcript_path(cid)
+    if not tp:
+        return False
+    try:
+        st = os.stat(tp)
+    except OSError:
+        return False
+    age = time.time() - st.st_mtime
+    if age < -5 or age > max_age_s or st.st_size <= 0:
+        return False
+    try:
+        read_bytes = min(int(st.st_size), 65536)
+        with open(tp, "rb") as f:
+            if st.st_size > read_bytes:
+                f.seek(st.st_size - read_bytes)
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    lines = chunk.splitlines()
+    if st.st_size > read_bytes and lines:
+        lines = lines[1:]
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            o = json.loads(raw)
+        except Exception:
+            continue
+        typ = str(o.get("type") or "")
+        src = str(o.get("source") or "")
+        if typ in ("SYSTEM_MESSAGE", "CHECKPOINT"):
+            continue
+        if typ == "PLANNER_RESPONSE":
+            if (o.get("content") or "").strip():
+                return False
+            tcs = o.get("tool_calls") or []
+            if any(str((tc or {}).get("name") or "").lower() in ("ask_question", "exit_plan_mode") for tc in tcs if isinstance(tc, dict)):
+                return False
+            return True
+        if typ == "USER_INPUT" and src == "USER_EXPLICIT":
+            return True
+        if typ == "GENERIC":
+            return True
+        if typ == "ERROR_MESSAGE":
+            return age < 45
+    return False
+
+
+def _agy_is_externally_running(cid, summary_dict=None):
+    """判断会话是否正在桥接之外（如 Antigravity 桌面端）运行中。"""
+    if _agy_is_running(cid):
+        return False
+    if isinstance(summary_dict, dict):
+        if "RUNNING" in str(summary_dict.get("status") or "") or bool(summary_dict.get("not_fully_idle")):
+            return True
+    return _agy_transcript_tail_running(cid)
 
 
 def _agy_acp_cmd(agy_exe, app_data_dir, mode=""):
@@ -2112,7 +2263,7 @@ def _agy_acp_apply_prefs(call_fn, cid, prefs, next_id, session_info=None):
     return next_id, merged
 
 
-def _agy_acp_open_session(agy_exe, app_data_dir, cid, cwd, timeout=20, mode="", prefs=None, create_new=False):
+def _agy_acp_open_session(agy_exe, app_data_dir, cid, cwd, timeout=25, mode="", prefs=None, create_new=False):
     """启动 agy acp 并完成 initialize + session/resume（或 session/new）。"""
     proc = subprocess.Popen(
         _agy_acp_cmd(agy_exe, app_data_dir, mode=mode),
@@ -2177,13 +2328,13 @@ def _agy_acp_open_session(agy_exe, app_data_dir, cid, cwd, timeout=20, mode="", 
         r_init = _call(
             1, "initialize",
             {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "agy-bridge", "version": "2.0"}},
-            call_timeout=min(12, timeout),
+            call_timeout=min(20, timeout),
         )
         if "error" in r_init:
             raise RuntimeError(_agy_acp_err_text(r_init, "ACP initialize 失败"))
 
         if create_new:
-            r_new = _call(2, "session/new", {"cwd": cwd, "mcpServers": []}, call_timeout=min(15, timeout))
+            r_new = _call(2, "session/new", {"cwd": cwd, "mcpServers": []}, call_timeout=min(25, timeout))
             next_id = 3
             if "error" in r_new:
                 tail = " | ".join(stderr_lines)
@@ -2192,10 +2343,10 @@ def _agy_acp_open_session(agy_exe, app_data_dir, cid, cwd, timeout=20, mode="", 
             session_info = r_new.get("result") or {}
             cid = session_info.get("sessionId") or cid
         else:
-            r_res = _call(2, "session/resume", {"sessionId": cid, "cwd": cwd, "mcpServers": []}, call_timeout=min(15, timeout))
+            r_res = _call(2, "session/resume", {"sessionId": cid, "cwd": cwd, "mcpServers": []}, call_timeout=min(25, timeout))
             next_id = 3
             if "error" in r_res:
-                r_load = _call(3, "session/load", {"sessionId": cid, "cwd": cwd, "mcpServers": []}, call_timeout=min(15, timeout))
+                r_load = _call(3, "session/load", {"sessionId": cid, "cwd": cwd, "mcpServers": []}, call_timeout=min(25, timeout))
                 next_id = 4
                 if "error" in r_load:
                     tail = " | ".join(stderr_lines)
@@ -2220,12 +2371,27 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
     msg_q = state["msg_q"]
     stderr_lines = state["stderr_lines"]
     turn_started_ms = int(time.time() * 1000)
+    last_activity_ts = time.monotonic()
+    cancel_deadline = 0.0
+    try:
+        idle_limit = max(60.0, float(os.environ.get("AGY_ACP_IDLE_TIMEOUT_S", "600") or 600))
+    except Exception:
+        idle_limit = 600.0
     _emit_bus_event("session.turn.started", subject=f"agy:{cid}", agent="agy", sessionId=cid, mode=state.get("mode", "default"))
     try:
         while True:
             try:
                 line = msg_q.get(timeout=1.0)
             except queue.Empty:
+                now_mono = time.monotonic()
+                if state.get("cancel_sent"):
+                    if not cancel_deadline:
+                        cancel_deadline = float(state.get("cancel_ts") or now_mono) + 10.0
+                    if now_mono >= cancel_deadline:
+                        if not cur_done_ev.is_set():
+                            cur_res.update({"ok": True, "transport": "agy-acp", "interrupted": True})
+                            _agy_stream_emit(cid, {"type": "done", "interrupted": True})
+                        break
                 if proc.poll() is not None and msg_q.empty():
                     if not cur_done_ev.is_set():
                         tail = " | ".join(stderr_lines)
@@ -2234,7 +2400,15 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                         _agy_stream_emit(cid, {"type": "error", "error": err, "err": err_response(RuntimeError(err), agent="agy")["err"]})
                         _emit_bus_event("session.turn.failed", subject=f"agy:{cid}", agent="agy", sessionId=cid, error=err)
                     break
+                if (now_mono - last_activity_ts) >= idle_limit and proc.poll() is None:
+                    if not cur_done_ev.is_set():
+                        err = "ACP 长时间无响应，已自动中止以便恢复"
+                        cur_res.update({"ok": False, "error": err})
+                        _agy_stream_emit(cid, {"type": "error", "error": err, "err": err_response(RuntimeError(err), agent="agy")["err"]})
+                        _emit_bus_event("session.turn.failed", subject=f"agy:{cid}", agent="agy", sessionId=cid, error=err)
+                    break
                 continue
+            last_activity_ts = time.monotonic()
             if line is None:
                 if not cur_done_ev.is_set():
                     tail = " | ".join(stderr_lines)
@@ -2275,15 +2449,29 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                                     durationMs=int(time.time() * 1000) - turn_started_ms)
                 cur_done_ev.set()
 
-                next_item = None
+                next_raw = None
                 with _agy_turns_lock:
-                    if state["queue"] and not state["cancel_sent"]:
-                        next_item = state["queue"].popleft()
-                    elif _agy_active_turns.get(cid) is state:
+                    if not state["cancel_sent"]:
+                        next_raw, _ = _turn_q().pop_next("agy", cid)
+                    if next_raw is None and _agy_active_turns.get(cid) is state:
                         _agy_active_turns.pop(cid, None)
-                if next_item is None:
+                if next_raw is None:
                     break
-                next_blocks, cur_done_ev, cur_res = next_item
+                import attachments as att_mod
+                next_blocks, next_metas = att_mod.build_agy_prompt_blocks(next_raw.get("text", ""), next_raw.get("attachments") or [])
+                if not next_blocks:
+                    continue
+                if next_metas:
+                    att_mod.record_msg_attachments(cid, next_raw.get("text", ""), next_metas)
+                with _agy_turns_lock:
+                    waiter = (state.get("waiters") or {}).pop(next_raw["id"], None)
+                if waiter:
+                    cur_done_ev, cur_res = waiter
+                else:
+                    cur_done_ev = threading.Event()
+                    cur_res = {}
+                _emit_queue_state("agy", cid, "queue_updated")
+                _emit_queue_state("agy", cid, "queued_dispatched", item=_turn_q().to_public(next_raw))
                 turn_started_ms = int(time.time() * 1000)
                 with _agy_stream_lock:
                     _agy_live_state[cid] = {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": turn_started_ms, "seq": 0}
@@ -2304,12 +2492,10 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                     cur_done_ev.set()
                     break
     finally:
-        leftover = []
         with _agy_turns_lock:
             if _agy_active_turns.get(cid) is state:
                 _agy_active_turns.pop(cid, None)
-            while state["queue"]:
-                leftover.append(state["queue"].popleft())
+            waiters = dict(state.pop("waiters", {}) or {})
         with _agy_stream_lock:
             _agy_live_state.pop(cid, None)
         _ix_mgr().expire_session("agy", cid)
@@ -2327,9 +2513,10 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
             if not cur_res:
                 cur_res.update({"ok": False, "error": "ACP 会话提前结束"})
             cur_done_ev.set()
-        for _, q_ev, q_res in leftover:
-            q_res.update({"ok": False, "error": "会话已结束或被中断，排队消息未发送"})
-            q_ev.set()
+        for q_ev, q_res in waiters.values():
+            if not q_ev.is_set():
+                q_res.update({"ok": False, "error": "会话已结束或被中断，排队消息未发送"})
+                q_ev.set()
         close_id = state["next_id"]
         state["next_id"] += 1
         _agy_acp_close_proc(proc, stdin_lock, cid=cid, close_id=close_id)
@@ -2339,7 +2526,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
             pass
 
 
-def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=False):
+def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=False, mid=""):
     """通过官方 Antigravity CLI (`agy acp`) 向指定会话发送消息（支持图片与文件附件）。"""
     import attachments as att_mod
     prompt_blocks, att_metas = att_mod.build_agy_prompt_blocks(content, attachments)
@@ -2365,6 +2552,9 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
     cid = _draft_resolve_id(cid)
     queued_ev = None
     queued_res = None
+    queued_pub_item = None
+    queued_list_snap = None
+    steer_interrupted = False
 
     def _start_acp_prompt(target_cid, app_dir, proc, stdin_lock, msg_q, stderr_lines, next_id, mode=""):
         prompt_id = next_id
@@ -2376,7 +2566,7 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
             "app_data_dir": app_dir,
             "mode": mode,
             "next_id": next_id + 1,
-            "queue": deque(),
+            "waiters": {},
             "cancel_sent": False,
             "steer_cancel": False,
         }
@@ -2446,13 +2636,29 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
             )
         else:
             cid = _draft_resolve_id(cid)
-            steer_interrupted = False
+            evicted_dead = False
             with _agy_turns_lock:
                 existing = _agy_active_turns.get(cid)
+                if existing:
+                    ex_proc = existing.get("proc")
+                    ex_dead = bool(ex_proc and ex_proc.poll() is not None)
+                    ex_cancel_stale = bool(
+                        existing.get("cancel_sent")
+                        and existing.get("cancel_ts")
+                        and (time.monotonic() - float(existing.get("cancel_ts") or 0)) > 6.0
+                    )
+                    if ex_dead or ex_cancel_stale:
+                        _agy_active_turns.pop(cid, None)
+                        existing = None
+                        evicted_dead = True
                 if existing and not existing.get("cancel_sent"):
-                    queued_ev = threading.Event()
-                    queued_res = {}
-                    existing["queue"].append((prompt_blocks, queued_ev, queued_res))
+                    queued_pub_item, queued_list_snap = _turn_q().enqueue(
+                        "agy", cid, text=content, attachments=attachments, att_metas=att_metas, mid=mid, front=bool(interrupt),
+                    )
+                    if wait:
+                        queued_ev = threading.Event()
+                        queued_res = {}
+                        existing.setdefault("waiters", {})[queued_pub_item["id"]] = (queued_ev, queued_res)
                     app_dir = existing["app_data_dir"]
                     if interrupt:
                         existing["steer_cancel"] = True
@@ -2464,27 +2670,72 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
                             steer_interrupted = True
                         except Exception:
                             existing["steer_cancel"] = False
-            if queued_ev is None:
+            if evicted_dead:
+                with _agy_stream_lock:
+                    _agy_live_state.pop(cid, None)
+                _turn_mark_done("agy", cid)
+            if queued_pub_item is None and (not interrupt) and (not wait) and _agy_is_externally_running(cid):
+                queued_pub_item, queued_list_snap = _turn_q().enqueue(
+                    "agy", cid, text=content, attachments=attachments, att_metas=att_metas, mid=mid, front=False,
+                )
+                app_dir = _agy_app_data_dir(cid)
+                _emit_queue_state("agy", cid, "queue_updated")
+                _ensure_external_queue_watcher("agy", cid)
+                return {
+                    "ok": True,
+                    "id": cid,
+                    "transport": "agy-acp",
+                    "app_data_dir": app_dir,
+                    "queued": True,
+                    "queueItem": queued_pub_item,
+                    "queuedMessages": queued_list_snap,
+                }
+            if queued_pub_item is None:
                 app_dir = _agy_app_data_dir(cid)
                 cwd = _agy_session_cwd(cid)
                 prefs = _agy_prefs_get(cid)
-                proc, stdin_lock, msg_q, stderr_lines, next_id, _ = _agy_acp_open_session(
-                    agy_exe, app_dir, cid, cwd, timeout=20, mode=prefs.get("mode", ""), prefs=prefs,
-                )
+                last_open_err = None
+                for attempt in range(2):
+                    try:
+                        proc, stdin_lock, msg_q, stderr_lines, next_id, _ = _agy_acp_open_session(
+                            agy_exe, app_dir, cid, cwd, timeout=30, mode=prefs.get("mode", ""), prefs=prefs,
+                        )
+                        last_open_err = None
+                        break
+                    except RuntimeError as oe:
+                        last_open_err = oe
+                        emsg = str(oe)
+                        if attempt == 0 and any(k in emsg for k in ("超时", "提前结束", "进程退出", "initialize")):
+                            time.sleep(0.8)
+                            continue
+                        raise
+                if last_open_err is not None:
+                    raise last_open_err
                 state, first_done_ev, first_res, accepted_ev, driver = _start_acp_prompt(
                     cid, app_dir, proc, stdin_lock, msg_q, stderr_lines, next_id, mode=prefs.get("mode", ""),
                 )
 
-    if att_metas:
+    if att_metas and queued_pub_item is None:
         att_mod.record_msg_attachments(cid, content, att_metas)
 
     extra = {"id": cid}
     if replaced_id:
         extra["replaced_id"] = replaced_id
 
-    if queued_ev is not None:
+    if queued_pub_item is not None:
+        q_snap_emit = _emit_queue_state("agy", cid, "steered" if steer_interrupted else "queue_updated")
         if not wait:
-            return {"ok": True, "transport": "agy-acp", "app_data_dir": app_dir, "queued": not steer_interrupted, "interrupted": steer_interrupted, **extra}
+            return {
+                "ok": True,
+                "transport": "agy-acp",
+                "app_data_dir": app_dir,
+                "queued": not steer_interrupted,
+                "steered": steer_interrupted,
+                "interrupted": steer_interrupted,
+                "queueItem": queued_pub_item,
+                "queuedMessages": q_snap_emit,
+                **extra,
+            }
         if not queued_ev.wait(timeout):
             raise RuntimeError(f"等待排队回复超时 ({timeout}s)")
         return {**queued_res, **extra}
@@ -2512,49 +2763,99 @@ def agy_stop(cid):
     with _agy_turns_lock:
         state = _agy_active_turns.get(cid)
         if not state:
+            ext_run = _agy_is_externally_running(cid)
+            if ext_run:
+                return {
+                    "ok": False,
+                    "externalRunning": True,
+                    "error": "该会话正在 Antigravity 桌面端运行，暂无法远程强停；你可以直接输入新消息或回到桌面端停止",
+                }
             return {
                 "ok": False,
                 "error": "该会话没有通过桥接运行的任务（若正在 Antigravity 桌面端运行，请在桌面客户端中停止）",
             }
         state["cancel_sent"] = True
-        leftover = []
-        while state["queue"]:
-            leftover.append(state["queue"].popleft())
-    for _, q_ev, q_res in leftover:
-        q_res.update({"ok": False, "error": "会话已中断"})
-        q_ev.set()
+        state["cancel_ts"] = time.monotonic()
+        leftover = dict(state.pop("waiters", {}) or {})
+    for q_ev, q_res in leftover.values():
+        if not q_ev.is_set():
+            q_res.update({"ok": False, "error": "会话已中断"})
+            q_ev.set()
     try:
         _agy_acp_send_json(
             state["proc"], state["stdin_lock"],
             {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": cid}},
         )
+
+        def _force_close_if_hung():
+            time.sleep(6.0)
+            with _agy_turns_lock:
+                cur_st = _agy_active_turns.get(cid)
+            if cur_st is state and state.get("proc") and state["proc"].poll() is None:
+                _agy_acp_close_proc(state["proc"], state.get("stdin_lock"))
+
+        threading.Thread(target=_force_close_if_hung, daemon=True).start()
         return {"ok": True, "note": "已发送中断指令"}
     except Exception as e:
+        with _agy_turns_lock:
+            if _agy_active_turns.get(cid) is state:
+                _agy_active_turns.pop(cid, None)
+        _agy_acp_close_proc(state["proc"], state.get("stdin_lock"))
+        _turn_mark_done("agy", cid)
         return {"ok": False, "error": f"发送中断指令失败: {e}"}
 
 
 def agy_health(force=False):
-    """检查官方 Antigravity CLI 可用性与桌面客户端运行状态（CLI 版本 30 秒缓存，进程状态实时检测）。"""
+    """检查官方 Antigravity CLI 可用性与桌面客户端运行状态（正常缓存 30 秒，异常/超时仅缓存 5 秒，进程状态实时检测）。"""
     now = time.time()
     cached_res = None
     with _agy_health_lock:
-        if not force and _agy_health_cache["val"] is not None and (now - _agy_health_cache["ts"]) < 30:
-            cached_res = dict(_agy_health_cache["val"])
+        cval = _agy_health_cache["val"]
+        if not force and cval is not None:
+            ttl = 30.0 if (cval.get("ok") and not cval.get("degraded")) else 5.0
+            if (now - _agy_health_cache["ts"]) < ttl:
+                cached_res = dict(cval)
 
+    client_running = is_agent_client_running("agy")
     if cached_res is None:
         agy_exe = resolve_agy_cli()
         installed = is_agy_installed()
         if agy_exe:
-            ver = _agy_cli_version(agy_exe)
-            res = {
-                "ok": bool(ver),
-                "installed": installed,
-                "transport": "agy-cli",
-                "version": ver,
-                "exe": agy_exe,
-                "has_db": bool(_agy_summary_dbs()),
-                "error": "" if ver else "agy.exe 无法执行",
-            }
+            ver, timed_out = _agy_cli_version_detail(agy_exe)
+            has_db = bool(_agy_summary_dbs())
+            with _agy_cli_lock:
+                last_ver = _agy_cli_last_ok_ver
+            if ver:
+                res = {
+                    "ok": True,
+                    "installed": installed,
+                    "transport": "agy-cli",
+                    "version": ver,
+                    "exe": agy_exe,
+                    "has_db": has_db,
+                    "error": "",
+                }
+            elif timed_out and os.path.isfile(agy_exe) and (has_db or client_running or last_ver):
+                res = {
+                    "ok": True,
+                    "installed": installed,
+                    "transport": "agy-cli",
+                    "version": last_ver,
+                    "exe": agy_exe,
+                    "has_db": has_db,
+                    "degraded": True,
+                    "error": "",
+                }
+            else:
+                res = {
+                    "ok": False,
+                    "installed": installed,
+                    "transport": "agy-cli",
+                    "version": "",
+                    "exe": agy_exe,
+                    "has_db": has_db,
+                    "error": "agy.exe 响应超时，正在重试" if timed_out else "agy.exe 无法执行",
+                }
         else:
             env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
             env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
@@ -2576,7 +2877,7 @@ def agy_health(force=False):
             _agy_health_cache.update(ts=time.time(), val=res)
         cached_res = dict(res)
 
-    cached_res["clientRunning"] = is_agent_client_running("agy")
+    cached_res["clientRunning"] = client_running
     cached_res["canLaunch"] = bool(resolve_client_launch_target("agy"))
     return cached_res
 
@@ -3164,7 +3465,9 @@ def _agy_single_session_meta(cid):
         if cached_val is not None and (now - cached_ts) < 5.0:
             for r in cached_val:
                 if r.get("id") == cid:
-                    return copy.deepcopy(r)
+                    if r.get("live") == "running" or not (_agy_is_running(cid) or _agy_transcript_tail_running(cid)):
+                        return copy.deepcopy(r)
+                    break
 
     summary = None
     kids = []
@@ -3200,7 +3503,10 @@ def _agy_single_session_meta(cid):
         lm_ts = _agy_last_msg_ts(cid)
         prog_ts, prog_sig = _agy_progress_info(cid, summary, kids, lm_ts)
         inter_info = None
-        if _agy_is_running(cid) or "RUNNING" in st or nfi:
+        bridge_run = _agy_is_running(cid)
+        ext_run = (not bridge_run) and (("RUNNING" in st) or bool(nfi) or _agy_transcript_tail_running(cid))
+        live_source = "bridge" if bridge_run else ("desktop" if ext_run else "")
+        if bridge_run or ext_run:
             live = "running"
         elif killed:
             live = "killed"
@@ -3233,6 +3539,7 @@ def _agy_single_session_meta(cid):
             "agent": summary.get("agent_name", "") or "-",
             "ws": ws,
             "live": live,
+            "liveSource": live_source,
             "project_id": pid if pid != "outside-of-project" else "",
             "project": pname,
             "pinned": pinned,
@@ -3262,6 +3569,7 @@ def _agy_single_session_meta(cid):
         "agent": "-",
         "ws": ws_p.replace("\\", "/"),
         "live": "running" if is_run else ("interrupted" if inter_info else "idle"),
+        "liveSource": "bridge" if is_run else "",
         "project_id": "",
         "project": pname,
         "pinned": False,
@@ -3343,10 +3651,13 @@ def _collect_uncached(visible_only=True, archived_only=False):
                 cand_hit = _AGY_FULL_STAT_CACHE.get(cid)
                 if cand_hit and cand_hit[0] == sum_lm and cand_hit[1] == steps and cand_hit[2] == sub_steps and (now_mono - cand_hit[6]) < 15.0:
                     stat_hit = cand_hit
+        tail_ext_run = False
         if stat_hit is not None:
             file_mtime_ms, file_size, lm_ts = stat_hit[3], stat_hit[4], stat_hit[5]
             prog_ts = max(file_mtime_ms, _iso_ms(sum_lm), int(lm_ts or 0))
             prog_sig = f"agy:{steps}:{sub_steps}:{file_size}:0:0:0"
+            if (int(time.time() * 1000) - file_mtime_ms) < 300000:
+                tail_ext_run = _agy_transcript_tail_running(cid)
         else:
             tp = _agy_transcript_path(cid)
             try:
@@ -3355,7 +3666,9 @@ def _collect_uncached(visible_only=True, archived_only=False):
                 tp_stat = None
             lm_ts = _agy_last_msg_ts(cid, tp=tp, st_obj=tp_stat)
             prog_ts, prog_sig = _agy_progress_info(cid, d, kids, lm_ts, tp=tp, tp_stat=tp_stat)
-            if not is_active:
+            if not killed and tp_stat is not None and (time.time() - tp_stat.st_mtime) < 180:
+                tail_ext_run = _agy_transcript_tail_running(cid)
+            if not is_active and not tail_ext_run:
                 f_mt, f_sz = 0, 0
                 for fp_cand in (tp, os.path.join(os.path.dirname(tp), "transcript_full.jsonl")):
                     try:
@@ -3372,7 +3685,10 @@ def _collect_uncached(visible_only=True, archived_only=False):
                     _AGY_FULL_STAT_CACHE[cid] = (sum_lm, steps, sub_steps, f_mt, f_sz, lm_ts, now_mono)
 
         inter_info = None
-        if _agy_is_running(cid) or "RUNNING" in st or nfi:
+        bridge_run = _agy_is_running(cid)
+        ext_run = (not bridge_run) and (("RUNNING" in st) or bool(nfi) or tail_ext_run)
+        live_source = "bridge" if bridge_run else ("desktop" if ext_run else "")
+        if bridge_run or ext_run:
             live = "running"
         elif killed:
             live = "killed"
@@ -3390,6 +3706,7 @@ def _collect_uncached(visible_only=True, archived_only=False):
             "agent": d.get("agent_name", "") or "-",
             "ws": ws,
             "live": live,
+            "liveSource": live_source,
             "project_id": pid if pid != "outside-of-project" else "",
             "project": pname,
             "pinned": cid in pin_rank,
@@ -3439,6 +3756,7 @@ def _collect_uncached(visible_only=True, archived_only=False):
             "agent": "-",
             "ws": ws_p.replace("\\", "/"),
             "live": "running",
+            "liveSource": "bridge",
             "project_id": pid,
             "project": pname,
             "pinned": False,
@@ -3525,13 +3843,39 @@ def _agy_summarize_tool_call(tc):
     if "command" in low or low == "run_command":
         kind = "cmd"
         summary = str(args.get("CommandLine") or args.get("command") or "")
+    elif low == "update_steps":
+        kind = "tool"
+        ps = normalize_agy_steps(args)
+        if ps:
+            done_cnt = sum(1 for x in ps if x.get("status") == "completed")
+            active = next((x.get("step") for x in ps if x.get("status") == "in_progress"), "")
+            summary = f"{active} ({done_cnt}/{len(ps)})" if active else f"已完成 {done_cnt}/{len(ps)} 步"
+        else:
+            summary = "更新步骤清单"
+    elif low == "exit_plan_mode":
+        kind = "tool"
+        summary = "提交执行计划"
+    elif low == "enter_plan_mode":
+        kind = "tool"
+        summary = "进入规划模式"
+    elif low == "ask_question":
+        kind = "tool"
+        qs = args.get("questions") if isinstance(args.get("questions"), list) else []
+        first_q = str((qs[0] or {}).get("question") or "").strip() if qs and isinstance(qs[0], dict) else ""
+        summary = first_q or "向用户确认"
+    elif low in ("grep_search", "find_by_name"):
+        kind = "tool"
+        pat = str(args.get("Query") or args.get("Pattern") or "").strip()
+        target = str(args.get("SearchPath") or args.get("SearchDirectory") or "").strip()
+        summary = f"{pat} ({target})".strip() if target else pat
     elif any(k in low for k in ("file", "edit", "write", "read")):
         kind = "file"
         summary = str(args.get("Path") or args.get("TargetFile") or args.get("path") or "")
     else:
         kind = "tool"
-        summary = json.dumps(args, ensure_ascii=False) if args else ""
-    return {"kind": kind, "name": name[:60], "summary": summary.strip().strip('"')[:160]}
+        summary = str(args.get("Path") or args.get("path") or args.get("url") or args.get("query") or args.get("Description") or "")
+    clean_sum = " ".join(summary.replace("\r", " ").replace("\n", " ").split()).strip('"')[:160]
+    return {"kind": kind, "name": name[:60], "summary": clean_sum}
 
 
 _AGY_BUNDLE_CACHE_LOCK = threading.Lock()
@@ -3544,8 +3888,9 @@ def read_transcript_bundle(cid, limit=100, full=False):
     sess_mode = str(_agy_prefs_get(cid).get("mode") or "default").strip()
     p = _agy_transcript_path(cid)
     is_run = _agy_is_running(cid)
+    is_active = is_run or _agy_is_externally_running(cid)
     cache_key = None
-    if not full and not is_run:
+    if not full and not is_active:
         try:
             st = os.stat(p)
         except OSError:
@@ -3675,9 +4020,17 @@ def read_transcript_bundle(cid, limit=100, full=False):
                 if typ in ("GENERIC", "SYSTEM_MESSAGE") and "Plan mode is off" in content and pending_plan:
                     pending_plan["auto_executed"] = True
 
+                if typ == "ERROR_MESSAGE":
+                    err_txt = str(o.get("error") or content or "").strip()
+                    if err_txt:
+                        pending_steps.append({"kind": "error", "name": "网络/接口重试", "summary": err_txt.replace("\n", " ")[:140], "ts": ts})
+                        if len(pending_steps) > 60:
+                            pending_steps = pending_steps[-60:]
+                    continue
+
                 if typ == "PLANNER_RESPONSE":
                     th = (o.get("thinking") or "").strip()
-                    if th and not o.get("tool_calls") and not is_final:
+                    if th and not is_final:
                         pending_steps.append({"kind": "thought", "name": "思考", "summary": th.replace("\n", " ")[:140], "ts": ts})
                     for tc in (o.get("tool_calls") or []):
                         if not isinstance(tc, dict):
@@ -3781,7 +4134,7 @@ def read_transcript_bundle(cid, limit=100, full=False):
     if live.get("planSteps") and (is_run or int(live.get("ts") or 0) >= last_turn_user_ts):
         turn_plan_steps = list(live["planSteps"])
     live_plan_steps_out = []
-    if is_run:
+    if is_active:
         live_plan_steps_out = list(turn_plan_steps)
     else:
         prog_ts, _ = _agy_progress_info(cid)
@@ -3835,7 +4188,7 @@ def read_transcript_bundle(cid, limit=100, full=False):
         "livePlanSteps": live_plan_steps_out,
         "pendingInteractions": pending_ix,
     }
-    if cache_key is not None and not _agy_is_running(cid):
+    if cache_key is not None and not is_active and not _agy_is_running(cid):
         with _AGY_BUNDLE_CACHE_LOCK:
             if len(_AGY_BUNDLE_CACHE) >= 32:
                 _AGY_BUNDLE_CACHE.pop(next(iter(_AGY_BUNDLE_CACHE)), None)
@@ -4652,10 +5005,23 @@ def _codex_drive_turn(tid, state):
                 _codex_handle_server_request(proc, stdin_lock, o, tid=tid, state=state)
                 continue
             if "id" in o and "method" not in o:
+                requeued_pub = None
                 with _codex_turns_lock:
                     steer_item = (state.get("pending_steers") or {}).pop(o.get("id"), None)
                     if steer_item and "error" in o and not state.get("cancel_sent"):
-                        state["queue"].appendleft(steer_item)
+                        if isinstance(steer_item, dict):
+                            _, requeued_pub = _turn_q().enqueue(
+                                "codex",
+                                tid,
+                                text=steer_item.get("text", ""),
+                                attachments=steer_item.get("attachments") or [],
+                                att_metas=steer_item.get("att_metas") or [],
+                                mid=steer_item.get("mid", ""),
+                                prefs=steer_item.get("prefs") or {},
+                                front=True,
+                            )
+                if requeued_pub is not None:
+                    _codex_stream_emit(tid, {"type": "queue_updated", "queuedMessages": requeued_pub})
                 continue
             method = o.get("method", "")
             params = o.get("params") or {}
@@ -4665,6 +5031,53 @@ def _codex_drive_turn(tid, state):
                 turn_obj = params.get("turn") or {}
                 if turn_obj.get("id"):
                     state["turn_id"] = turn_obj["id"]
+                deferred_steer = None
+                with _codex_turns_lock:
+                    if state.pop("steer_on_turn_started", False) and state.get("turn_id") and not state.get("cancel_sent"):
+                        deferred_steer, _ = _turn_q().pop_next("codex", tid)
+                if deferred_steer:
+                    s_blocks, s_metas, _ = _codex_build_input_blocks(deferred_steer.get("text", ""), deferred_steer.get("attachments") or [])
+                    if s_blocks:
+                        if s_metas:
+                            try:
+                                import attachments as att_mod
+                                att_mod.record_msg_attachments(tid, deferred_steer.get("text", ""), s_metas)
+                            except Exception:
+                                pass
+                        with _codex_turns_lock:
+                            state["next_id"] += 1
+                            steer_rid = state["next_id"]
+                            state.setdefault("pending_steers", {})[steer_rid] = {
+                                "text": deferred_steer.get("text", ""),
+                                "attachments": deferred_steer.get("attachments") or [],
+                                "att_metas": s_metas,
+                                "prefs": deferred_steer.get("prefs") or {},
+                                "mid": deferred_steer.get("mid", ""),
+                            }
+                            cur_turn_id = state["turn_id"]
+                        try:
+                            with stdin_lock:
+                                proc.stdin.write(json.dumps({
+                                    "jsonrpc": "2.0",
+                                    "id": steer_rid,
+                                    "method": "turn/steer",
+                                    "params": {"threadId": tid, "expectedTurnId": cur_turn_id, "input": s_blocks},
+                                }, ensure_ascii=False) + "\n")
+                                proc.stdin.flush()
+                            _emit_queue_state("codex", tid, "steered")
+                        except Exception:
+                            with _codex_turns_lock:
+                                state.get("pending_steers", {}).pop(steer_rid, None)
+                            _turn_q().enqueue(
+                                "codex", tid,
+                                text=deferred_steer.get("text", ""),
+                                attachments=deferred_steer.get("attachments") or [],
+                                att_metas=s_metas,
+                                mid=deferred_steer.get("mid", ""),
+                                prefs=deferred_steer.get("prefs") or {},
+                                front=True,
+                            )
+                            _emit_queue_state("codex", tid, "queue_updated")
             elif method == "turn/completed" or (method == "error" and not params.get("willRetry")):
                 is_err = method == "error" or ((params.get("turn") or {}).get("status") == "failed")
                 if is_err:
@@ -4679,17 +5092,27 @@ def _codex_drive_turn(tid, state):
                     _emit_bus_event("session.turn.completed", subject=f"codex:{tid}", agent="codex", sessionId=tid,
                                     durationMs=int(time.time() * 1000) - turn_started_ms)
 
-                next_item = None
+                next_raw = None
                 with _codex_turns_lock:
-                    if state["queue"] and not state["cancel_sent"]:
-                        next_item = state["queue"].popleft()
-                    else:
-                        if _codex_active_turns.get(tid) is state:
-                            _codex_active_turns.pop(tid, None)
+                    if not state["cancel_sent"]:
+                        next_raw, _ = _turn_q().pop_next("codex", tid)
+                    if next_raw is None and _codex_active_turns.get(tid) is state:
+                        _codex_active_turns.pop(tid, None)
                 _COLLECT_CACHE["ts"] = 0
-                if next_item is None:
+                if next_raw is None:
                     break
-                next_blocks, next_prefs = next_item
+                next_blocks, next_metas, _ = _codex_build_input_blocks(next_raw.get("text", ""), next_raw.get("attachments") or [])
+                if not next_blocks:
+                    continue
+                if next_metas:
+                    try:
+                        import attachments as att_mod
+                        att_mod.record_msg_attachments(tid, next_raw.get("text", ""), next_metas)
+                    except Exception:
+                        pass
+                next_prefs = dict(next_raw.get("prefs") or _codex_prefs_get(tid) or {})
+                _emit_queue_state("codex", tid, "queue_updated")
+                _emit_queue_state("codex", tid, "queued_dispatched", item=_turn_q().to_public(next_raw))
                 turn_completed_clean = False
                 turn_error_msg = ""
                 turn_started_ms = int(time.time() * 1000)
@@ -5061,7 +5484,7 @@ def codex_transcript(tid, limit=100, full=False):
         h.close()
 
 
-def codex_send(tid, content, attachments=None):
+def codex_send(tid, content, attachments=None, steer=False, mid=""):
     input_blocks, att_metas, augmented = _codex_build_input_blocks(content, attachments)
     if not input_blocks:
         raise RuntimeError("消息内容为空")
@@ -5070,6 +5493,7 @@ def codex_send(tid, content, attachments=None):
     tid = _draft_resolve_id(tid)
     replaced_id = ""
     transport = "codex-app-server"
+    record_atts_now = True
 
     with _codex_cid_lock(tid):
         draft = _draft_get("codex", tid)
@@ -5088,36 +5512,68 @@ def codex_send(tid, content, attachments=None):
         else:
             tid = _draft_resolve_id(tid)
             prefs = _codex_prefs_get(tid)
+            res = None
+            emit_ev = None
             with _codex_turns_lock:
                 existing = _codex_active_turns.get(tid)
                 if existing and not existing.get("cancel_sent"):
-                    if existing.get("turn_id"):
-                        existing["next_id"] += 1
-                        steer_rid = existing["next_id"]
-                        existing.setdefault("pending_steers", {})[steer_rid] = (input_blocks, prefs)
-                        try:
-                            with existing["stdin_lock"]:
-                                existing["proc"].stdin.write(json.dumps({
-                                    "jsonrpc": "2.0",
-                                    "id": steer_rid,
-                                    "method": "turn/steer",
-                                    "params": {
-                                        "threadId": tid,
-                                        "expectedTurnId": existing["turn_id"],
-                                        "input": input_blocks,
-                                    },
-                                }, ensure_ascii=False) + "\n")
-                                existing["proc"].stdin.flush()
-                            res = {"id": tid, "transport": transport, "steered": True}
-                        except Exception:
-                            existing["pending_steers"].pop(steer_rid, None)
-                            existing["queue"].append((input_blocks, prefs))
-                            res = {"id": tid, "transport": transport, "queued": True}
+                    if steer:
+                        if existing.get("turn_id"):
+                            existing["next_id"] += 1
+                            steer_rid = existing["next_id"]
+                            steer_rec = {
+                                "text": raw_content,
+                                "attachments": list(attachments or []),
+                                "att_metas": att_metas,
+                                "prefs": prefs,
+                                "mid": mid,
+                            }
+                            existing.setdefault("pending_steers", {})[steer_rid] = steer_rec
+                            try:
+                                with existing["stdin_lock"]:
+                                    existing["proc"].stdin.write(json.dumps({
+                                        "jsonrpc": "2.0",
+                                        "id": steer_rid,
+                                        "method": "turn/steer",
+                                        "params": {
+                                            "threadId": tid,
+                                            "expectedTurnId": existing["turn_id"],
+                                            "input": input_blocks,
+                                        },
+                                    }, ensure_ascii=False) + "\n")
+                                    existing["proc"].stdin.flush()
+                                res = {"id": tid, "transport": transport, "steered": True}
+                                emit_ev = "steered"
+                            except Exception:
+                                existing["pending_steers"].pop(steer_rid, None)
+                                q_pub, q_snap = _turn_q().enqueue(
+                                    "codex", tid,
+                                    text=raw_content, attachments=attachments, att_metas=att_metas, mid=mid, prefs=prefs, front=True,
+                                )
+                                record_atts_now = False
+                                res = {"id": tid, "transport": transport, "queued": True, "queueItem": q_pub, "queuedMessages": q_snap}
+                                emit_ev = "queue_updated"
+                        else:
+                            q_pub, q_snap = _turn_q().enqueue(
+                                "codex", tid,
+                                text=raw_content, attachments=attachments, att_metas=att_metas, mid=mid, prefs=prefs, front=True,
+                            )
+                            existing["steer_on_turn_started"] = True
+                            record_atts_now = False
+                            res = {"id": tid, "transport": transport, "steered": True, "queued": False, "queueItem": q_pub, "queuedMessages": q_snap}
+                            emit_ev = "steered"
                     else:
-                        existing["queue"].append((input_blocks, prefs))
-                        res = {"id": tid, "transport": transport, "queued": True}
+                        q_pub, q_snap = _turn_q().enqueue(
+                            "codex", tid,
+                            text=raw_content, attachments=attachments, att_metas=att_metas, mid=mid, prefs=prefs, front=False,
+                        )
+                        record_atts_now = False
+                        res = {"id": tid, "transport": transport, "queued": True, "queueItem": q_pub, "queuedMessages": q_snap}
+                        emit_ev = "queue_updated"
                 else:
                     existing = None
+            if emit_ev:
+                res["queuedMessages"] = _emit_queue_state("codex", tid, emit_ev)
             if existing is None:
                 cwd = prefs.get("cwd") or ""
                 if not cwd:
@@ -5146,9 +5602,9 @@ def codex_send(tid, content, attachments=None):
                     if r.returncode != 0:
                         tail = "\n".join(x for x in err.splitlines() if "stale arg0" not in x)
                         raise RuntimeError((tail or out or "queue 失败")[:400])
-                    res = {"id": tid, "transport": "codex-queue", "stdout": out[-400:], "stderr": err[-200:]}
+                    res = {"id": tid, "transport": "codex-queue", "queued": True, "stdout": out[-400:], "stderr": err[-200:]}
 
-    if att_metas:
+    if att_metas and record_atts_now:
         try:
             import attachments as att_mod
             att_mod.record_msg_attachments(tid, raw_content, att_metas)
@@ -5179,7 +5635,6 @@ def codex_stop(tid):
         state = _codex_active_turns.get(tid)
         if state:
             state["cancel_sent"] = True
-            state["queue"].clear()
             turn_id = state.get("turn_id") or ""
             rid = state["next_id"] + 1
             state["next_id"] = rid
@@ -5911,6 +6366,30 @@ def codex_quota():
     return out
 
 
+def _agy_cli_version_safe():
+    exe = resolve_agy_cli()
+    return _agy_cli_version(exe) if exe else ""
+
+
+def agy_quota(force=False):
+    """获取 Antigravity 额度（Gemini / Claude-GPT 周与 5 小时窗口，动态跳过禁用窗口）。"""
+    return fetch_agy_quota(
+        home_dir=HOME,
+        resolve_agy_cli_fn=resolve_agy_cli,
+        cli_version_fn=_agy_cli_version_safe,
+        force=force,
+    )
+
+
+def codex_quota_bundle(force=False):
+    """获取 Codex 额度：优先快速 wham/usage 接口，失败自动回退 app-server 与本地会话缓存。"""
+    return fetch_codex_quota(
+        codex_home=CODEX_HOME,
+        app_server_quota_fn=codex_quota,
+        force=force,
+    )
+
+
 # ---------- 多节点聚合 ----------
 NODES_PATH = os.path.join(HERE, "nodes.json")
 
@@ -5923,14 +6402,61 @@ def _load_cfg():
         return {}
 
 
+_LOCAL_SELF_HOSTS_CACHE = None
+
+
+def _local_self_hosts():
+    global _LOCAL_SELF_HOSTS_CACHE
+    if _LOCAL_SELF_HOSTS_CACHE is not None:
+        return _LOCAL_SELF_HOSTS_CACHE
+    import socket
+    hosts = {"127.0.0.1", "localhost", "::1"}
+    try:
+        hn = socket.gethostname().strip().lower()
+        if hn:
+            hosts.add(hn)
+            hosts.add(hn.split(".")[0])
+            try:
+                _, aliases, ips = socket.gethostbyname_ex(hn)
+                hosts.update(a.strip().lower() for a in aliases if a)
+                hosts.update(ip.strip().lower() for ip in ips if ip)
+            except Exception:
+                pass
+            try:
+                for fam_info in socket.getaddrinfo(hn, None):
+                    if fam_info and len(fam_info) >= 5 and fam_info[4]:
+                        ip = str(fam_info[4][0]).split("%")[0].strip().lower()
+                        if ip:
+                            hosts.add(ip)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    _LOCAL_SELF_HOSTS_CACHE = hosts
+    return hosts
+
+
+def _is_self_node_url(raw_url):
+    try:
+        u = urlparse(str(raw_url or "").strip())
+        host = (u.hostname or "").strip().lower()
+        if not host:
+            return False
+        port = u.port or (443 if (u.scheme or "").lower() == "https" else 80)
+        local_port = int(os.environ.get("AGY_BRIDGE_PORT") or _bridge_server_ref.get("port") or 8765)
+        return port == local_port and host in _local_self_hosts()
+    except Exception:
+        return False
+
+
 def load_nodes():
-    """读取 nodes.json：{"name":"本机显示名","nodes":[{"id","name","url"}]}；缺失则只有本机。
+    """读取 nodes.json：{"name":"本机显示名","nodes":[{"id","name","url"}]}；缺失或仅指向本机则只有本机。
     访问边界由 Tailscale 保证，无应用层口令。"""
     cfg = _load_cfg()
     import socket
     nodes = [{"id": "local", "name": cfg.get("name") or socket.gethostname(), "url": ""}]
     for n in cfg.get("nodes", []):
-        if n.get("id") and n.get("url") and n["id"] != "local":
+        if n.get("id") and n.get("url") and n["id"] != "local" and not _is_self_node_url(n["url"]):
             nodes.append({"id": n["id"], "name": n.get("name") or n["id"], "url": n["url"].rstrip("/")})
     return nodes
 
@@ -5943,8 +6469,8 @@ def _http(url, method="GET", body=None, timeout=15, content_type="application/js
     return pool_request(url, method=method, body=body, timeout=timeout, content_type=content_type)
 
 
-NODE_PROBE_TIMEOUT_S = 15
-NODE_DOWN_GRACE_S = 60.0  # 连续超过 60 秒彻底无回复才判定为 down；期间均判定为 poor（网络差）
+NODE_PROBE_TIMEOUT_S = (3.5, 5.0)
+NODE_DOWN_GRACE_S = 60.0  # 仅已成功连通过的节点短暂抖动时容忍 60s（poor），启动从未连通则立即判 down
 _node_reach_lock = threading.Lock()
 _node_reach = {}        # nid -> {"last_ok_ts": float, "first_fail_ts": float}
 _node_quality_prev = {} # nid -> previous quality string
@@ -5957,6 +6483,10 @@ def _classify_remote_node(nid, ok, ms, t0, now):
             st["last_ok_ts"] = now
             st["first_fail_ts"] = 0.0
             return True, ("good" if ms < 200 else "poor")
+        if st["last_ok_ts"] <= 0.0:
+            if st["first_fail_ts"] <= 0.0:
+                st["first_fail_ts"] = t0
+            return False, "down"
         if st["first_fail_ts"] <= 0.0:
             st["first_fail_ts"] = t0
         if now - st["first_fail_ts"] >= NODE_DOWN_GRACE_S:
@@ -6007,7 +6537,7 @@ def nodes_status():
 
     ths = [threading.Thread(target=probe, args=(i, n)) for i, n in enumerate(nodes)]
     [th.start() for th in ths]
-    [th.join(NODE_PROBE_TIMEOUT_S + 2) for th in ths]
+    [th.join(7.0) for th in ths]
     res = []
     for o, n in zip(out, nodes):
         if o is not None:
@@ -6040,10 +6570,10 @@ def nodes_status_cached():
     cur = load_nodes()
     data = _nodes_cache["data"]
     if data is None:
-        return [{"id": n["id"], "name": n["name"], "online": True, "remote": bool(n["url"]),
+        return [{"id": n["id"], "name": n["name"], "online": False if n["url"] else True, "remote": bool(n["url"]),
                  "latency_ms": None, "quality": "good" if not n["url"] else "unknown"} for n in cur]
     by = {d["id"]: d for d in data}
-    return [by.get(n["id"]) or {"id": n["id"], "name": n["name"], "online": True, "remote": bool(n["url"]),
+    return [by.get(n["id"]) or {"id": n["id"], "name": n["name"], "online": False if n["url"] else True, "remote": bool(n["url"]),
                                 "latency_ms": None, "quality": "unknown"} for n in cur]
 
 
@@ -6086,102 +6616,304 @@ _BAD_GOAL = {"blocked": "受阻", "usageLimited": "额度受限", "budgetLimited
 # 后台低频刷新真实数据；写操作（send/create/stop）不走缓存，仍直连转发。
 # 回退：git revert 本段并还原 _node_route / cmd_serve 两处挂钩即回到实时转发。
 MIRROR_PATH = os.path.join(HERE, "mirror_cache.json")
-MIRROR_ROUTES = ("/api/sessions", "/api/codex/sessions", "/api/workbuddy/sessions", "/api/workbuddy/projects")
+MIRROR_SESSION_ROUTES = ("/api/sessions", "/api/codex/sessions", "/api/workbuddy/sessions")
+MIRROR_HEALTH_ROUTES = ("/api/health", "/api/codex/health", "/api/workbuddy/health")
+MIRROR_AUX_ROUTES = (
+    "/api/workbuddy/projects",
+    "/api/models",
+    "/api/agy/quota",
+    "/api/codex/models",
+    "/api/workbuddy/models",
+    "/api/codex/quota",
+)
+MIRROR_ROUTES = MIRROR_SESSION_ROUTES + MIRROR_HEALTH_ROUTES + MIRROR_AUX_ROUTES
+MIRROR_BG_ROUTES = MIRROR_SESSION_ROUTES + MIRROR_HEALTH_ROUTES
 MIRROR_INTERVAL = 30   # 后台刷新间隔（秒）
 MIRROR_STALE = 600     # 缓存超过该秒数标记为 stale（秒）
 _mirror_lock = threading.RLock()
-_mirror_refreshing = set()   # 正在后台刷新的 (nid, key)
+_mirror_refreshing = set()   # 正在后台刷新的 (nid, canon_key)
+_mirror_inflight = {}        # (nid, canon_key) -> threading.Event
+_mirror_inflight_res = {}    # (nid, canon_key) -> (data_or_None, err_or_None)
+_mirror_mem = None
+_mirror_mem_path = None
+
+
+def _mirror_canon_key(key):
+    u = urlparse(str(key or ""))
+    path = u.path or "/"
+    q = parse_qs(u.query, keep_blank_values=True)
+    pairs = []
+    for k in sorted(q.keys()):
+        if k in ("fresh", "ver"):
+            continue
+        for v in q[k]:
+            if k == "archived" and str(v).lower() in ("", "0", "false"):
+                continue
+            if k in ("project", "search") and not str(v):
+                continue
+            pairs.append((k, v))
+    qs = urlencode(pairs)
+    return path + ("?" + qs if qs else "")
+
+
+def _mirror_prepare_data(canon_key, data, remote_has_ver=False):
+    if not isinstance(data, dict):
+        return data, bool(remote_has_ver)
+    out = dict(data)
+    out.pop("mirrored", None)
+    out.pop("unchanged", None)
+    base_path = urlparse(canon_key).path
+    upstream_ver = bool(out.get("ver")) or bool(remote_has_ver)
+    if base_path in MIRROR_SESSION_ROUTES and out.get("ok") and not out.get("ver"):
+        out["ver"] = compute_ver({"sessions": out.get("sessions") or [], "projects": out.get("projects") or []})
+    return out, upstream_ver
+
+
+def _mirror_get_mem():
+    global _mirror_mem, _mirror_mem_path
+    with _mirror_lock:
+        if _mirror_mem is not None and _mirror_mem_path == MIRROR_PATH:
+            return _mirror_mem
+        raw = _jload(MIRROR_PATH, {})
+        cleaned = {}
+        changed = False
+        if isinstance(raw, dict):
+            for nid, entries in raw.items():
+                if not isinstance(entries, dict):
+                    changed = True
+                    continue
+                node_map = cleaned.setdefault(nid, {})
+                for raw_k, ent in entries.items():
+                    if not isinstance(ent, dict):
+                        changed = True
+                        continue
+                    ck = _mirror_canon_key(raw_k)
+                    if ck != raw_k:
+                        changed = True
+                    data, rver = _mirror_prepare_data(ck, ent.get("data"), ent.get("remote_ver", False))
+                    fms = int(ent.get("fetched_ms") or 0)
+                    prev = node_map.get(ck)
+                    if prev is None or fms >= int(prev.get("fetched_ms") or 0):
+                        if isinstance(data, dict) and data != ent.get("data"):
+                            changed = True
+                        node_map[ck] = {"data": data, "fetched_ms": fms, "remote_ver": bool(rver)}
+        if changed:
+            try:
+                _jsave(MIRROR_PATH, cleaned)
+            except Exception:
+                pass
+        _mirror_mem = cleaned
+        _mirror_mem_path = MIRROR_PATH
+        return _mirror_mem
 
 
 def _mirror_load():
-    return _jload(MIRROR_PATH, {})
+    return _mirror_get_mem()
 
 
 def _mirror_entry(nid, key):
+    ck = _mirror_canon_key(key)
     with _mirror_lock:
-        return (_mirror_load().get(nid) or {}).get(key)
+        return (_mirror_get_mem().get(nid) or {}).get(ck)
 
 
-def _mirror_save(nid, key, data):
+def _mirror_save(nid, key, data, remote_has_ver=False):
+    ck = _mirror_canon_key(key)
+    clean_data, rver = _mirror_prepare_data(ck, data, remote_has_ver=remote_has_ver)
     with _mirror_lock:
-        cache = _mirror_load()
+        cache = _mirror_get_mem()
         node = cache.setdefault(nid, {})
-        node[key] = {"data": data, "fetched_ms": int(time.time() * 1000)}
-        if len(node) > 12:  # 每节点最多 12 个 key（query 变体），防止膨胀
+        node[ck] = {"data": clean_data, "fetched_ms": int(time.time() * 1000), "remote_ver": bool(rver)}
+        if len(node) > 16:  # 每节点最多 16 个规范化 key，防止膨胀
             oldest = sorted(node.items(), key=lambda kv: kv[1].get("fetched_ms", 0))
-            for k, _ in oldest[:len(node) - 12]:
+            for k, _ in oldest[:len(node) - 16]:
                 del node[k]
         _jsave(MIRROR_PATH, cache)
+    return clean_data
+
+
+def _mirror_touch(nid, key):
+    ck = _mirror_canon_key(key)
+    with _mirror_lock:
+        cache = _mirror_get_mem()
+        node = cache.get(nid)
+        if node and ck in node:
+            node[ck]["fetched_ms"] = int(time.time() * 1000)
+            node[ck]["remote_ver"] = True
+            _jsave(MIRROR_PATH, cache)
+            return node[ck]["data"]
+    return None
 
 
 def _mirror_invalidate(nid):
     with _mirror_lock:
-        cache = _mirror_load()
+        cache = _mirror_get_mem()
         if nid in cache:
             cache.pop(nid, None)
             _jsave(MIRROR_PATH, cache)
 
 
+def _mirror_start_fetch(nid, url, key):
+    """Singleflight 拉取启动器：同一 (nid, canon_key) 并发请求复用同一上游通道并在守护线程完成后落盘。"""
+    ck = _mirror_canon_key(key)
+    full_key = (nid, ck)
+    with _mirror_lock:
+        ev = _mirror_inflight.get(full_key)
+        if ev is not None:
+            return ev, full_key
+        ev = threading.Event()
+        _mirror_inflight[full_key] = ev
+        _mirror_refreshing.add(full_key)
+
+    def _runner():
+        data_res, err_res = None, None
+        try:
+            ent = _mirror_entry(nid, ck)
+            base_path = urlparse(ck).path
+            send_path = ck
+            used_ver = False
+            if base_path in MIRROR_SESSION_ROUTES and ent and ent.get("remote_ver") and isinstance(ent.get("data"), dict) and ent["data"].get("ver"):
+                sep = "&" if "?" in ck else "?"
+                send_path = f"{ck}{sep}ver={quote(str(ent['data']['ver']), safe='')}"
+                used_ver = True
+            if base_path in MIRROR_HEALTH_ROUTES:
+                to = (3.5, 6.0)
+            elif base_path in MIRROR_SESSION_ROUTES:
+                to = (4.5, 28.0)
+            elif base_path.endswith("/quota"):
+                to = (4.0, 25.0)
+            else:
+                to = (4.0, 12.0)
+            st, raw, _ = _http(url + send_path, timeout=to)
+            if st == 200:
+                parsed = json.loads(raw.decode("utf-8", "replace"))
+                if isinstance(parsed, dict) and parsed.get("unchanged") and used_ver:
+                    touched = _mirror_touch(nid, ck)
+                    if touched is not None:
+                        data_res = touched
+                if data_res is None:
+                    data_res = _mirror_save(
+                        nid,
+                        ck,
+                        parsed,
+                        remote_has_ver=bool(isinstance(parsed, dict) and parsed.get("ver")),
+                    )
+            else:
+                err_res = BridgeError(
+                    f"HTTP_{st}",
+                    "upstream",
+                    "远端响应异常",
+                    f"上游返回 HTTP {st}",
+                    http_status=502 if st >= 500 else st,
+                )
+        except Exception as e:
+            err_res = e
+        finally:
+            with _mirror_lock:
+                _mirror_inflight_res[full_key] = (data_res, err_res)
+                _mirror_refreshing.discard(full_key)
+                _mirror_inflight.pop(full_key, None)
+                ev.set()
+
+    threading.Thread(target=_runner, daemon=True).start()
+    return ev, full_key
+
+
+def _mirror_fetch_ex(nid, url, key, wait_timeout=28.0):
+    """等待 singleflight 上游拉取结果，返回 (data_or_None, err_or_None)。"""
+    ev, full_key = _mirror_start_fetch(nid, url, key)
+    if not ev.wait(timeout=wait_timeout):
+        return None, TimeoutError("远端节点同步超时")
+    with _mirror_lock:
+        return _mirror_inflight_res.get(full_key, (None, None))
+
+
 def _mirror_fetch(nid, url, key):
     """向远端拉一份快照并写缓存。成功返回 data，失败返回 None。"""
-    try:
-        st, raw, _ = _http(url + key, timeout=12)
-        if st != 200:
-            return None
-        data = json.loads(raw.decode("utf-8", "replace"))
-        _mirror_save(nid, key, data)
-        return data
-    except Exception:
-        return None
+    data, _ = _mirror_fetch_ex(nid, url, key, wait_timeout=28.0)
+    return data
 
 
 def _mirror_maybe_refresh(nid, url, key):
     """缓存距上次拉取超过 MIRROR_INTERVAL 则后台刷新（不阻塞响应）。"""
-    ent = _mirror_entry(nid, key)
-    if ent is None or (nid, key) in _mirror_refreshing:
+    ck = _mirror_canon_key(key)
+    ent = _mirror_entry(nid, ck)
+    if ent is None:
         return
     if time.time() - ent.get("fetched_ms", 0) / 1000 < MIRROR_INTERVAL:
         return
-    _mirror_refreshing.add((nid, key))
-
-    def _bg():
-        try:
-            _mirror_fetch(nid, url, key)
-        finally:
-            _mirror_refreshing.discard((nid, key))
-    threading.Thread(target=_bg, daemon=True).start()
+    with _mirror_lock:
+        if (nid, ck) in _mirror_inflight:
+            return
+    _mirror_start_fetch(nid, url, ck)
 
 
-def _mirror_serve(nid, url, key):
-    """命中缓存 → 立即返回带 mirrored 标记的响应；未命中 → None（走原转发）。"""
-    ent = _mirror_entry(nid, key)
+def _mirror_serve(nid, url, key, client_ver=""):
+    """命中缓存 → 立即返回带 mirrored 标记的响应（支持 ?ver= 秒回 unchanged）；未命中 → None。"""
+    ck = _mirror_canon_key(key)
+    ent = _mirror_entry(nid, ck)
     if ent is None:
         return None
-    _mirror_maybe_refresh(nid, url, key)
+    _mirror_maybe_refresh(nid, url, ck)
     data = dict(ent.get("data") or {})
-    age = time.time() - ent.get("fetched_ms", 0) / 1000
-    data["mirrored"] = {"age_s": max(0, int(age)), "stale": age > MIRROR_STALE}
+    age = max(0, int(time.time() - ent.get("fetched_ms", 0) / 1000))
+    with _mirror_lock:
+        refreshing = (nid, ck) in _mirror_inflight
+    mir_meta = {"age_s": age, "stale": age > MIRROR_STALE, "refreshing": refreshing}
+    srv_ver = str(data.get("ver") or "")
+    if client_ver and srv_ver and client_ver == srv_ver:
+        return {"ok": True, "unchanged": True, "ver": srv_ver, "mirrored": mir_meta}
+    data["mirrored"] = mir_meta
     return data
 
 
 def mirror_loop():
-    """后台低频预热/刷新：无缓存则拉标准路由，有则刷新已缓存 key。"""
+    """后台预热与并发低频刷新：启动 2s 后立即预热，优先刷新健康检查与主会话列表。"""
+    time.sleep(2.0)
     while True:
-        time.sleep(MIRROR_INTERVAL)
         try:
             for n in load_nodes():
                 if not n["url"]:
                     continue
-                keys = set(MIRROR_ROUTES) | set((_mirror_load().get(n["id"]) or {}).keys())
-                for key in sorted(keys):
-                    ent = _mirror_entry(n["id"], key)
-                    if ent is not None and \
-                            time.time() - ent.get("fetched_ms", 0) / 1000 < MIRROR_INTERVAL:
+                nid, nurl = n["id"], n["url"]
+                mem_keys = set((_mirror_get_mem().get(nid) or {}).keys())
+                raw_keys = set(MIRROR_BG_ROUTES) | mem_keys
+                keys = sorted(set(_mirror_canon_key(k) for k in raw_keys if urlparse(k).path in MIRROR_ROUTES))
+                todo = []
+                for key in keys:
+                    ent = _mirror_entry(nid, key)
+                    if ent is not None and time.time() - ent.get("fetched_ms", 0) / 1000 < MIRROR_INTERVAL:
                         continue
-                    if _mirror_fetch(n["id"], n["url"], key) is not None:
-                        audit("mirror_sync", node=n["id"], key=key)
+                    todo.append(key)
+                if todo:
+                    def _prio(k):
+                        p = urlparse(k).path
+                        if p in MIRROR_HEALTH_ROUTES:
+                            return 0
+                        if p == "/api/sessions":
+                            return 1
+                        return 2
+                    todo.sort(key=_prio)
+                    q_todo = list(todo)
+                    q_lock = threading.Lock()
+
+                    def _worker():
+                        while True:
+                            with q_lock:
+                                if not q_todo:
+                                    return
+                                k = q_todo.pop(0)
+                            if _mirror_fetch(nid, nurl, k) is not None:
+                                audit("mirror_sync", node=nid, key=k)
+
+                    workers = [threading.Thread(target=_worker, daemon=True) for _ in range(min(2, len(todo)))]
+                    for w in workers:
+                        w.start()
+                    for w in workers:
+                        w.join(timeout=35.0)
         except Exception as e:
             audit("mirror_loop_error", error=str(e))
+        time.sleep(MIRROR_INTERVAL)
 
 
 def build_overview():
@@ -6676,15 +7408,57 @@ class Handler(BaseHTTPRequestHandler):
             if can_resume:
                 for mev in missed:
                     _write_ev(mev)
-            elif snap or _ix_mgr().list_pending(session_id=sid, agent=agent):
+            elif agent == "agy" and (not is_running_fn(sid)) and _agy_is_externally_running(sid):
+                # 桌面端正在运行：通过 SSE 低延迟 tail transcript.jsonl 推送实时思考/步骤与计划进度
+                last_stat_sig = None
+                last_payload_sig = None
+                last_ping = time.monotonic()
+                deadline = time.monotonic() + 300.0
+                while time.monotonic() < deadline:
+                    if _restart_state.get("restarting") or is_running_fn(sid):
+                        break
+                    tp = _agy_transcript_path(sid)
+                    try:
+                        st_obj = os.stat(tp) if tp else None
+                        stat_sig = (getattr(st_obj, "st_mtime_ns", 0), int(st_obj.st_size)) if st_obj else None
+                    except OSError:
+                        stat_sig = None
+                    if stat_sig != last_stat_sig or last_payload_sig is None:
+                        last_stat_sig = stat_sig
+                        bundle = read_transcript_bundle(sid, limit=12, full=False)
+                        ev_snap = {
+                            "type": "snapshot",
+                            "source": "desktop",
+                            "text": "",
+                            "steps": bundle["liveSteps"],
+                            "planSteps": bundle["livePlanSteps"],
+                            "pendingInteractions": bundle["pendingInteractions"],
+                            "queuedMessages": _turn_q().list_items(agent, sid),
+                        }
+                        psig = json.dumps(ev_snap, ensure_ascii=False, sort_keys=True)
+                        if psig != last_payload_sig:
+                            last_payload_sig = psig
+                            _write_ev(ev_snap)
+                    if not _agy_is_externally_running(sid):
+                        _write_ev({"type": "done", "source": "desktop"})
+                        return
+                    now = time.monotonic()
+                    if now - last_ping >= 12.0:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        last_ping = now
+                    time.sleep(0.8)
+                return
+            elif snap or _ix_mgr().list_pending(session_id=sid, agent=agent) or _turn_q().list_items(agent, sid):
                 _write_ev({
                     "type": "snapshot",
                     "event_id": latest_eid,
-                    "text": snap.get("text", ""),
-                    "steps": snap.get("steps", []),
-                    "planSteps": snap.get("planSteps", []),
-                    "planReview": snap.get("planReview"),
+                    "text": (snap or {}).get("text", ""),
+                    "steps": (snap or {}).get("steps", []),
+                    "planSteps": (snap or {}).get("planSteps", []),
+                    "planReview": (snap or {}).get("planReview"),
                     "pendingInteractions": _ix_mgr().list_pending(session_id=sid, agent=agent),
+                    "queuedMessages": _turn_q().list_items(agent, sid),
                 })
             elif not is_running_fn(sid):
                 _write_ev({"type": "idle"})
@@ -6810,40 +7584,53 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and (rest.startswith("/api/stream/") or rest == "/api/events/stream"):
             self._proxy_sse_remote(node["url"] + key)
             return True
-        # ---- 镜像（C1）：远端只读无参列表命中缓存则秒回，支持 ?fresh=1 绕过缓存实时直连 ----
+        # ---- 镜像（C1）：远端只读路由命中内存快照秒回，?fresh=1 走 singleflight 实时刷新 ----
         q = parse_qs(u.query, keep_blank_values=True)
         is_fresh = q.get("fresh", ["0"])[0] in ("1", "true")
+        client_ver = q.get("ver", [""])[0]
         if is_fresh and u.query:
-            clean_pairs = [(k, v) for k, v in parse_qs(u.query, keep_blank_values=True).items() if k != "fresh"]
-            clean_q = urlencode([(k, x) for k, vals in clean_pairs for x in vals])
+            clean_pairs = [(k, v) for k, vals in q.items() if k != "fresh" for v in vals]
+            clean_q = urlencode(clean_pairs)
             forward_key = rest + ("?" + clean_q if clean_q else "")
         else:
             forward_key = key
-        cache_eligible = method == "GET" and rest in MIRROR_ROUTES and "ver" not in q and q.get("archived", ["0"])[0] not in ("1", "true")
-        mirror_hit = cache_eligible and not is_fresh
-        if mirror_hit:
-            mirrored = _mirror_serve(node["id"], node["url"], forward_key)
+        canon_key = _mirror_canon_key(key)
+        cache_eligible = (
+            method == "GET"
+            and rest in MIRROR_ROUTES
+            and q.get("archived", ["0"])[0] not in ("1", "true")
+            and not q.get("search", [""])[0]
+            and not q.get("project", [""])[0]
+        )
+        if cache_eligible and not is_fresh:
+            mirrored = _mirror_serve(node["id"], node["url"], canon_key, client_ver=client_ver)
             if mirrored is not None:
                 self._json(mirrored)
                 return True
+        if cache_eligible:
+            fresh_data, fresh_err = _mirror_fetch_ex(node["id"], node["url"], canon_key, wait_timeout=26.0)
+            if fresh_data is not None:
+                srv_ver = str(fresh_data.get("ver") or "") if isinstance(fresh_data, dict) else ""
+                if client_ver and srv_ver and client_ver == srv_ver:
+                    self._json({"ok": True, "unchanged": True, "ver": srv_ver})
+                else:
+                    self._json(fresh_data)
+                return True
+            self._err_json(fresh_err or TimeoutError("远端节点响应超时"), node_name=node["name"], context="node")
+            return True
         try:
             if method == "POST" and rest == "/api/attachments":
-                to = 60
+                to = (5.0, 60.0)
             elif method in ("POST", "PATCH"):
-                to = 45
+                to = (5.0, 45.0)
             elif method == "GET" and rest.endswith("/health"):
-                to = 6
-            elif method == "GET" and rest.endswith(("/sessions", "/models", "/model/current", "/quota", "/projects")):
-                to = 10
+                to = (3.5, 6.0)
+            elif method == "GET" and (rest.endswith(("/sessions", "/models", "/model/current", "/quota", "/projects")) or "/transcript/" in rest):
+                to = (4.5, 25.0)
             else:
-                to = 20
+                to = (4.5, 20.0)
             req_ct = self.headers.get("Content-Type") or "application/json"
             st, data, ct = _http(node["url"] + forward_key, method, body, timeout=to, content_type=req_ct)
-            if cache_eligible and st == 200:
-                try:
-                    _mirror_save(node["id"], forward_key, json.loads(data.decode("utf-8", "replace")))
-                except Exception:
-                    pass
             if method == "POST" and st == 200 and any(rest.endswith(suf) for suf in ("/pin", "/archive", "/create", "/recover", "/client/launch")):
                 try:
                     _mirror_invalidate(node["id"])
@@ -6978,6 +7765,14 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._err_json(e)
             return
+        if path == "/api/queue":
+            try:
+                ag = (q.get("agent", ["agy"])[0] or "agy").strip().lower()
+                sid = _draft_resolve_id(unquote(q.get("id", [""])[0]))
+                self._json({"ok": True, "queuedMessages": _turn_q().list_items(ag, sid)})
+            except Exception as e:
+                self._err_json(e)
+            return
         if path == "/api/sessions":
             try:
                 archived = q.get("archived", ["0"])[0] in ("1", "true")
@@ -6994,6 +7789,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/models":
             try:
                 self._json(agy_models())
+            except Exception as e:
+                self._err_json(e, agent="agy")
+            return
+        if path == "/api/agy/quota":
+            try:
+                fresh = q.get("fresh", ["0"])[0] in ("1", "true")
+                self._json(agy_quota(force=fresh))
             except Exception as e:
                 self._err_json(e, agent="agy")
             return
@@ -7101,11 +7903,13 @@ class Handler(BaseHTTPRequestHandler):
                 sliced_msgs, total_cnt, is_delta = apply_delta_transcript(base_msgs, after_idx)
                 live_steps = bundle["liveSteps"]
                 is_run = _agy_is_running(cid)
-                live = "running" if is_run else info.get("live", "")
+                ext_run = (not is_run) and (info.get("live") == "running" or _agy_is_externally_running(cid))
+                live = "running" if (is_run or ext_run) else info.get("live", "")
+                live_source = "bridge" if is_run else ("desktop" if ext_run else "")
                 if is_run and not live_steps:
                     with _agy_stream_lock:
                         live_steps = list((_agy_live_state.get(cid) or {}).get("steps") or [])
-                inter_info = _turn_interrupted_info("agy", cid, info.get("lastProgressTs", 0)) if not is_run else None
+                inter_info = _turn_interrupted_info("agy", cid, info.get("lastProgressTs", 0)) if live != "running" else None
                 self._json({
                     "ok": True,
                     "title": info.get("title") or pr.get("title") or (f"(新会话 {cid[:8]})" if is_run else ""),
@@ -7113,6 +7917,7 @@ class Handler(BaseHTTPRequestHandler):
                     "project": info.get("project", ""),
                     "mode": pr.get("mode") or "default",
                     "live": live,
+                    "liveSource": live_source,
                     "lastMsgTs": info.get("lastMsgTs", 0),
                     "lastProgressTs": info.get("lastProgressTs", 0),
                     "progressSig": info.get("progressSig", ""),
@@ -7121,6 +7926,7 @@ class Handler(BaseHTTPRequestHandler):
                     "liveSteps": live_steps,
                     "livePlanSteps": bundle["livePlanSteps"],
                     "pendingInteractions": bundle["pendingInteractions"],
+                    "queuedMessages": _turn_q().list_items("agy", cid),
                     "subagents": info.get("subagents", []),
                     "goal": agy_goal(cid),
                     "totalCount": len(bundle["allMessages"]),
@@ -7237,7 +8043,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/codex/quota":
             try:
-                self._json({"ok": True, "quota": codex_quota()})
+                fresh = q.get("fresh", ["0"])[0] in ("1", "true")
+                self._json(codex_quota_bundle(force=fresh))
             except Exception as e:
                 self._err_json(e, agent="codex")
             return
@@ -7281,6 +8088,7 @@ class Handler(BaseHTTPRequestHandler):
                 d["totalCount"] = len(all_msgs)
                 d["delta"] = is_delta
                 d["interruptedInfo"] = _turn_interrupted_info("codex", cid) if d.get("live") != "running" else None
+                d["queuedMessages"] = _turn_q().list_items("codex", cid)
                 d["ok"] = True
                 self._json(d)
             except Exception as e:
@@ -7507,8 +8315,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/api/sessions/recover":
             try:
-                self._json(session_recover(data.get("agent", "agy"), data.get("id", ""), data.get("action", "continue"), data.get("prompt", "")))
+                r = session_recover(data.get("agent", "agy"), data.get("id", ""), data.get("action", "continue"), data.get("prompt", ""))
+                if not r.get("ok"):
+                    audit("api_post_error", path=u.path, id=str(data.get("id", "")), error=str(r.get("error") or "")[:240])
+                self._json(r)
             except Exception as e:
+                audit("api_post_error", path=u.path, id=str(data.get("id", "")), error=str(e)[:240])
                 self._err_json(e, agent=str(data.get("agent", "")))
             return
 
@@ -7643,6 +8455,77 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._err_json(e, agent="workbuddy")
             return
+        if u.path == "/api/queue":
+            try:
+                ag = str(data.get("agent") or "agy").strip().lower()
+                if ag not in ("agy", "codex"):
+                    self._err_json(ValueError(f"不支持队列操作的 Agent: {ag}"))
+                    return
+                sid = _draft_resolve_id(str(data.get("id") or "").strip())
+                if not sid:
+                    self._err_json(ValueError("缺少会话 id"), agent=ag)
+                    return
+                action = str(data.get("action") or "").strip().lower()
+                if action == "reorder":
+                    order = data.get("order") if isinstance(data.get("order"), list) else []
+                    q_snap = _turn_q().reorder(ag, sid, order)
+                    _emit_queue_state(ag, sid, "queue_updated")
+                    self._json({"ok": True, "queuedMessages": q_snap})
+                elif action == "remove":
+                    item_id = str(data.get("itemId") or "").strip()
+                    _, q_snap = _turn_q().extract(ag, sid, item_id)
+                    _emit_queue_state(ag, sid, "queue_updated")
+                    self._json({"ok": True, "queuedMessages": q_snap})
+                elif action == "clear":
+                    q_snap = _turn_q().clear(ag, sid)
+                    _emit_queue_state(ag, sid, "queue_updated")
+                    self._json({"ok": True, "queuedMessages": q_snap})
+                elif action == "edit":
+                    item_id = str(data.get("itemId") or "").strip()
+                    content = str(data.get("content") or "").strip()
+                    if not item_id or not content:
+                        self._err_json(ValueError("缺少 itemId 或 content"), agent=ag)
+                        return
+                    upd, q_snap = _turn_q().update_text(ag, sid, item_id, content)
+                    if not upd:
+                        self._err_json(ValueError("排队消息不存在"), agent=ag)
+                        return
+                    _emit_queue_state(ag, sid, "queue_updated")
+                    self._json({"ok": True, "item": upd, "queuedMessages": q_snap})
+                elif action == "steer":
+                    item_id = str(data.get("itemId") or "").strip()
+                    extracted, q_snap = _turn_q().extract(ag, sid, item_id)
+                    if not extracted:
+                        self._err_json(ValueError("排队消息已发送或不存在"), agent=ag)
+                        return
+                    _emit_queue_state(ag, sid, "queue_updated")
+                    if ag == "agy":
+                        s_res = agy_send(
+                            sid,
+                            extracted.get("text", ""),
+                            attachments=extracted.get("attachments") or [],
+                            interrupt=True,
+                            mid="",
+                        )
+                    else:
+                        s_res = codex_send(
+                            sid,
+                            extracted.get("text", ""),
+                            attachments=extracted.get("attachments") or [],
+                            steer=True,
+                            mid="",
+                        )
+                    self._json({
+                        "ok": True,
+                        "steered": bool(s_res.get("steered", True)),
+                        "queuedMessages": _turn_q().list_items(ag, sid),
+                        "sendResult": s_res,
+                    })
+                else:
+                    self._err_json(ValueError(f"未知队列操作: {action}"), agent=ag)
+            except Exception as e:
+                self._err_json(e, agent=str(data.get("agent") or ""))
+            return
         # ---- Codex POST ----
         if u.path == "/api/codex/create":
             try:
@@ -7664,20 +8547,26 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 tid, text = data.get("id", ""), data.get("content", "")
                 atts = data.get("attachments") or []
+                mid_val = str(data.get("mid") or "")
+                steer_flag = bool(data.get("steer") or data.get("interrupt"))
                 if not tid or (not text and not atts):
                     self._err_json(ValueError("缺少 id 或 content"), agent="codex")
                     return
 
                 def _do_codex_send():
-                    res = codex_send(tid, text, attachments=atts)
+                    res = codex_send(tid, text, attachments=atts, steer=steer_flag, mid=mid_val)
                     return {
                         "ok": True,
                         "id": res.get("id", tid),
                         "replaced_id": res.get("replaced_id", ""),
+                        "queued": bool(res.get("queued")),
+                        "steered": bool(res.get("steered")),
+                        "queueItem": res.get("queueItem"),
+                        "queuedMessages": res.get("queuedMessages") or _turn_q().list_items("codex", res.get("id", tid)),
                         "result": res,
                     }
 
-                r = idempotent(data.get("mid", ""), _do_codex_send, agent="codex")
+                r = idempotent(mid_val, _do_codex_send, agent="codex")
                 self._json(r)
             except Exception as e:
                 self._err_json(e, agent="codex")
@@ -7777,17 +8666,23 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": "not found"}, 404)
             return
         try:
-            def _do_send():
-                return agy_send(cid, content, attachments=atts, interrupt=intr)
-
             cid, content = data.get("id", ""), data.get("content", "")
             atts = data.get("attachments") or []
-            intr = bool(data.get("interrupt"))
+            intr = bool(data.get("interrupt") or data.get("steer"))
+            mid_val = str(data.get("mid") or "")
+
+            def _do_send():
+                return agy_send(cid, content, attachments=atts, interrupt=intr, mid=mid_val)
+
             if not cid or (not content and not atts):
                 self._err_json(ValueError("缺少 id 或 content"), agent="agy")
                 return
-            self._json(idempotent(data.get("mid", ""), _do_send, agent="agy"))
+            r = idempotent(mid_val, _do_send, agent="agy")
+            if not r.get("ok"):
+                audit("api_post_error", path=u.path, id=str(cid), mid=str(data.get("mid", "")), error=str(r.get("error") or "")[:240])
+            self._json(r)
         except Exception as e:
+            audit("api_post_error", path=u.path, id=str(data.get("id", "")), mid=str(data.get("mid", "")), error=str(e)[:240])
             self._err_json(e, agent="agy")
 
 
@@ -7829,6 +8724,15 @@ def cmd_serve(args):
     recovered = _turn_recover_interrupted_on_startup()
     class _BridgeHTTPServer(ThreadingHTTPServer):
         daemon_threads = True
+        allow_reuse_address = (os.name != "nt")
+
+        def server_bind(self):
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                try:
+                    self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                except OSError:
+                    pass
+            super().server_bind()
 
     srv = _BridgeHTTPServer((host, args.port), Handler)
     _bridge_server_ref.update({

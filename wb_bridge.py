@@ -86,6 +86,20 @@ def install_path():
     return next((p.resolve() for p in candidates if p.is_file()), None)
 
 
+def _is_matching_wb_exe(proc_path, install_exe):
+    """检查进程可执行路径是否匹配 WorkBuddy 主程序或其 versions 子目录下的 WorkBuddy-app.exe。"""
+    if not proc_path or not install_exe:
+        return False
+    try:
+        proc_p = pathlib.Path(proc_path).resolve()
+        inst_p = install_exe.resolve()
+        if proc_p == inst_p:
+            return True
+        return proc_p.name.lower() in ('workbuddy.exe', 'workbuddy-app.exe') and proc_p.is_relative_to(inst_p.parent)
+    except (OSError, ValueError):
+        return False
+
+
 def native_pid():
     """返回当前会话中唯一的 WorkBuddy 主进程 PID；未运行抛 WBError('not_running')，多匹配抛错。"""
     if os.name != 'nt':
@@ -130,7 +144,8 @@ def native_pid():
         pe.dwSize = ctypes.sizeof(pe)
         if k32.Process32FirstW(snap, ctypes.byref(pe)):
             while True:
-                if pe.szExeFile.lower() == 'workbuddy.exe':
+                exe_name = pe.szExeFile.lower()
+                if exe_name in ('workbuddy.exe', 'workbuddy-app.exe'):
                     sess = wt.DWORD()
                     if k32.ProcessIdToSessionId(pe.th32ProcessID, ctypes.byref(sess)) and sess.value == my_sess.value:
                         path = ''
@@ -143,22 +158,20 @@ def native_pid():
                                     path = buf.value
                             finally:
                                 k32.CloseHandle(h)
-                        procs.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID), path))
+                        procs.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID), path, exe_name))
                 if not k32.Process32NextW(snap, ctypes.byref(pe)):
                     break
     finally:
         k32.CloseHandle(snap)
 
-    ids = {pid for pid, _, _ in procs}
     exe = install_path()
-    roots = []
-    for pid, ppid, path in procs:
-        if ppid not in ids and exe and path:
-            try:
-                if pathlib.Path(path).resolve() == exe:
-                    roots.append(pid)
-            except OSError:
-                continue
+    matched = [(pid, ppid, path, name) for pid, ppid, path, name in procs if exe and path and _is_matching_wb_exe(path, exe)]
+    if any(name == 'workbuddy-app.exe' for _, _, _, name in matched):
+        target = [x for x in matched if x[3] == 'workbuddy-app.exe']
+    else:
+        target = matched
+    ids = {pid for pid, _, _, _ in target}
+    roots = [pid for pid, ppid, _, _ in target if ppid not in ids]
     if not roots:
         raise WBError('not_running')
     if len(roots) != 1:

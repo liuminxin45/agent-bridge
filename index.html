@@ -21,7 +21,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/theme.css?v=4.6">
+  <link rel="stylesheet" href="/static/app/theme.css?v=5.6">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -37,43 +37,47 @@
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L14.8 8.2L21 11L14.8 13.8L12 20L9.2 13.8L3 11L9.2 8.2L12 2Z"/></svg>
       </span>
       <div class="side-top-acts">
-        <button id="newChatBtn" type="button" class="icon-btn" title="新建对话" aria-label="新建对话" onclick="openNewChatModal()">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <button id="newChatBtn" type="button" class="icon-btn" title="新建会话" aria-label="新建会话" onclick="openNewChatModal()">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="12" y1="7" x2="12" y2="13"/><line x1="9" y1="10" x2="15" y2="10"/></svg>
         </button>
-        <button id="overviewBtn" type="button" class="icon-btn" title="全局概览" aria-label="全局概览" onclick="openOverviewModal()">
+        <button id="webMountsBtn" type="button" class="icon-btn" title="应用" aria-label="应用" onclick="openWebMounts()">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
         </button>
-        <button id="webMountsBtn" type="button" class="icon-btn" title="网页挂载 / 应用书签" aria-label="网页挂载" onclick="openWebMounts()">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-        </button>
-        <button id="eventsBtn" type="button" class="icon-btn" title="事件总线与 HTTP Webhook" aria-label="事件与 Webhook" onclick="openEventsModal()">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-        </button>
-        <button id="updateBtn" type="button" class="icon-btn" style="position:relative" title="版本与自动更新" aria-label="版本与自动更新" onclick="openUpdateModal()">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <button id="sideMoreBtn" type="button" class="icon-btn" style="position:relative" title="更多操作与未启动 Agent" aria-label="更多操作" onclick="toggleSideMoreMenu(event)">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>
           <span id="updateDot" class="upd-badge-dot"></span>
         </button>
-        <button id="sideRefreshBtn" type="button" class="icon-btn" title="手动刷新" aria-label="手动刷新" onclick="manualRefresh()">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-        </button>
-        <button id="themeBtn" type="button" class="icon-btn" title="切换深色/浅色主题" aria-label="切换主题" onclick="toggleTheme()">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-        </button>
+        <div id="sideMorePop" class="dd-menu side-more-pop" role="menu"></div>
         <button id="sideCollapseBtn" type="button" class="icon-btn desktop-only" title="收起侧边栏" aria-label="收起侧边栏" onclick="toggleSidebarCollapsed(true)">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><polyline points="15 15 12 12 15 9"/></svg>
         </button>
       </div>
     </div>
 
-    <div class="agent-tabs" role="tablist" aria-label="选择客户端">
+    <div id="agentTabsBar" class="agent-tabs" role="tablist" aria-label="选择客户端">
       <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
-        <span class="tab-logo"><img class="brand-logo" src="/static/brands/antigravity.svg?v=4.6" alt="" draggable="false"><span id="dot-agy" class="tab-status" aria-hidden="true"></span></span>
+        <span class="tab-logo">
+          <svg id="qring-agy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
+          <img class="brand-logo" src="/static/brands/antigravity.svg?v=5.6" alt="" draggable="false">
+          <span id="dot-agy" class="tab-status" aria-hidden="true"></span>
+        </span>
+        <span class="tab-single-name">Antigravity</span>
       </button>
       <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
-        <span class="tab-logo"><img class="brand-logo" src="/static/brands/codex.png?v=4.6" alt="" draggable="false"><span id="dot-codex" class="tab-status" aria-hidden="true"></span></span>
+        <span class="tab-logo">
+          <svg id="qring-codex" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
+          <img class="brand-logo" src="/static/brands/codex.png?v=5.6" alt="" draggable="false">
+          <span id="dot-codex" class="tab-status" aria-hidden="true"></span>
+        </span>
+        <span class="tab-single-name">Codex</span>
       </button>
       <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
-        <span class="tab-logo"><img class="brand-logo" src="/static/brands/workbuddy.svg?v=4.6" alt="" draggable="false"><span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span></span>
+        <span class="tab-logo">
+          <svg id="qring-workbuddy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
+          <img class="brand-logo" src="/static/brands/workbuddy.svg?v=5.6" alt="" draggable="false">
+          <span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span>
+        </span>
+        <span class="tab-single-name">WorkBuddy</span>
       </button>
     </div>
 
@@ -88,14 +92,13 @@
       <span class="dd-opt-row"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg><span>待重发</span></span>
       <span class="dd-opt-row"><strong id="queueCnt">0</strong><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
     </div>
-    <div id="mirrorBadge" class="side-pill-bar mirror-bar"></div>
+    <div id="mirrorBadge" class="side-pill-bar mirror-bar" onclick="manualRefresh()" title="点击立即同步远端最新会话"></div>
     <div id="clientLaunchBar" class="side-pill-bar client-launch-bar" onclick="launchAgentClient()">
       <span class="dd-opt-row"><span id="clientLaunchLogo" class="client-launch-logo"></span><span id="clientLaunchText">未启动</span></span>
       <button id="clientLaunchBtn" type="button" class="icon-btn sm primary" title="启动客户端" aria-label="启动客户端" onclick="event.stopPropagation();launchAgentClient()">
         <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
       </button>
     </div>
-    <div id="quotaBox" class="quota-box"></div>
     <div id="sideList" class="side-list"></div>
     <div id="sideResize" class="side-resize desktop-only"></div>
   </aside>
@@ -112,19 +115,19 @@
         <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L14.8 8.2L21 11L14.8 13.8L12 20L9.2 13.8L3 11L9.2 8.2L12 2Z"/></svg>
       </div>
       <h1 class="empty-title">Agent Bridge</h1>
-      <p class="empty-sub">选择或新建对话开始 · <kbd>Ctrl</kbd>+<kbd>K</kbd></p>
+      <p class="empty-sub">选择或新建会话开始 · <kbd>Ctrl</kbd>+<kbd>K</kbd></p>
       <div class="empty-icon-bar">
         <button type="button" class="icon-btn lg" title="新建会话" aria-label="新建会话" onclick="openNewChatModal()">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="12" y1="7" x2="12" y2="13"/><line x1="9" y1="10" x2="15" y2="10"/></svg>
         </button>
         <button type="button" class="icon-btn lg" title="命令面板 (Ctrl+K)" aria-label="命令面板" onclick="openCmdPalette()">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
         </button>
         <button type="button" class="icon-btn lg" title="事件与 Webhook" aria-label="事件与 Webhook" onclick="openEventsModal('webhooks')">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
         </button>
-        <button type="button" class="icon-btn lg" title="网页挂载 / 应用书签" aria-label="网页挂载" onclick="openWebMounts()">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        <button type="button" class="icon-btn lg" title="应用" aria-label="应用" onclick="openWebMounts()">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
         </button>
       </div>
     </section>
@@ -140,20 +143,20 @@
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><polyline points="13 9 16 12 13 15"/></svg>
             </button>
             <div>
-              <h2 class="web-home-title">网页挂载</h2>
+              <h2 class="web-home-title">应用</h2>
               <div class="web-home-sub">跨节点本地 / 内网 / 公网网页直达</div>
             </div>
           </div>
           <div class="web-home-acts">
             <div class="web-search-wrap">
               <svg class="s-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-              <input id="webSearchInput" type="search" placeholder="筛选书签名称或网址…" oninput="BridgeMounts.onSearch()">
+              <input id="webSearchInput" type="search" placeholder="筛选应用名称或网址…" oninput="BridgeMounts.onSearch()">
             </div>
-            <button id="webRefreshBtn" type="button" class="icon-btn" title="刷新网页挂载列表" aria-label="刷新" onclick="BridgeMounts.load(true)">
+            <button id="webRefreshBtn" type="button" class="icon-btn" title="刷新应用列表" aria-label="刷新" onclick="BridgeMounts.load(true)">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
             </button>
-            <button id="webAddBtn" type="button" class="icon-btn primary" title="添加网页挂载" aria-label="添加网页挂载" onclick="BridgeMounts.openModal()">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <button id="webAddBtn" type="button" class="icon-btn tonal" title="添加应用" aria-label="添加应用" onclick="BridgeMounts.openModal()">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             </button>
           </div>
         </header>
@@ -164,7 +167,7 @@
       <div id="webViewerView" class="web-viewer">
         <header class="web-bar">
           <div class="web-bar-left">
-            <button type="button" class="icon-btn sm" title="返回网页挂载列表" aria-label="返回挂载列表" onclick="BridgeMounts.showHome()">
+            <button type="button" class="icon-btn sm" title="返回应用列表" aria-label="返回应用列表" onclick="BridgeMounts.showHome()">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
             </button>
             <button type="button" class="icon-btn side-expand-btn desktop-only" title="展开侧边栏" aria-label="展开侧边栏" onclick="toggleSidebarCollapsed(false)">
@@ -191,7 +194,7 @@
             <button id="webFsBtn" type="button" class="icon-btn sm" title="全屏专注" aria-label="全屏" onclick="BridgeMounts.toggleFullscreen()">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
             </button>
-            <button type="button" class="icon-btn sm" title="编辑挂载配置" aria-label="编辑配置" onclick="BridgeMounts.editActive()">
+            <button type="button" class="icon-btn sm" title="编辑应用配置" aria-label="编辑配置" onclick="BridgeMounts.editActive()">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
             </button>
           </div>
@@ -255,6 +258,8 @@
         <input id="fileInpImg" type="file" accept="image/*" multiple hidden>
         <input id="fileInpCam" type="file" accept="image/*" capture="environment" hidden>
         <input id="fileInpAny" type="file" multiple hidden>
+
+        <div id="queuedTurnsTray" class="queued-tray" aria-label="排队待发指令"></div>
 
         <div class="composer-shell">
           <div id="slashPop" class="dd-menu comp-slash-pop" role="menu"></div>
@@ -379,29 +384,11 @@
   </div>
 </div>
 
-<!-- ================= Overview Modal ================= -->
-<div id="overviewModal" class="ab-modal" onclick="if(event.target===this)closeModal('overviewModal')">
-  <div class="ab-dialog wide">
-    <div class="ab-dialog-head">
-      <span>全局概览</span>
-      <div class="ab-dialog-head-acts">
-        <button type="button" class="icon-btn" title="刷新概览" aria-label="刷新概览" onclick="loadOverview()">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-        </button>
-        <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeModal('overviewModal')">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        </button>
-      </div>
-    </div>
-    <div id="overviewBody" class="ab-dialog-body"></div>
-  </div>
-</div>
-
 <!-- ================= New Chat Modal ================= -->
 <div id="newChatModal" class="ab-modal" onclick="if(event.target===this)closeModal('newChatModal')">
   <div class="ab-dialog">
     <div class="ab-dialog-head">
-      <span>新建对话</span>
+      <span>新建会话</span>
       <div class="ab-dialog-head-acts">
         <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeModal('newChatModal')">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -478,7 +465,7 @@
 <div id="webMountModal" class="ab-modal" onclick="if(event.target===this)closeModal('webMountModal')">
   <div class="ab-dialog">
     <div class="ab-dialog-head">
-      <span id="wmModalTitle">网页挂载</span>
+      <span id="wmModalTitle">应用</span>
       <div class="ab-dialog-head-acts">
         <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeModal('webMountModal')">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -501,7 +488,7 @@
         <div id="wmTestResult" class="wm-test-res"></div>
       </div>
       <div class="ab-field">
-        <label for="wmName">书签名称（留空可由测试连通自动提取标题）</label>
+        <label for="wmName">应用名称（留空可由测试连通自动提取标题）</label>
         <input id="wmName" type="text" placeholder="例如：ComfyUI / 本地前端 / 公司 OA">
       </div>
       <div class="ab-field">
@@ -567,11 +554,11 @@
 <div id="toast" class="toast"></div>
 
 <script src="/static/marked.min.js"></script>
-<script src="/static/app/idb.js?v=4.6"></script>
-<script src="/static/app/cards.js?v=4.6"></script>
-<script src="/static/app/webhooks.js?v=4.6"></script>
-<script src="/static/app/mounts.js?v=4.6"></script>
-<script src="/static/app/updater.js?v=4.6"></script>
-<script src="/static/app/main.js?v=4.6"></script>
+<script src="/static/app/idb.js?v=5.6"></script>
+<script src="/static/app/cards.js?v=5.6"></script>
+<script src="/static/app/webhooks.js?v=5.6"></script>
+<script src="/static/app/mounts.js?v=5.6"></script>
+<script src="/static/app/updater.js?v=5.6"></script>
+<script src="/static/app/main.js?v=5.6"></script>
 </body>
 </html>

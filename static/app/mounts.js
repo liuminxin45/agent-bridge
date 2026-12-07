@@ -2,8 +2,8 @@
   'use strict';
 
   const MAX_LIVE_TABS = 6;
-  const ICO_GLOBE = '<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>';
-  const ICO_PLUS = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
+  const ICO_APPS = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>';
+  const ICO_PLUS = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
   const ICO_EXT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
   const ICO_EDIT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
   const ICO_DEL = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
@@ -136,7 +136,7 @@
     nodesData.forEach((n) => {
       const cnt = (n.mounts && n.mounts.length) || 0;
       const stDot = n.online ? (n.supported ? 'ok' : 'warn') : 'bad';
-      const tip = !n.online ? '节点离线' : (!n.supported ? '节点版本较旧，尚未支持网页挂载' : '在线');
+      const tip = !n.online ? '节点离线' : (!n.supported ? '节点版本较旧，尚未支持应用' : '在线');
       pills.push(
         `<button type="button" class="web-filter-chip${filterNode === n.id ? ' active' : ''}" title="${esc(tip)}" onclick="BridgeMounts.setFilter('${esc(n.id)}')">` +
         `<span class="health-dot ${stDot}"></span>` +
@@ -154,7 +154,7 @@
     renderNodeFilter();
 
     if (loading && !loadedOnce) {
-      host.innerHTML = '<div class="side-empty">正在聚合各节点挂载网页…</div>';
+      host.innerHTML = '<div class="side-empty">正在聚合各节点应用…</div>';
       return;
     }
 
@@ -170,7 +170,7 @@
         return;
       }
       if (!n.supported) {
-        unsupportedOfflineNotes.push(`${n.name || n.id}（需更新部署以支持网页挂载）`);
+        unsupportedOfflineNotes.push(`${n.name || n.id}（需更新部署以支持应用）`);
         return;
       }
       (n.mounts || []).forEach((m) => {
@@ -185,15 +185,15 @@
         ? `<div class="web-empty-note">提示：${esc(unsupportedOfflineNotes.join('、'))}</div>`
         : '';
       if (q) {
-        host.innerHTML = `<div class="web-empty"><div>未找到匹配 “${esc(searchQ)}” 的网页书签</div>${note}</div>`;
+        host.innerHTML = `<div class="web-empty"><div>未找到匹配 “${esc(searchQ)}” 的应用</div>${note}</div>`;
       } else {
         host.innerHTML =
           `<div class="web-empty">` +
-          `<div class="web-empty-ico">${ICO_GLOBE}</div>` +
-          `<div class="web-empty-title">还没有挂载任何网页</div>` +
+          `<div class="web-empty-ico">${ICO_APPS}</div>` +
+          `<div class="web-empty-title">还没有添加任何应用</div>` +
           `<div class="web-empty-sub">添加本地开发服务（如 <code>http://127.0.0.1:8188</code>）、路由器/NAS 内网面板，或需经节点网络访问的公网页面，即可在任意 Tailscale 设备内嵌打开。</div>` +
           note +
-          `<button type="button" class="icon-btn lg primary" title="添加网页挂载" aria-label="添加网页挂载" onclick="BridgeMounts.openModal()">${ICO_PLUS}</button>` +
+          `<button type="button" class="icon-btn tonal" title="添加应用" aria-label="添加应用" onclick="BridgeMounts.openModal()">${ICO_PLUS}</button>` +
           `</div>`;
       }
       return;
@@ -340,7 +340,7 @@
         loadedOnce = true;
       }
     } catch (e) {
-      if (!loadedOnce) toast('加载网页挂载失败');
+      if (!loadedOnce) toast('加载应用列表失败');
     } finally {
       loading = false;
       if (btn) setTimeout(() => btn.classList.remove('spinning'), 250);
@@ -353,7 +353,7 @@
     const nid = nodeId || 'local';
     const m = findMount(nid, mountId);
     if (!m) {
-      toast('未找到该挂载网页');
+      toast('未找到该应用');
       viewMode = 'home';
       syncViews();
       renderGrid();
@@ -458,7 +458,11 @@
     const testRes = document.getElementById('wmTestResult');
     const titleEl = document.getElementById('wmModalTitle');
 
-    const nodes = nodesData.length ? nodesData : (app().getNodeList ? app().getNodeList() : [{ id: 'local', name: '本机' }]);
+    const rawNodes = nodesData.length ? nodesData : (app().getNodeList ? app().getNodeList() : [{ id: 'local', name: '本机' }]);
+    const availNodes = rawNodes.filter((n) => !n.remote || n.id === 'local' || n.online !== false);
+    const nodes = (!mountId && availNodes.length) ? availNodes : rawNodes;
+    const wmField = sel ? sel.closest('.ab-field') : null;
+    if (wmField) wmField.style.display = (!mountId && nodes.length <= 1) ? 'none' : '';
     if (sel) {
       sel.innerHTML = nodes.map((n) => `<option value="${esc(n.id)}">${esc(n.name || n.id)}</option>`).join('');
     }
@@ -467,9 +471,9 @@
     if (mountId) {
       const nid = nodeId || 'local';
       const m = findMount(nid, mountId);
-      if (!m) { toast('未找到该挂载项'); return; }
+      if (!m) { toast('未找到该应用'); return; }
       editingTarget = { nodeId: nid, mount: m };
-      if (titleEl) titleEl.textContent = `编辑挂载 · ${m.name || m.id}`;
+      if (titleEl) titleEl.textContent = `编辑应用 · ${m.name || m.id}`;
       if (sel) { sel.value = nid; sel.disabled = true; }
       if (urlInp) urlInp.value = m.url || '';
       if (nameInp) nameInp.value = m.name || '';
@@ -481,7 +485,7 @@
     } else {
       editingTarget = null;
       const defNode = (filterNode !== 'all' ? filterNode : (app().getCurNode ? app().getCurNode() : 'local')) || 'local';
-      if (titleEl) titleEl.textContent = '添加网页挂载';
+      if (titleEl) titleEl.textContent = '添加应用';
       if (sel) {
         sel.disabled = false;
         sel.value = nodes.some((n) => n.id === defNode) ? defNode : nodes[0].id;
@@ -596,7 +600,7 @@
         return;
       }
       if (window.closeModal) window.closeModal('webMountModal');
-      toast(editingTarget ? '挂载配置已更新' : '已添加网页挂载');
+      toast(editingTarget ? '应用配置已更新' : '已添加应用');
 
       const saved = j.mount;
       await load(true);
@@ -622,7 +626,7 @@
   async function removeMount(nodeId, mountId) {
     const m = findMount(nodeId, mountId);
     const label = m ? (m.name || m.id) : mountId;
-    if (!window.confirm(`确定删除挂载书签「${label}」吗？`)) return;
+    if (!window.confirm(`确定删除应用「${label}」吗？`)) return;
     try {
       const j = await fetch(`${nodeApiPrefix(nodeId)}/mounts/${encodeURIComponent(mountId)}`, {
         method: 'DELETE',
@@ -631,7 +635,7 @@
         toast('删除失败：' + ((j && j.error) || ''));
         return;
       }
-      toast('已删除书签');
+      toast('已删除应用');
       const key = tabKey(nodeId, mountId);
       if (openTabs.has(key)) closeTab(key);
       await load(true);

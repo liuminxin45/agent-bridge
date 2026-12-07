@@ -3,9 +3,35 @@
 import gzip
 import http.client
 import queue
+import select
 import ssl
 import threading
+import time
 from urllib.parse import urlparse
+
+_POOL_IDLE_MAX_SEC = 25.0
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+)
+
+
+def _is_pooled_socket_alive(sock):
+    """Return False if an idle keep-alive socket is closed, peer-FIN'd, or has unexpected data."""
+    if sock is None:
+        return False
+    try:
+        if sock.fileno() < 0:
+            return False
+        if isinstance(sock, ssl.SSLSocket) and sock.pending() > 0:
+            return False
+        rd, _, err = select.select([sock], [], [sock], 0)
+        return not rd and not err
+    except (OSError, ValueError):
+        return False
 
 
 class _HostPool:
@@ -15,22 +41,43 @@ class _HostPool:
         self.port = port
         self._q = queue.LifoQueue(maxsize=maxsize)
 
-    def acquire(self, timeout):
+    def _new_conn(self, connect_timeout, read_timeout):
+        if self.scheme == "https":
+            conn = http.client.HTTPSConnection(
+                self.host, self.port, timeout=connect_timeout, context=ssl.create_default_context()
+            )
+        else:
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=connect_timeout)
+        try:
+            conn.connect()
+            conn.timeout = read_timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(read_timeout)
+            return conn
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+
+    def acquire(self, connect_timeout, read_timeout, fresh=False):
+        if fresh:
+            return self._new_conn(connect_timeout, read_timeout), False
+        now = time.monotonic()
         while True:
             try:
                 conn = self._q.get_nowait()
             except queue.Empty:
-                if self.scheme == "https":
-                    return http.client.HTTPSConnection(
-                        self.host, self.port, timeout=timeout, context=ssl.create_default_context()
-                    )
-                return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
-            # Reuse cached connection if socket looks open; update timeout on live socket.
-            if conn.sock is not None:
+                return self._new_conn(connect_timeout, read_timeout), False
+            # Reuse cached connection if socket is alive and within idle cap; update timeout.
+            sock = getattr(conn, "sock", None)
+            idle_age = now - float(getattr(conn, "_ab_released_at", 0.0))
+            if sock is not None and idle_age <= _POOL_IDLE_MAX_SEC and _is_pooled_socket_alive(sock):
                 try:
-                    conn.timeout = timeout
-                    conn.sock.settimeout(timeout)
-                    return conn
+                    conn.timeout = read_timeout
+                    sock.settimeout(read_timeout)
+                    return conn, True
                 except OSError:
                     try:
                         conn.close()
@@ -45,6 +92,16 @@ class _HostPool:
     def release(self, conn):
         if conn is None:
             return
+        if not _is_pooled_socket_alive(getattr(conn, "sock", None)):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        try:
+            conn._ab_released_at = time.monotonic()
+        except Exception:
+            pass
         try:
             self._q.put_nowait(conn)
         except queue.Full:
@@ -68,8 +125,8 @@ def _get_pool(scheme, host, port):
         return p
 
 
-def _single_attempt(pool, path_qs, method, body, timeout, req_headers):
-    conn = pool.acquire(timeout)
+def _single_attempt(pool, path_qs, method, body, connect_timeout, read_timeout, req_headers, fresh=False):
+    conn, was_reused = pool.acquire(connect_timeout, read_timeout, fresh=fresh)
     reusable = False
     try:
         conn.request(method, path_qs, body=body, headers=req_headers)
@@ -86,6 +143,12 @@ def _single_attempt(pool, path_qs, method, body, timeout, req_headers):
                 pass
         reusable = (conn_hdr != "close") and (not resp.will_close)
         return status, raw, ct, reusable
+    except Exception as exc:
+        try:
+            exc._ab_was_reused = was_reused
+        except Exception:
+            pass
+        raise
     finally:
         if reusable:
             pool.release(conn)
@@ -99,6 +162,7 @@ def _single_attempt(pool, path_qs, method, body, timeout, req_headers):
 def pool_request(url, method="GET", body=None, timeout=15, content_type="application/json", headers=None, allow_retry=None):
     """Send direct HTTP request bypassing system HTTP_PROXY using persistent Keep-Alive sockets.
 
+    Accepts scalar timeout or (connect_timeout, read_timeout) tuple.
     Returns (status: int, raw_bytes: bytes, content_type: str).
     """
     u = urlparse(url)
@@ -108,6 +172,12 @@ def pool_request(url, method="GET", body=None, timeout=15, content_type="applica
         raise ValueError(f"无效节点 URL: {url}")
     port = u.port or (443 if scheme == "https" else 80)
     path_qs = (u.path or "/") + ("?" + u.query if u.query else "")
+
+    if isinstance(timeout, (tuple, list)) and len(timeout) == 2:
+        connect_timeout, read_timeout = float(timeout[0]), float(timeout[1])
+    else:
+        read_timeout = float(timeout)
+        connect_timeout = min(read_timeout, 5.0)
 
     req_headers = {
         "Host": u.netloc,
@@ -130,11 +200,16 @@ def pool_request(url, method="GET", body=None, timeout=15, content_type="applica
         allow_retry = m in ("GET", "HEAD", "OPTIONS")
 
     try:
-        st, raw, ct, _ = _single_attempt(pool, path_qs, m, body, timeout, req_headers)
+        st, raw, ct, _ = _single_attempt(pool, path_qs, m, body, connect_timeout, read_timeout, req_headers)
         return st, raw, ct
-    except (http.client.HTTPException, ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
-        if not allow_retry:
+    except (http.client.HTTPException, ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError) as err:
+        was_reused = bool(getattr(err, "_ab_was_reused", False))
+        should_retry = (
+            (allow_retry and (was_reused or not isinstance(err, TimeoutError)))
+            or (was_reused and not isinstance(err, TimeoutError) and isinstance(err, _STALE_CONN_ERRORS))
+        )
+        if not should_retry:
             raise
-        # Kept-alive socket might have been closed by peer; open a fresh one once.
-        st, raw, ct, _ = _single_attempt(pool, path_qs, m, body, timeout, req_headers)
+        # Kept-alive socket might have been closed by peer; force a brand-new connection once.
+        st, raw, ct, _ = _single_attempt(pool, path_qs, m, body, connect_timeout, read_timeout, req_headers, fresh=True)
         return st, raw, ct

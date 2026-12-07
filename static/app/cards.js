@@ -17,6 +17,7 @@
   const ICO_RETRY = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
   const ICO_CLOSE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
   const ICO_EDIT = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+  const ICO_HOME = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg>';
 
   function runAction(act, retryFn, btn) {
     const a = app();
@@ -67,10 +68,12 @@
     const actIconMap = {
       launch_client: ICO_PLAY,
       retry: ICO_RETRY,
+      switch_local: ICO_HOME,
       recheck_health: ICO_RETRY,
       refresh_wb: ICO_RETRY,
       reload_conv: ICO_RETRY,
       reload_list: ICO_RETRY,
+      check_quota: ICO_RETRY,
     };
     const useIconOnly = actions.length > 0 && actions.every((act) => !!(act && actIconMap[act.id]));
     actions.forEach((act, idx) => {
@@ -117,10 +120,11 @@
           });
           if (j && j.ok) {
             if (a.toast) a.toast(action === 'dismiss' ? '已忽略中断提示' : '已触发恢复指令');
+            if (action !== 'dismiss' && a.onRecoverStarted) a.onRecoverStarted(sid);
             if (a.reloadCurrent) a.reloadCurrent();
             if (a.loadList) a.loadList({ silent: true });
           } else {
-            if (a.toast) a.toast((j && j.error) || '恢复操作失败');
+            if (a.toast) a.toast((j && ((j.err && j.err.detail) || j.error)) || '恢复操作失败');
             card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
           }
         } catch (e) {

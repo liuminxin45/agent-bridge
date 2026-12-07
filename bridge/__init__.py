@@ -23,6 +23,9 @@ from .updater import (
     parse_semver,
 )
 
+from .quota import compute_quota_pace_percent, fetch_agy_quota, fetch_codex_quota
+from .turn_queue import TurnQueueManager, get_turn_queue
+
 __all__ = [
     "BridgeError",
     "classify_exception",
@@ -51,4 +54,9 @@ __all__ = [
     "get_version_info",
     "is_newer_version",
     "parse_semver",
+    "compute_quota_pace_percent",
+    "fetch_agy_quota",
+    "fetch_codex_quota",
+    "TurnQueueManager",
+    "get_turn_queue",
 ]

@@ -18,6 +18,7 @@ import json
 import os
 import queue
 import re
+import select
 import socket
 import ssl
 import struct
@@ -43,6 +44,14 @@ _REFERER_PROXY_RE = re.compile(
 
 _MAX_REWRITE_BYTES = 10 * 1024 * 1024
 _MAX_REQ_BODY_BYTES = 64 * 1024 * 1024
+_POOL_IDLE_MAX_SEC = 25.0
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+)
 
 _HOP_BY_HOP = frozenset({
     "connection",
@@ -595,6 +604,29 @@ class _SocksHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
+def _is_pooled_socket_alive(sock):
+    """Return False if an idle keep-alive socket is closed, peer-FIN'd, or has unexpected data."""
+    if sock is None:
+        return False
+    try:
+        if sock.fileno() < 0:
+            return False
+        if isinstance(sock, ssl.SSLSocket) and sock.pending() > 0:
+            return False
+        rd, _, err = select.select([sock], [], [sock], 0)
+        return not rd and not err
+    except (OSError, ValueError):
+        return False
+
+
+def _format_upstream_err(scheme, exc):
+    """Format upstream connection errors with actionable hints for common mismatches."""
+    msg = str(exc)
+    if (scheme or "").lower() == "https" and "WRONG_VERSION_NUMBER" in msg:
+        return f"{msg}（提示：目标端口可能运行的是 HTTP 而非 HTTPS，请尝试改用 http://）"
+    return msg
+
+
 class _UpstreamHostPool:
     def __init__(self, scheme, host, port, proxy_url, insecure_tls, maxsize=8):
         self.scheme = scheme
@@ -631,17 +663,26 @@ class _UpstreamHostPool:
             conn.set_tunnel(self.host, self.port, headers=hdrs)
         return conn
 
-    def acquire(self, timeout):
+    def acquire(self, timeout, fresh=False):
+        if fresh:
+            return self._new_conn(timeout), False
+        now = time.monotonic()
         while True:
             try:
                 conn = self._q.get_nowait()
             except queue.Empty:
                 return self._new_conn(timeout), False
             pending_resp = getattr(conn, "_HTTPConnection__response", None)
-            if getattr(conn, "sock", None) is not None and (pending_resp is None or pending_resp.isclosed()):
+            idle_age = now - float(getattr(conn, "_ab_released_at", 0.0))
+            sock = getattr(conn, "sock", None)
+            if (
+                (pending_resp is None or pending_resp.isclosed())
+                and idle_age <= _POOL_IDLE_MAX_SEC
+                and _is_pooled_socket_alive(sock)
+            ):
                 try:
                     conn.timeout = timeout
-                    conn.sock.settimeout(timeout)
+                    sock.settimeout(timeout)
                     return conn, True
                 except OSError:
                     try:
@@ -657,6 +698,16 @@ class _UpstreamHostPool:
     def release(self, conn):
         if conn is None:
             return
+        if not _is_pooled_socket_alive(getattr(conn, "sock", None)):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        try:
+            conn._ab_released_at = time.monotonic()
+        except Exception:
+            pass
         try:
             self._q.put_nowait(conn)
         except queue.Full:
@@ -731,8 +782,9 @@ def _upstream_open(scheme, netloc, path_qs, method, req_headers, body, proxy_url
                 conn.close()
             except Exception:
                 pass
-            if reused and allow_stale_retry:
-                conn2, _ = pool.acquire(timeout)
+            if reused and ((allow_stale_retry and not isinstance(exc, TimeoutError)) or isinstance(exc, _STALE_CONN_ERRORS)):
+                # Dial a brand-new connection; never re-acquire from the same stale pool.
+                conn2, _ = pool.acquire(timeout, fresh=True)
                 try:
                     conn2.request(method, req_target, body=body, headers=hdrs)
                     resp2 = conn2.getresponse()
@@ -1432,6 +1484,7 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
         }
     except Exception as e:
         ms = max(1, int((time.monotonic() - t0) * 1000))
+        err_scheme = (urlsplit(cur_url).scheme or "http").lower()
         return {
             "ok": True,
             "reachable": False,
@@ -1440,7 +1493,7 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
             "title": "",
             "viaProxy": via_proxy or "direct",
             "finalUrl": cur_url,
-            "error": str(e),
+            "error": _format_upstream_err(err_scheme, e),
         }
 
 
@@ -1717,7 +1770,7 @@ def _handle_local_http_proxy(handler, method, mount, cur_scheme, cur_netloc, pat
             cur_scheme, cur_netloc, path_qs, method, req_hdrs, req_body, px, insecure_tls, timeout
         )
     except Exception as e:
-        _send_json_err(handler, 502, f"目标网页转发失败 ({cur_scheme}://{cur_netloc}): {e}")
+        _send_json_err(handler, 502, f"目标网页转发失败 ({cur_scheme}://{cur_netloc}): {_format_upstream_err(cur_scheme, e)}")
         return
 
     reusable = False

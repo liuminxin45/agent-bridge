@@ -126,7 +126,7 @@ function nativeInvoke(method, channel, args, path) {
 
 // Runs in the existing Electron main process, never in an AI turn.
 async function install(config) {
-  if (process.pid !== config.pid || !/[\\/]WorkBuddy\.exe$/i.test(process.execPath)) throw Error('wrong_process');
+  if (process.pid !== config.pid || !/[\\/]WorkBuddy(?:-app)?\.exe$/i.test(process.execPath)) throw Error('wrong_process');
   const M = process.getBuiltinModule('module'), load = name => M._load(name, null, false);
   const E = load('electron'), N = load('node:net'), C = load('node:crypto'), Decoder = load('node:string_decoder').StringDecoder;
   const existing = globalThis.__aiDeskWorkBuddyBridge;
@@ -193,7 +193,7 @@ async function bootstrap(config) {
   let owned = false;
   try {
     const check = await call('({pid:process.pid,exe:process.execPath})');
-    if (check.result?.value?.pid !== config.pid || !/[\\/]WorkBuddy\.exe$/i.test(check.result.value.exe || '')) throw Error('wrong_process');
+    if (check.result?.value?.pid !== config.pid || !/[\\/]WorkBuddy(?:-app)?\.exe$/i.test(check.result.value.exe || '')) throw Error('wrong_process');
     owned = true;
     const result = await call(`(${install.toString()})(${JSON.stringify({ ...config, methods: ALLOWED, channels: CHANNELS, sdk: SDK, invoker: nativeInvoke.toString() })})`);
     if (result.exceptionDetails || !result.result?.value?.ok) throw Error('bootstrap_failed');
