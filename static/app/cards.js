@@ -57,7 +57,7 @@
     card.innerHTML =
       `<div class="ab-card-head">` +
       `<span class="dd-opt-row">${ICO_WARN}<span>${esc(err.title || '操作未完成')}</span></span>` +
-      `<span class="ab-err-code">${esc(err.code || 'ERROR')}</span>` +
+      (err.code && err.code !== 'ERROR' ? `<span class="ab-err-code">${esc(err.code)}</span>` : '') +
       `</div>` +
       (err.detail ? `<div class="ab-err-detail">${esc(err.detail)}</div>` : '') +
       `<div class="ab-card-acts"></div>`;
@@ -137,6 +137,86 @@
     return card;
   }
 
+  const PLAN_STATUS_ICON = {
+    completed: ICO_DONE,
+    in_progress: ICO_RUN,
+    pending: ICO_WAIT,
+    skipped: ICO_SKIP,
+    failed: ICO_FAIL,
+  };
+
+  function updatePlanStepsCard(card, planSteps, optOrExpl) {
+    if (!card || !Array.isArray(planSteps) || !planSteps.length) return false;
+    const opt = (optOrExpl && typeof optOrExpl === 'object')
+      ? optOrExpl
+      : { explanation: typeof optOrExpl === 'string' ? optOrExpl : '' };
+    const explanation = opt.explanation || '';
+    const total = planSteps.length;
+    const done = planSteps.filter((s) => s.status === 'completed').length;
+    const pct = Math.round((done / Math.max(1, total)) * 100);
+
+    const badgeWrap = card.querySelector('.ab-steps-badge-wrap');
+    if (badgeWrap) {
+      const badgeEl = badgeWrap.querySelector('.tag');
+      const nextText = `${done}/${total}`;
+      if (badgeEl && badgeEl.textContent !== nextText) badgeEl.textContent = nextText;
+    }
+
+    const fillEl = card.querySelector('.ab-progress-fill');
+    if (fillEl) {
+      const nextW = `${pct}%`;
+      if (fillEl.style.width !== nextW) fillEl.style.width = nextW;
+    }
+
+    let explEl = card.querySelector('.ab-pstep-expl');
+    if (explanation) {
+      if (!explEl) {
+        explEl = document.createElement('div');
+        explEl.className = 'ab-pstep-expl';
+        const listEl = card.querySelector('.ab-pstep-list');
+        if (listEl) card.insertBefore(explEl, listEl);
+        else card.appendChild(explEl);
+      }
+      if (explEl.textContent !== explanation) explEl.textContent = explanation;
+    } else if (explEl) {
+      explEl.remove();
+    }
+
+    const listEl = card.querySelector('.ab-pstep-list');
+    if (!listEl) return false;
+    const curRows = Array.from(listEl.children);
+    planSteps.forEach((s, idx) => {
+      const st = s.status || 'pending';
+      const txt = String(s.step || '');
+      let row = curRows[idx];
+      if (!row) {
+        row = document.createElement('div');
+        row.className = `ab-pstep ${st}`;
+        row.dataset.stepStatus = st;
+        row.innerHTML = `${PLAN_STATUS_ICON[st] || ICO_WAIT}<span></span>`;
+        row.querySelector('span').textContent = txt;
+        listEl.appendChild(row);
+        return;
+      }
+      if (row.dataset.stepStatus !== st) {
+        row.className = `ab-pstep ${st}`;
+        row.dataset.stepStatus = st;
+        const firstSvg = row.querySelector('svg');
+        const tmp = document.createElement('div');
+        tmp.innerHTML = PLAN_STATUS_ICON[st] || ICO_WAIT;
+        const newSvg = tmp.firstElementChild;
+        if (firstSvg && newSvg) firstSvg.replaceWith(newSvg);
+        else if (newSvg) row.prepend(newSvg);
+      }
+      const txtSpan = row.querySelector('span');
+      if (txtSpan && txtSpan.textContent !== txt) txtSpan.textContent = txt;
+    });
+    while (listEl.children.length > planSteps.length) {
+      listEl.lastElementChild.remove();
+    }
+    return true;
+  }
+
   function renderPlanStepsCard(planSteps, optOrExpl) {
     if (!Array.isArray(planSteps) || !planSteps.length) return null;
     const opt = (optOrExpl && typeof optOrExpl === 'object')
@@ -148,28 +228,29 @@
     const done = planSteps.filter((s) => s.status === 'completed').length;
     const pct = Math.round((done / Math.max(1, total)) * 100);
     const collapsible = !isLive;
-    const startCollapsed = Boolean(collapsible && done === total);
-    const ico = { completed: ICO_DONE, in_progress: ICO_RUN, pending: ICO_WAIT, skipped: ICO_SKIP, failed: ICO_FAIL };
     const chev = collapsible
       ? `<span class="ab-steps-chev">${ui().icon('chevDown', { size: 13, strokeWidth: 2.3 })}</span>`
       : '';
 
     const card = document.createElement('div');
-    card.className = 'ab-card ab-steps-card' + (collapsible ? ' collapsible' : '') + (startCollapsed ? ' collapsed' : '');
+    card.className = 'ab-card ab-steps-card' + (collapsible ? ' collapsible' : '');
     card.innerHTML =
       `<div class="ab-card-head">` +
       `<span class="dd-opt-row">${ICO_LIST}<span>计划进度</span></span>` +
-      `<span class="dd-opt-row">${ui().badge({ text: `${done}/${total} (${pct}%)`, variant: 'plan' })}${chev}</span>` +
+      `<span class="dd-opt-row ab-steps-badge-wrap">${ui().badge({ text: `${done}/${total}`, variant: 'plan' })}${chev}</span>` +
       `</div>` +
       ui().progressBar(pct) +
       (explanation ? `<div class="ab-pstep-expl">${esc(explanation)}</div>` : '') +
       `<div class="ab-pstep-list">` +
-      planSteps.map((s) => (
-        `<div class="ab-pstep ${esc(s.status || 'pending')}">` +
-        `${ico[s.status] || ICO_WAIT}` +
-        `<span>${esc(s.step || '')}</span>` +
-        `</div>`
-      )).join('') +
+      planSteps.map((s) => {
+        const st = s.status || 'pending';
+        return (
+          `<div class="ab-pstep ${esc(st)}" data-step-status="${esc(st)}">` +
+          `${PLAN_STATUS_ICON[st] || ICO_WAIT}` +
+          `<span>${esc(s.step || '')}</span>` +
+          `</div>`
+        );
+      }).join('') +
       `</div>`;
     if (collapsible) {
       const head = card.querySelector('.ab-card-head');
@@ -385,7 +466,11 @@
     const revBtn = card.querySelector('button[data-revise]');
     if (revBtn) {
       revBtn.onclick = () => {
-        if (a.focusComposerWith) a.focusComposerWith('关于上述计划，请调整以下几点：\n1. ');
+        if (a.addComposerContextChip) {
+          a.addComposerContextChip({ kind: 'plan', title: '调整实施计划', content: pr.plan || '' });
+        } else if (a.focusComposerWith) {
+          a.focusComposerWith('请调整该计划：');
+        }
       };
     }
     return card;
@@ -395,6 +480,7 @@
     renderErrorCard,
     renderInterruptedCard,
     renderPlanStepsCard,
+    updatePlanStepsCard,
     renderQuestionCard,
     renderPlanReviewCard,
   };

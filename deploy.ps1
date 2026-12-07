@@ -32,7 +32,8 @@ $CodeFiles = @(
 
 $CodeDirs = @(
     "bridge",
-    "static"
+    "static",
+    "docs"
 )
 
 $RuntimeFiles = @(
@@ -51,11 +52,13 @@ function Test-CodePreflight([string]$Dir) {
     python -m py_compile @pyFiles
     if ($LASTEXITCODE -ne 0) { throw "Python 语法校验失败" }
 
-    $idx = Join-Path $Dir "index.html"
     if (Get-Command node -ErrorAction SilentlyContinue) {
-        if (Test-Path $idx) {
-            $env:AGENT_BRIDGE_IDX_PATH = $idx
-            $jsCheck = @'
+        foreach ($relHtml in @("index.html", "static\ui-kit.html")) {
+            $hp = Join-Path $Dir $relHtml
+            if (Test-Path $hp) {
+                $env:AGENT_BRIDGE_IDX_PATH = $hp
+                $env:AGENT_BRIDGE_REL_HTML = ($relHtml -replace "\\", "/")
+                $jsCheck = @'
 const fs = require('fs');
 const html = fs.readFileSync(process.env.AGENT_BRIDGE_IDX_PATH, 'utf8');
 const scripts = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi)];
@@ -66,10 +69,11 @@ for (const m of scripts) {
   idx++;
   new Function(code);
 }
-console.log('JS_SYNTAX_OK scripts=' + idx);
+console.log('JS_SYNTAX_OK ' + process.env.AGENT_BRIDGE_REL_HTML + ' scripts=' + idx);
 '@
-            $jsCheck | node -
-            if ($LASTEXITCODE -ne 0) { throw "index.html JS 语法校验失败" }
+                $jsCheck | node -
+                if ($LASTEXITCODE -ne 0) { throw "$relHtml JS 语法校验失败" }
+            }
         }
         $jsFiles = @()
         $wbCjs = Join-Path $Dir "wb_bridge.cjs"

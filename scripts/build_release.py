@@ -32,7 +32,7 @@ RUNTIME_ROOT_FILES = (
     "AGENTS.md",
 )
 
-RUNTIME_DIRS = ("bridge", "static")
+RUNTIME_DIRS = ("bridge", "static", "docs")
 
 RUNTIME_PY_FILES = (
     "agy_bridge.py",
@@ -104,8 +104,10 @@ def run_preflight(root_dir):
         print("[preflight] node not found on PATH; skipping JS syntax check")
         return
 
-    idx_path = os.path.join(root_dir, "index.html")
-    if os.path.exists(idx_path):
+    for rel_html in ("index.html", os.path.join("static", "ui-kit.html")):
+        hp = os.path.join(root_dir, rel_html)
+        if not os.path.exists(hp):
+            continue
         check_inline = r"""
 const fs = require('fs');
 const html = fs.readFileSync(process.env.AB_IDX_PATH, 'utf8');
@@ -117,13 +119,14 @@ for (const m of scripts) {
   count++;
   new Function(code);
 }
-console.log('[preflight] index.html inline JS OK (' + count + ' scripts)');
+console.log('[preflight] ' + process.env.AB_REL_HTML + ' inline JS OK (' + count + ' scripts)');
 """
         env = os.environ.copy()
-        env["AB_IDX_PATH"] = idx_path
+        env["AB_IDX_PATH"] = hp
+        env["AB_REL_HTML"] = rel_html.replace("\\", "/")
         r = subprocess.run([node_exe, "-"], input=check_inline, text=True, env=env, capture_output=True)
         if r.returncode != 0:
-            raise RuntimeError(f"index.html JS check failed:\n{r.stderr or r.stdout}")
+            raise RuntimeError(f"{rel_html} JS check failed:\n{r.stderr or r.stdout}")
         if r.stdout.strip():
             print(r.stdout.strip())
 

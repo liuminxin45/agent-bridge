@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '5.8';
+  const VERSION = '5.9';
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
@@ -24,7 +24,7 @@
      ------------------------------------------------------------------------ */
   const ICONS = {
     sendUp: { sw: 2.2, body: '<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>' },
-    stopSq: { fill: 'currentColor', sw: 0, body: '<rect x="4" y="4" width="16" height="16" rx="3"/>' },
+    stopSq: { fill: 'currentColor', sw: 0, body: '<rect x="4" y="4" width="16" height="16" rx="3.2"/>' },
     copy: { body: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>' },
     check: { sw: 2.4, body: '<polyline points="20 6 9 17 4 12"/>' },
     clock: { sw: 2.1, body: '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/>' },
@@ -337,6 +337,98 @@
     );
   }
 
+  function formatAgo(ts) {
+    let n = Number(ts || 0);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n < 1e12) n *= 1000;
+    const diff = Math.max(0, Date.now() - n);
+    if (diff < 45000) return 'just now';
+    const mins = Math.max(1, Math.floor(diff / 60000));
+    if (mins < 60) return mins + 'm ago';
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return hrs + 'h ago';
+    const days = Math.floor(hrs / 24);
+    if (days < 30) return days + 'd ago';
+    const mos = Math.floor(days / 30);
+    if (mos < 12) return mos + 'mo ago';
+    return Math.floor(days / 365) + 'y ago';
+  }
+
+  function sendButton(opts) {
+    const o = opts || {};
+    const isStop = o.mode === 'stop';
+    const cls = ['send-btn', isStop ? 'is-stop' : '', o.className || ''].filter(Boolean).join(' ');
+    const parts = ['type="button"', `class="${esc(cls)}"`, `data-mode="${isStop ? 'stop' : 'send'}"`];
+    if (o.id) parts.push(`id="${esc(o.id)}"`);
+    const lbl = o.title || (isStop ? '中断输出' : '发送');
+    parts.push(`title="${esc(lbl)}"`, `aria-label="${esc(o.ariaLabel || lbl)}"`);
+    if (o.onclick) parts.push(`onclick="${esc(o.onclick)}"`);
+    if (o.disabled) parts.push('disabled');
+    if (o.attrs) parts.push(o.attrs);
+    const ico = isStop ? icon('stopSq', { size: 17 }) : icon('sendUp', { size: 16, strokeWidth: 2.2 });
+    return `<button ${parts.join(' ')}>${ico}</button>`;
+  }
+
+  function contextChip(opts) {
+    const o = opts || {};
+    const kind = o.kind || 'quote';
+    const icoName = kind === 'file' ? 'file' : (kind === 'code' ? 'code' : (kind === 'plan' ? 'plan' : 'quote'));
+    const title = String(o.title || (kind === 'file' ? '文件' : (kind === 'code' ? '代码片段' : (kind === 'plan' ? '实施计划' : '引用内容'))));
+    const preview = String(o.preview || '');
+    const tip = o.tooltip || (preview ? `${title}: ${preview}` : title);
+    const rmAttrs = o.onRemove ? ` onclick="${esc(o.onRemove)}"` : (o.idx != null ? ` onclick="removePendingContext(${Number(o.idx)})"` : '');
+    return (
+      `<div class="ctx-chip kind-${esc(kind)}" title="${esc(tip)}">` +
+      `<span class="ctx-chip-ico">${icon(icoName, { size: 13 })}</span>` +
+      `<span class="ctx-chip-body">` +
+      `<span class="ctx-chip-title">${esc(title)}</span>` +
+      (o.meta ? `<span class="ctx-chip-meta">${esc(o.meta)}</span>` : '') +
+      `</span>` +
+      `<button type="button" class="ctx-chip-del" title="移除引用" aria-label="移除引用"${rmAttrs}>${icon('close', { size: 11, strokeWidth: 2.4 })}</button>` +
+      `</div>`
+    );
+  }
+
+  function stepsDisclosure(opts) {
+    const o = opts || {};
+    const summary = String(o.summary || '');
+    const latest = String(o.latest || '');
+    const rowsHtml = String(o.rowsHtml || '');
+    const openCls = o.open ? ' open' : '';
+    const clickAttr = o.onclick ? ` onclick="${esc(o.onclick)}"` : '';
+    const latestHtml = latest ? `<span class="steps-latest">· ${esc(latest)}</span>` : '';
+    return (
+      `<div class="steps-wrap${openCls}">` +
+      `<button type="button" class="steps-toggle"${clickAttr}>` +
+      `<span class="steps-summary">${icon('thought', { size: 13 })}<span>${esc(summary)}</span></span>` +
+      `${latestHtml}` +
+      `<span class="st-chev">${icon('chevDown', { size: 12, strokeWidth: 2.3 })}</span>` +
+      `</button>` +
+      `<div class="steps-list">${rowsHtml}</div>` +
+      `</div>`
+    );
+  }
+
+  function msgFooter(opts) {
+    const o = opts || {};
+    const rawTs = Number(o.ts || 0);
+    const normTs = rawTs > 0 ? Math.round(rawTs < 1e12 ? rawTs * 1000 : rawTs) : 0;
+    const ago = o.agoText != null ? String(o.agoText) : (normTs > 0 ? formatAgo(normTs) : '');
+    const showCopy = o.showCopy !== false;
+    const showQuote = o.showQuote !== false;
+    const copyBtn = showCopy
+      ? `<button type="button" class="msg-tool-btn" data-act="copy" title="复制全文" aria-label="复制"${o.onCopy ? ` onclick="${esc(o.onCopy)}"` : ''}>${icon('copy', { size: 13 })}</button>`
+      : '';
+    const quoteBtn = showQuote
+      ? `<button type="button" class="msg-tool-btn" data-act="quote" title="引用回复" aria-label="引用"${o.onQuote ? ` onclick="${esc(o.onQuote)}"` : ''}>${icon('quote', { size: 13 })}</button>`
+      : '';
+    const statusHtml = o.statusHtml || '';
+    const agoHtml = (ago || normTs > 0)
+      ? `<span class="msg-ago" data-msg-ts="${normTs}">${esc(ago)}</span>`
+      : '';
+    return `<div class="msg-tools">${copyBtn}${quoteBtn}${statusHtml}${agoHtml}</div>`;
+  }
+
   /* ------------------------------------------------------------------------
      3. Interactive UI Controllers
      ------------------------------------------------------------------------ */
@@ -372,6 +464,7 @@
       '.sm-launch-ico[title]',
       '.group-header[title]',
       '.session-item[title]',
+      '.ctx-chip[title]',
       '[data-ab-orig-title]',
     ].join(',');
 
@@ -594,6 +687,11 @@
     progressBar,
     quotaRingInnerSvg,
     skeletonList,
+    formatAgo,
+    sendButton,
+    contextChip,
+    stepsDisclosure,
+    msgFooter,
     toast,
     tooltip: {
       init: initTooltipController,

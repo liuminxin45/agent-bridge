@@ -3,11 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover,interactive-widget=resizes-content">
-  <meta id="metaThemeColor" name="theme-color" content="#f0f4f9">
+  <meta id="metaThemeColor" name="theme-color" content="#131314">
   <title>Agent Bridge</title>
   <link rel="manifest" href="/static/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
   <link rel="apple-touch-icon" href="/static/icon.svg">
+  <style id="abCriticalStyle">
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #131314;
+      color: #e3e3e3;
+    }
+  </style>
   <script>
     (function () {
       try {
@@ -16,13 +26,16 @@
         if (t === 'dark') {
           document.documentElement.setAttribute('data-theme', 'dark');
           var m = document.getElementById('metaThemeColor');
-          if (m) m.setAttribute('content', '#1e1f20');
+          if (m) m.setAttribute('content', '#131314');
+        } else if (t === 'light') {
+          var m2 = document.getElementById('metaThemeColor');
+          if (m2) m2.setAttribute('content', '#f0f4f9');
         }
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=5.8">
-  <link rel="stylesheet" href="/static/app/theme.css?v=5.8">
+  <link rel="stylesheet" href="/static/app/ui.css?v=5.9">
+  <link rel="stylesheet" href="/static/app/theme.css?v=5.9">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -56,7 +69,7 @@
       <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
         <span class="tab-logo">
           <svg id="qring-agy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-          <img class="brand-logo" src="/static/brands/antigravity.svg?v=5.8" alt="" draggable="false">
+          <img class="brand-logo" src="/static/brands/antigravity.svg?v=5.9" alt="" draggable="false">
           <span id="dot-agy" class="tab-status" aria-hidden="true"></span>
         </span>
         <span class="tab-single-name">Antigravity</span>
@@ -64,7 +77,7 @@
       <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
         <span class="tab-logo">
           <svg id="qring-codex" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-          <img class="brand-logo" src="/static/brands/codex.png?v=5.8" alt="" draggable="false">
+          <img class="brand-logo" src="/static/brands/codex.png?v=5.9" alt="" draggable="false">
           <span id="dot-codex" class="tab-status" aria-hidden="true"></span>
         </span>
         <span class="tab-single-name">Codex</span>
@@ -72,7 +85,7 @@
       <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
         <span class="tab-logo">
           <svg id="qring-workbuddy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-          <img class="brand-logo" src="/static/brands/workbuddy.svg?v=5.8" alt="" draggable="false">
+          <img class="brand-logo" src="/static/brands/workbuddy.svg?v=5.9" alt="" draggable="false">
           <span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span>
         </span>
         <span class="tab-single-name">WorkBuddy</span>
@@ -97,7 +110,9 @@
         <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
       </button>
     </div>
-    <div id="sideList" class="side-list"></div>
+    <div id="sideList" class="side-list">
+      <div class="side-skeleton" aria-busy="true" aria-label="加载会话列表"><div class="sk-group-bar"></div><div class="sk-item"><span class="sk-line title" style="max-width:74%"></span><span class="sk-line meta"></span></div><div class="sk-item"><span class="sk-line title" style="max-width:60%"></span><span class="sk-line meta"></span></div><div class="sk-item"><span class="sk-line title" style="max-width:82%"></span><span class="sk-line meta"></span></div></div>
+    </div>
     <div id="sideResize" class="side-resize desktop-only"></div>
   </aside>
 
@@ -241,7 +256,7 @@
         </div>
 
         <button id="scrollBottomBtn" type="button" class="scroll-bottom-btn" title="回到底部" aria-label="回到底部" onclick="scrollToBottom(true)">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
         </button>
       </div>
 
@@ -551,13 +566,13 @@
 
 <div id="toast" class="toast"></div>
 
-<script src="/static/marked.min.js"></script>
-<script src="/static/app/idb.js?v=5.8"></script>
-<script src="/static/app/ui.js?v=5.8"></script>
-<script src="/static/app/cards.js?v=5.8"></script>
-<script src="/static/app/webhooks.js?v=5.8"></script>
-<script src="/static/app/mounts.js?v=5.8"></script>
-<script src="/static/app/updater.js?v=5.8"></script>
-<script src="/static/app/main.js?v=5.8"></script>
+<script src="/static/marked.min.js" defer></script>
+<script src="/static/app/idb.js?v=5.9" defer></script>
+<script src="/static/app/ui.js?v=5.9" defer></script>
+<script src="/static/app/cards.js?v=5.9" defer></script>
+<script src="/static/app/webhooks.js?v=5.9" defer></script>
+<script src="/static/app/mounts.js?v=5.9" defer></script>
+<script src="/static/app/updater.js?v=5.9" defer></script>
+<script src="/static/app/main.js?v=5.9" defer></script>
 </body>
 </html>

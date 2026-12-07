@@ -40,5 +40,11 @@
 
 ## UI 与交互设计规范
 
-- 全套设计令牌、纯 SVG 图标库、内部 UI 组件库（`static/app/ui.css` + `static/app/ui.js` 导出 `window.ABUI`）、菜单间距、无边界渐变顶栏、M3 Tooltip / 动效及静态缓存版本同步规范均记录在 [docs/UI_DESIGN_SPEC.md](docs/UI_DESIGN_SPEC.md)。
-- 改动任意 `index.html` / `static/app/*` / `static/brands/*` / `static/ui-kit.html` 前请先阅读并遵守该规范：优先复用 `ABUI.*` 组件与图标，同步更新 `index.html`、`static/sw.js`、`static/app/ui.js` 与 `static/ui-kit.html` 的 `?v=X.Y` 版本号，并通过 `/static/ui-kit.html` 与无头回归校验。
+- 全套设计令牌、纯 SVG 图标库、内部 UI 组件库（`static/app/ui.css` + `static/app/ui.js` 导出 `window.ABUI`）、菜单间距、无边界渐变顶栏、无气泡 AI 消息与 `xxx ago` 页脚、附件式上下文芯片及静态缓存版本同步规范均记录在 [docs/UI_DESIGN_SPEC.md](docs/UI_DESIGN_SPEC.md)。
+- 实时零闪烁 DOM 原地协调、60fps 流式与原子完成交接、计划持久化常驻、全文无截断、`running > interrupted > unread` 互斥优先级、非破坏性上下文引用及 `#131314` 首屏/网页防白闪规范记录在 [docs/INTERACTION_SPEC.md](docs/INTERACTION_SPEC.md)。
+- **AI 开发强制守则**：改动任意 `index.html` / `static/app/*` / `static/brands/*` / `static/ui-kit.html` / `agy_bridge.py` 前须先阅读并遵守上述两份规范：
+  1. 优先复用并扩展 `ABUI.*` 与 `BridgeCards.*`，严禁在 UI 中使用 Unicode Emoji 或几何三角，严禁在计划进度（仅 `done/total`）、筛选胶囊或标题旁堆叠冗余百分比/括号计数。
+  2. 实时流（`#sseStreamHost`）、卡片列表（`#convCardsHost`）与步骤/计划更新（`BridgeCards.updatePlanStepsCard`）必须采用原地 DOM 协调，严禁 `innerHTML = ''` 全量重置造成界面或进度条闪烁。
+  3. 严禁给 AI 回复重新引入 `brief` 截断或 `展开全文` 折叠；计划卡片完成后必须保持展开常驻。
+  4. 引用消息、代码片段、`@文件` 与修改计划一律通过 `BridgeApp.addComposerContextChip` 渲染附件芯片，禁止向 `#inp` 倾倒原文；会话/分组点位严格执行 `running > interrupted > unread` 互斥。
+  5. 每次前端改动同步更新 `index.html`、`static/sw.js`、`static/app/ui.js` 与 `static/ui-kit.html` 的 `?v=X.Y` 版本号，并通过 `/static/ui-kit.html` 与无头 Edge CDP 回归校验后上线。

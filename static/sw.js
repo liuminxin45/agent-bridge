@@ -1,4 +1,4 @@
-const CACHE_NAME = 'agent-bridge-shell-v5.8';
+const CACHE_NAME = 'agent-bridge-shell-v5.9';
 const PRECACHE_URLS = [
   '/',
   '/static/manifest.json',
@@ -6,18 +6,18 @@ const PRECACHE_URLS = [
   '/static/marked.min.js',
   '/static/fonts/PlusJakartaSans-latin.woff2',
   '/static/fonts/JetBrainsMono-latin.woff2',
-  '/static/brands/antigravity.svg?v=5.8',
-  '/static/brands/codex.png?v=5.8',
-  '/static/brands/workbuddy.svg?v=5.8',
-  '/static/app/ui.css?v=5.8',
-  '/static/app/theme.css?v=5.8',
-  '/static/app/idb.js?v=5.8',
-  '/static/app/ui.js?v=5.8',
-  '/static/app/cards.js?v=5.8',
-  '/static/app/webhooks.js?v=5.8',
-  '/static/app/mounts.js?v=5.8',
-  '/static/app/updater.js?v=5.8',
-  '/static/app/main.js?v=5.8',
+  '/static/brands/antigravity.svg?v=5.9',
+  '/static/brands/codex.png?v=5.9',
+  '/static/brands/workbuddy.svg?v=5.9',
+  '/static/app/ui.css?v=5.9',
+  '/static/app/theme.css?v=5.9',
+  '/static/app/idb.js?v=5.9',
+  '/static/app/ui.js?v=5.9',
+  '/static/app/cards.js?v=5.9',
+  '/static/app/webhooks.js?v=5.9',
+  '/static/app/mounts.js?v=5.9',
+  '/static/app/updater.js?v=5.9',
+  '/static/app/main.js?v=5.9',
 ];
 
 self.addEventListener('install', (event) => {
@@ -36,6 +36,22 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+function networkWithCacheFallback(req, timeoutMs) {
+  const netPromise = fetch(req).then((resp) => {
+    if (resp && resp.ok) {
+      const clone = resp.clone();
+      caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
+    }
+    return resp;
+  });
+  return Promise.race([
+    netPromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('sw-timeout')), timeoutMs)),
+  ]).catch(() =>
+    caches.match(req).then((cached) => cached || netPromise).catch(() => caches.match('/'))
+  );
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -51,13 +67,17 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Fonts are immutable: cache-first
-  if (url.pathname.startsWith('/static/fonts/')) {
+  // Immutable fonts & versioned static assets (?v=...): Cache-First for instant cold/warm paint
+  const isImmutableAsset =
+    url.pathname.startsWith('/static/fonts/') ||
+    url.pathname === '/static/marked.min.js' ||
+    (url.pathname.startsWith('/static/') && url.searchParams.has('v'));
+  if (isImmutableAsset) {
     event.respondWith(
       caches.match(req).then((cached) => cached || fetch(req).then((resp) => {
         if (resp && resp.ok) {
           const clone = resp.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(req, clone));
+          caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
         }
         return resp;
       }))
@@ -65,22 +85,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // App shell HTML & static assets: network-first with short timeout fallback to cache
+  // App shell HTML & remaining static files: fast race with short 450ms cutoff so weak networks never white-screen
   if (url.pathname === '/' || url.pathname === '/index.html' || url.pathname.startsWith('/static/')) {
-    event.respondWith(
-      Promise.race([
-        fetch(req).then((resp) => {
-          if (resp && resp.ok) {
-            const clone = resp.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(req, clone));
-          }
-          return resp;
-        }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('sw-timeout')), 2500)),
-      ]).catch(() =>
-        caches.match(req)
-          .then((cached) => cached || caches.match('/'))
-      )
-    );
+    event.respondWith(networkWithCacheFallback(req, 450));
   }
 });

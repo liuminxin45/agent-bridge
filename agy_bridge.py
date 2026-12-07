@@ -94,6 +94,89 @@ DATA_DIR = os.path.join(HERE, "data")
 AUDIT_LOG_PATH = os.path.join(DATA_DIR, "audit.jsonl")
 _audit_lock = threading.RLock()
 _wal = StreamWAL(os.path.join(DATA_DIR, "live_wal"), flush_interval_s=1.0)
+_TURN_PLANS_LOCK = threading.RLock()
+_TURN_PLANS_PATH = os.path.join(DATA_DIR, "turn_plans.json")
+_TURN_PLANS_MEM = None
+
+
+def _load_turn_plans_locked():
+    global _TURN_PLANS_MEM
+    if _TURN_PLANS_MEM is None:
+        raw = safe_json_load(_TURN_PLANS_PATH, {"bySession": {}})
+        by_sess = raw.get("bySession") if isinstance(raw, dict) else {}
+        _TURN_PLANS_MEM = by_sess if isinstance(by_sess, dict) else {}
+    return _TURN_PLANS_MEM
+
+
+def _record_turn_plan(agent, sid, plan_steps, explanation="", ts_ms=0, turn_ts=0):
+    if not agent or not sid or not plan_steps:
+        return
+    now_ms = int(ts_ms or time.time() * 1000)
+    t_ts = int(turn_ts or now_ms)
+    key = f"{agent}:{sid}"
+    entry = {
+        "turnTs": t_ts,
+        "ts": now_ms,
+        "planSteps": copy.deepcopy(list(plan_steps)),
+        "explanation": str(explanation or "").strip(),
+    }
+    with _TURN_PLANS_LOCK:
+        store = _load_turn_plans_locked()
+        arr = list(store.get(key) or ())
+        replaced = False
+        for i in range(len(arr) - 1, -1, -1):
+            rec = arr[i]
+            if not isinstance(rec, dict):
+                continue
+            if (turn_ts and int(rec.get("turnTs") or 0) == t_ts) or (not turn_ts and abs(now_ms - int(rec.get("ts") or 0)) < 120000):
+                arr[i] = entry
+                replaced = True
+                break
+        if not replaced:
+            arr.append(entry)
+        store.pop(key, None)
+        store[key] = arr[-12:]
+        while len(store) > 300:
+            store.pop(next(iter(store)), None)
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            atomic_json_save(_TURN_PLANS_PATH, {"bySession": store})
+        except Exception:
+            pass
+
+
+def _lookup_turn_plan(agent, sid, min_ts=0, max_ts=0):
+    if not agent or not sid:
+        return [], ""
+    key = f"{agent}:{sid}"
+    lo = (int(min_ts) - 5000) if min_ts else 0
+    hi = int(max_ts) if max_ts else 0
+    with _TURN_PLANS_LOCK:
+        store = _load_turn_plans_locked()
+        arr = store.get(key) or []
+        for rec in reversed(arr):
+            if not isinstance(rec, dict) or not rec.get("planSteps"):
+                continue
+            r_ts = int(rec.get("ts") or rec.get("turnTs") or 0)
+            if lo and r_ts and r_ts < lo:
+                continue
+            if hi and r_ts and r_ts >= hi:
+                continue
+            return copy.deepcopy(list(rec["planSteps"])), str(rec.get("explanation") or "")
+    return [], ""
+
+
+def _turn_plans_ver(agent, sid):
+    if not agent or not sid:
+        return (0, 0)
+    key = f"{agent}:{sid}"
+    with _TURN_PLANS_LOCK:
+        store = _load_turn_plans_locked()
+        arr = store.get(key) or []
+        if not arr:
+            return (0, 0)
+        last = arr[-1] if isinstance(arr[-1], dict) else {}
+        return (len(arr), int(last.get("ts") or 0))
 
 
 def _bus():
@@ -1970,11 +2053,13 @@ def _agy_handle_session_update(cid, params):
         plan_steps = normalize_agy_steps({"steps": raw_steps})
         if plan_steps:
             with _agy_stream_lock:
-                st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "seq": 0})
+                st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "turnTs": now_ms, "seq": 0})
                 st["planSteps"] = plan_steps
                 st["ts"] = now_ms
                 st["seq"] = int(st.get("seq") or 0) + 1
+                turn_ts = int(st.get("turnTs") or now_ms)
                 snap_text, snap_steps, snap_rev = st["text"], list(st["steps"]), st.get("planReview")
+            _record_turn_plan("agy", cid, plan_steps, "", ts_ms=now_ms, turn_ts=turn_ts)
             _wal.update("agy", cid, text=snap_text, steps=snap_steps, plan_steps=plan_steps, plan_review=snap_rev)
             _agy_stream_emit(cid, {"type": "plan_steps", "planSteps": plan_steps, "ts": now_ms})
     elif kind in ("tool_call", "toolCall", "tool_call_update", "toolCallUpdate"):
@@ -1988,10 +2073,12 @@ def _agy_handle_session_update(cid, params):
             plan_steps = normalize_agy_steps(raw_in)
             if plan_steps:
                 with _agy_stream_lock:
-                    st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "seq": 0})
+                    st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "turnTs": now_ms, "seq": 0})
                     st["planSteps"] = plan_steps
                     st["ts"] = now_ms
                     st["seq"] = int(st.get("seq") or 0) + 1
+                    turn_ts = int(st.get("turnTs") or now_ms)
+                _record_turn_plan("agy", cid, plan_steps, "", ts_ms=now_ms, turn_ts=turn_ts)
                 _wal.update("agy", cid, plan_steps=plan_steps)
                 _agy_stream_emit(cid, {"type": "plan_steps", "planSteps": plan_steps, "ts": now_ms})
         elif "exit_plan_mode" in low_title and raw_in.get("plan"):
@@ -2474,7 +2561,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                 _emit_queue_state("agy", cid, "queued_dispatched", item=_turn_q().to_public(next_raw))
                 turn_started_ms = int(time.time() * 1000)
                 with _agy_stream_lock:
-                    _agy_live_state[cid] = {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": turn_started_ms, "seq": 0}
+                    _agy_live_state[cid] = {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": turn_started_ms, "turnTs": turn_started_ms, "seq": 0}
                 _wal.clear("agy", cid)
                 cur_prompt_id = state["next_id"]
                 state["next_id"] += 1
@@ -2573,8 +2660,9 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
         first_done_ev = threading.Event()
         first_res = {}
         accepted_ev = threading.Event()
+        turn_start_ms = int(time.time() * 1000)
         with _agy_stream_lock:
-            _agy_live_state[target_cid] = {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": int(time.time() * 1000), "seq": 0}
+            _agy_live_state[target_cid] = {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": turn_start_ms, "turnTs": turn_start_ms, "seq": 0}
         _wal.update("agy", target_cid, text="", steps=[], plan_steps=[], force=True)
         with _agy_turns_lock:
             _agy_active_turns[target_cid] = state
@@ -3920,6 +4008,7 @@ def read_transcript_bundle(cid, limit=100, full=False):
                 inter_ms_chk,
                 bool(inter_chk),
                 live_ps_sig,
+                _turn_plans_ver("agy", cid),
                 pending_ix_sig,
             )
             with _AGY_BUNDLE_CACHE_LOCK:
@@ -3932,30 +4021,53 @@ def read_transcript_bundle(cid, limit=100, full=False):
                         "allMessages": all_msgs,
                         "liveSteps": copy.deepcopy(hit["liveSteps"]),
                         "livePlanSteps": copy.deepcopy(hit["livePlanSteps"]),
+                        "lastTurnPlanSteps": copy.deepcopy(hit.get("lastTurnPlanSteps") or []),
+                        "lastTurnPlanExplanation": str(hit.get("lastTurnPlanExplanation") or ""),
                         "pendingInteractions": copy.deepcopy(pending_now),
                     }
     out = []
     pending_steps = []
     turn_plan_steps = []
+    turn_plan_expl = ""
     turn_start_out_idx = 0
+    cur_turn_user_ts = 0
+    orphan_last_plan_steps = []
+    orphan_last_plan_expl = ""
     pending_q = None     # {"id": str, "questions": list, "ts": int}
     pending_plan = None  # {"id": str, "plan": str, "ts": int, "auto_executed": bool}
     active_static_ids = set()
-    cap = 200000 if full else 4000
+    cap = 200000
 
-    def _finalize_turn_plan():
-        nonlocal turn_plan_steps, turn_start_out_idx
+    def _finalize_turn_plan(next_user_ts=0, capture_orphan=False):
+        nonlocal turn_plan_steps, turn_plan_expl, turn_start_out_idx, orphan_last_plan_steps, orphan_last_plan_expl
+        if not turn_plan_steps and out[turn_start_out_idx:]:
+            saved_steps, saved_expl = _lookup_turn_plan("agy", cid, min_ts=cur_turn_user_ts, max_ts=next_user_ts)
+            if saved_steps:
+                turn_plan_steps = saved_steps
+                if saved_expl:
+                    turn_plan_expl = saved_expl
         if turn_plan_steps:
+            attached = False
             for idx_back in range(len(out) - 1, turn_start_out_idx - 1, -1):
                 if out[idx_back].get("role") == "model" and out[idx_back].get("type") != "interaction":
                     out[idx_back]["planSteps"] = list(turn_plan_steps)
+                    if turn_plan_expl:
+                        out[idx_back]["planExplanation"] = turn_plan_expl
+                    attached = True
                     break
-            else:
+            if not attached:
                 for idx_back in range(len(out) - 1, turn_start_out_idx - 1, -1):
                     if out[idx_back].get("role") == "model":
                         out[idx_back]["planSteps"] = list(turn_plan_steps)
+                        if turn_plan_expl:
+                            out[idx_back]["planExplanation"] = turn_plan_expl
+                        attached = True
                         break
+            if not attached and capture_orphan:
+                orphan_last_plan_steps = list(turn_plan_steps)
+                orphan_last_plan_expl = str(turn_plan_expl or "")
             turn_plan_steps = []
+            turn_plan_expl = ""
         turn_start_out_idx = len(out)
 
     def _materialize_q(pq, is_done):
@@ -4085,11 +4197,13 @@ def read_transcript_bundle(cid, limit=100, full=False):
                         })
                         continue
                     _flush_pending_card(answered=True, model_name=last_model)
-                    _finalize_turn_plan()
+                    _finalize_turn_plan(next_user_ts=ts)
+                    cur_turn_user_ts = ts
                 elif is_user:
                     # Any card preceding user input has already been answered in-session
                     _flush_pending_card(answered=True, model_name=last_model)
-                    _finalize_turn_plan()
+                    _finalize_turn_plan(next_user_ts=ts)
+                    cur_turn_user_ts = ts
                     m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
                     if m:
                         content = m.group(1)
@@ -4135,6 +4249,11 @@ def read_transcript_bundle(cid, limit=100, full=False):
         turn_plan_steps = list(live["planSteps"])
     live_plan_steps_out = []
     if is_active:
+        if not turn_plan_steps and is_run:
+            saved_steps, saved_expl = _lookup_turn_plan("agy", cid, min_ts=last_turn_user_ts, max_ts=0)
+            if saved_steps:
+                turn_plan_steps = saved_steps
+                turn_plan_expl = saved_expl
         live_plan_steps_out = list(turn_plan_steps)
     else:
         prog_ts, _ = _agy_progress_info(cid)
@@ -4156,7 +4275,7 @@ def read_transcript_bundle(cid, limit=100, full=False):
                     "steps": list(inter.get("partialSteps") or []),
                     "interruptedPartial": True,
                 })
-        _finalize_turn_plan()
+        _finalize_turn_plan(next_user_ts=0, capture_orphan=True)
 
     # 严格尾消息约束：非会话末尾消息的交互卡一律标记为 resolved，防止上一轮卡片重复触发确认
     last_out_idx = len(out) - 1
@@ -4186,6 +4305,8 @@ def read_transcript_bundle(cid, limit=100, full=False):
         "allMessages": indexed,
         "liveSteps": pending_steps[-20:],
         "livePlanSteps": live_plan_steps_out,
+        "lastTurnPlanSteps": orphan_last_plan_steps,
+        "lastTurnPlanExplanation": orphan_last_plan_expl,
         "pendingInteractions": pending_ix,
     }
     if cache_key is not None and not is_active and not _agy_is_running(cid):
@@ -4196,6 +4317,8 @@ def read_transcript_bundle(cid, limit=100, full=False):
                 "allMessages": copy.deepcopy(indexed),
                 "liveSteps": copy.deepcopy(result["liveSteps"]),
                 "livePlanSteps": copy.deepcopy(result["livePlanSteps"]),
+                "lastTurnPlanSteps": copy.deepcopy(result["lastTurnPlanSteps"]),
+                "lastTurnPlanExplanation": result["lastTurnPlanExplanation"],
             }
     return result
 
@@ -4567,7 +4690,7 @@ def _items_from_sqlite(h, tid, limit, full=False):
     codex_mode = str(_codex_prefs_get(tid).get("mode") or "default").strip()
     out = []
     pending_steps = []
-    cap = 200000 if full else 4000
+    cap = 200000
     q = (
         "select item_type,item_json,created_at_ms,rollout_ordinal from thread_items "
         "where thread_id=? and item_type in ('userMessage','agentMessage','reasoning','commandExecution','fileChange','mcpToolCall','webSearch','plan') "
@@ -4659,7 +4782,7 @@ def _items_from_sqlite(h, tid, limit, full=False):
 def _items_from_rollout(path, limit, full=False):
     """旧会话兜底：从 rollout jsonl 解析 user/assistant 消息。"""
     out = []
-    cap = 200000 if full else 4000
+    cap = 200000
     path = _norm_path(path)
     if not path or not os.path.exists(path):
         return out
@@ -4866,10 +4989,13 @@ def _codex_record_notification_step(tid, method, params):
     if method == "turn/plan/updated":
         plan_steps, expl = normalize_codex_plan(params)
         with _codex_stream_lock:
-            st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+            st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "turnTs": now_ms, "seq": 0})
             st["planSteps"] = plan_steps
             st["ts"] = now_ms
             st["seq"] = int(st.get("seq") or 0) + 1
+            turn_ts = int(st.get("turnTs") or now_ms)
+        if plan_steps:
+            _record_turn_plan("codex", tid, plan_steps, expl, ts_ms=now_ms, turn_ts=turn_ts)
         _wal.update("codex", tid, plan_steps=plan_steps)
         _codex_stream_emit(tid, {"type": "plan_steps", "planSteps": plan_steps, "explanation": expl, "ts": now_ms})
         return
@@ -5117,7 +5243,7 @@ def _codex_drive_turn(tid, state):
                 turn_error_msg = ""
                 turn_started_ms = int(time.time() * 1000)
                 with _codex_stream_lock:
-                    _codex_live_state[tid] = {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": turn_started_ms, "seq": 0}
+                    _codex_live_state[tid] = {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": turn_started_ms, "turnTs": turn_started_ms, "seq": 0}
                 _wal.clear("codex", tid)
                 state["next_id"] += 1
                 rid = state["next_id"]
@@ -5335,8 +5461,9 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
         with _codex_turns_lock:
             _codex_active_turns[real_tid] = state
             _codex_live_steps.setdefault(real_tid, [])
+        turn_start_ms = int(time.time() * 1000)
         with _codex_stream_lock:
-            _codex_live_state[real_tid] = {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": int(time.time() * 1000), "seq": 0}
+            _codex_live_state[real_tid] = {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": turn_start_ms, "turnTs": turn_start_ms, "seq": 0}
         _wal.update("codex", real_tid, text="", steps=[], plan_steps=[], force=True)
         _turn_mark_active("codex", real_tid)
         threading.Thread(target=_codex_drive_turn, args=(real_tid, state), daemon=True).start()
@@ -5424,12 +5551,45 @@ def codex_transcript(tid, limit=100, full=False):
         for idx_i, m in enumerate(all_items):
             if m.get("role") == "user":
                 last_user_idx = idx_i
+        orphan_last_plan_steps = []
+        orphan_last_plan_expl = ""
         if is_run:
             live_plan_steps = list(live_st.get("planSteps") or [])
+            if not live_plan_steps:
+                saved_ps, _ = _lookup_turn_plan("codex", tid, min_ts=last_user_ts, max_ts=0)
+                if saved_ps:
+                    live_plan_steps = saved_ps
             if not live_steps:
                 live_steps = _codex_get_live_steps(tid)
         else:
             live_plan_steps = []
+            u_spans = []
+            u_indices = [i for i, m in enumerate(all_items) if m.get("role") == "user"]
+            if not u_indices:
+                u_spans.append((-1, len(all_items), 0, 0))
+            else:
+                for pos, uidx in enumerate(u_indices):
+                    end_i = u_indices[pos + 1] if (pos + 1) < len(u_indices) else len(all_items)
+                    min_t = int(all_items[uidx].get("ts") or 0)
+                    max_t = int(all_items[u_indices[pos + 1]].get("ts") or 0) if (pos + 1) < len(u_indices) else 0
+                    u_spans.append((uidx, end_i, min_t, max_t))
+            for span_idx, (uidx, end_i, min_t, max_t) in enumerate(u_spans):
+                if uidx < 0 and not all_items:
+                    continue
+                is_last_span = (span_idx == len(u_spans) - 1)
+                saved_ps, saved_expl = _lookup_turn_plan("codex", tid, min_ts=min_t, max_ts=max_t)
+                if saved_ps:
+                    attached_span = False
+                    for idx_back in range(end_i - 1, uidx, -1):
+                        if all_items[idx_back].get("role") == "model":
+                            all_items[idx_back]["planSteps"] = list(saved_ps)
+                            if saved_expl:
+                                all_items[idx_back]["planExplanation"] = saved_expl
+                            attached_span = True
+                            break
+                    if not attached_span and is_last_span:
+                        orphan_last_plan_steps = list(saved_ps)
+                        orphan_last_plan_expl = saved_expl
             cand_plan = list(live_st.get("planSteps") or []) if int(live_st.get("ts") or 0) >= last_user_ts else []
             inter = _turn_interrupted_info("codex", tid, info.get("lastProgressTs", 0))
             if inter and inter.get("partialPlanSteps") and not cand_plan and int(inter.get("interrupted_ms") or 0) >= last_user_ts:
@@ -5450,10 +5610,14 @@ def codex_transcript(tid, limit=100, full=False):
                         "interruptedPartial": True,
                     })
             if cand_plan:
+                attached_cand = False
                 for idx_back in range(len(all_items) - 1, last_user_idx, -1):
                     if all_items[idx_back].get("role") == "model":
                         all_items[idx_back]["planSteps"] = list(cand_plan)
+                        attached_cand = True
                         break
+                if not attached_cand:
+                    orphan_last_plan_steps = list(cand_plan)
             all_items = _with_idx(all_items)
         try:
             import attachments as att_mod
@@ -5474,6 +5638,8 @@ def codex_transcript(tid, limit=100, full=False):
             "progressSig": info.get("progressSig", ""),
             "liveSteps": live_steps,
             "livePlanSteps": live_plan_steps,
+            "lastTurnPlanSteps": orphan_last_plan_steps,
+            "lastTurnPlanExplanation": orphan_last_plan_expl,
             "pendingInteractions": _ix_mgr().list_pending(session_id=tid, agent="codex"),
             "goal": codex_goals(tid),
             "allMessages": all_items,
@@ -7687,8 +7853,13 @@ class Handler(BaseHTTPRequestHandler):
             if rel == "sw.js":
                 self._serve_versioned_text(abs_target, "application/javascript; charset=utf-8", "no-cache")
                 return
-            is_immut = rel == "marked.min.js" or rel.startswith("fonts/")
-            cc = "public, max-age=604800, immutable" if is_immut else "no-cache"
+            if rel == "ui-kit.html":
+                self._serve_versioned_text(abs_target, "text/html; charset=utf-8", "no-cache")
+                return
+            v_param = (q.get("v") or [""])[0]
+            is_ver_hit = bool(v_param and (rel.startswith("app/") or rel.startswith("brands/")) and v_param == self._asset_version_tag())
+            is_immut = rel == "marked.min.js" or rel.startswith("fonts/") or is_ver_hit
+            cc = "public, max-age=31536000, immutable" if is_immut else "no-cache"
             self._serve_file(abs_target, _guess_static_mime(abs_target), cc)
             return
         # ---- Standard Event Bus & Webhooks ----
@@ -7925,6 +8096,8 @@ class Handler(BaseHTTPRequestHandler):
                     "interruptedInfo": inter_info,
                     "liveSteps": live_steps,
                     "livePlanSteps": bundle["livePlanSteps"],
+                    "lastTurnPlanSteps": bundle.get("lastTurnPlanSteps") or [],
+                    "lastTurnPlanExplanation": bundle.get("lastTurnPlanExplanation") or "",
                     "pendingInteractions": bundle["pendingInteractions"],
                     "queuedMessages": _turn_q().list_items("agy", cid),
                     "subagents": info.get("subagents", []),

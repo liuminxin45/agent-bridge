@@ -14,7 +14,7 @@
       name: 'Antigravity',
       sessions: (arch, ver, fresh) => `/api/sessions?archived=${arch ? 1 : 0}${ver ? '&ver=' + encodeURIComponent(ver) : ''}${fresh ? '&fresh=1' : ''}`,
       health: '/api/health',
-      transcript: (id, extra = '') => '/api/transcript/' + encodeURIComponent(id) + '?brief=500&limit=' + fetchLimit + extra,
+      transcript: (id, extra = '') => '/api/transcript/' + encodeURIComponent(id) + '?limit=' + fetchLimit + extra,
       send: '/api/send',
       stop: '/api/stop',
       goal: '/api/goal',
@@ -31,7 +31,7 @@
       name: 'Codex',
       sessions: (arch, ver, fresh) => `/api/codex/sessions?archived=${arch ? 1 : 0}${ver ? '&ver=' + encodeURIComponent(ver) : ''}${fresh ? '&fresh=1' : ''}`,
       health: '/api/codex/health',
-      transcript: (id, extra = '') => '/api/codex/transcript/' + encodeURIComponent(id) + '?brief=500&limit=' + fetchLimit + extra,
+      transcript: (id, extra = '') => '/api/codex/transcript/' + encodeURIComponent(id) + '?limit=' + fetchLimit + extra,
       send: '/api/codex/send',
       stop: '/api/codex/stop',
       goal: '/api/codex/goal',
@@ -73,6 +73,9 @@
   let curGoal = null;
   let curLiveSteps = [];
   let curLivePlanSteps = [];
+  let curOrphanPlanSteps = [];
+  let curOrphanPlanExpl = '';
+  let lastTurnCompletedPlan = null; // { cid, steps, explanation, ts }
   let curPendingInteractions = [];
   let curInterruptedInfo = null;
   let curSendErr = null;
@@ -92,6 +95,9 @@
     curGoal = null;
     curLiveSteps = [];
     curLivePlanSteps = [];
+    curOrphanPlanSteps = [];
+    curOrphanPlanExpl = '';
+    lastTurnCompletedPlan = null;
     curPendingInteractions = [];
     curInterruptedInfo = null;
     curSendErr = null;
@@ -100,6 +106,12 @@
     editingQueueDraft = '';
     window.curInterruptedReason = '';
     liveExtrasSig = '';
+    if (typeof sseHandOffPending !== 'undefined') sseHandOffPending = false;
+    if (typeof sseStreamRafId !== 'undefined' && sseStreamRafId) {
+      cancelAnimationFrame(sseStreamRafId);
+      sseStreamRafId = 0;
+    }
+    if (typeof sseStreamRenderedLen !== 'undefined') sseStreamRenderedLen = 0;
   }
 
   let sideLpTimer = null;
@@ -218,6 +230,7 @@
   let kbPinBottomUntil = 0;
   let pendingMsgs = [];
   let pendingAtts = [];
+  let pendingContexts = [];
   let splitTarget = null;
   let wsDrawerOpen = false;
   let wsTab = 'git';
@@ -488,7 +501,7 @@
     const dark = UI.theme.get() === 'dark';
     const btn = document.getElementById('themeBtn');
     const meta = document.getElementById('metaThemeColor');
-    if (meta) meta.setAttribute('content', dark ? '#1e1f20' : '#f0f4f9');
+    if (meta) meta.setAttribute('content', dark ? '#131314' : '#f0f4f9');
     if (btn) btn.innerHTML = UI.icon(dark ? 'sun' : 'moon', { size: 16 });
   }
 
@@ -500,7 +513,7 @@
   };
 
   const ICON_SEND_UP = UI.icon('sendUp', { size: 16, strokeWidth: 2.2 });
-  const ICON_STOP_SQ = UI.icon('stopSq', { size: 13 });
+  const ICON_STOP_SQ = UI.icon('stopSq', { size: 17 });
   const ICON_COPY = UI.icon('copy', { size: 14 });
   const ICON_CHECK = UI.icon('check', { size: 14, strokeWidth: 2.4 });
   const ICON_CHECK_SM = UI.icon('check', { size: 12, strokeWidth: 2.4 });
@@ -648,7 +661,7 @@
     activeFullCode = raw;
     const pre = document.getElementById('codeFullPre');
     const ttl = document.getElementById('codeFullTitle');
-    if (ttl) ttl.textContent = `代码预览（${raw.split('\n').length} 行）`;
+    if (ttl) ttl.textContent = '代码预览';
     if (pre) pre.innerHTML = highlightCode(raw, 'code');
     openModal('codeFullModal');
   };
@@ -689,6 +702,19 @@
         if (cid) {
           const acts = document.createElement('div');
           acts.className = 'code-head-acts';
+          const quoteCodeBtn = document.createElement('button');
+          quoteCodeBtn.type = 'button';
+          quoteCodeBtn.className = 'copy-code-btn';
+          quoteCodeBtn.title = '引用片段';
+          quoteCodeBtn.setAttribute('aria-label', '引用片段');
+          quoteCodeBtn.innerHTML = UI.icon('quote', { size: 13 });
+          quoteCodeBtn.onclick = () => addComposerContextChip({
+            kind: 'code',
+            title: (lang || 'code') + ' 片段',
+            meta: String(raw.split('\n').find((ln) => ln.trim()) || '').trim().slice(0, 44),
+            content: raw,
+            lang,
+          });
           const fullBtn = document.createElement('button');
           fullBtn.type = 'button';
           fullBtn.className = 'copy-code-btn';
@@ -703,6 +729,7 @@
           dlBtn.setAttribute('aria-label', '下载片段');
           dlBtn.innerHTML = ICON_DL;
           dlBtn.onclick = () => downloadCodeBlock(cid, lang);
+          acts.appendChild(quoteCodeBtn);
           acts.appendChild(fullBtn);
           acts.appendChild(dlBtn);
           copyBtn.parentNode.insertBefore(acts, copyBtn);
@@ -711,17 +738,17 @@
       }
 
       const lineCount = raw.split('\n').length;
-      if (lineCount > 20) {
+      if (lineCount > 48) {
         wrap.classList.add('collapsed');
         const bar = document.createElement('div');
         bar.className = 'code-more-bar';
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.innerHTML = `${ICON_CHEV_D_SM}<span>展开全部 (${lineCount} 行)</span>`;
+        btn.innerHTML = `${ICON_CHEV_D_SM}<span>展开代码</span>`;
         btn.onclick = () => {
           const col = wrap.classList.toggle('collapsed');
           btn.innerHTML = col
-            ? `${ICON_CHEV_D_SM}<span>展开全部 (${lineCount} 行)</span>`
+            ? `${ICON_CHEV_D_SM}<span>展开代码</span>`
             : `${ICON_CHEV_U_SM}<span>收起代码</span>`;
         };
         bar.appendChild(btn);
@@ -1042,9 +1069,16 @@
   const READ_KEY = 'bridge_read_v1';
   let readMap = {};
   try { readMap = JSON.parse(localStorage.getItem(READ_KEY) || '{}'); } catch (e) {}
+  function effectiveSessionLive(s) {
+    if (!s) return '';
+    if (s.id === cur && curLive) return curLive;
+    return s.live || '';
+  }
   function saveRead() { try { localStorage.setItem(READ_KEY, JSON.stringify(readMap)); } catch (e) {} }
   function isUnread(s) {
-    if (s.id === cur) return false;
+    if (!s || !s.id || s.id === cur) return false;
+    const lv = effectiveSessionLive(s);
+    if (isSessionRunningState(lv) || lv === 'interrupted') return false;
     const r = readMap[s.id];
     return r != null && (s.lastMsgTs || 0) > r;
   }
@@ -1592,12 +1626,15 @@
   };
 
   function sessionItemHtml(s) {
-    const unread = isUnread(s);
+    const lv = effectiveSessionLive(s);
+    const isRun = isSessionRunningState(lv);
+    const isInt = !isRun && lv === 'interrupted';
+    const unread = (!isRun && !isInt) && isUnread(s);
     const activeCls = (s.id === cur ? ' active' : '') + (unread ? ' unread' : '');
     const dot = unread ? '<span class="udot" title="有未读回复"></span>' : '';
-    const stateDot = s.live === 'running'
+    const stateDot = isRun
       ? '<span class="s-run-dot" title="运行中"></span>'
-      : (s.live === 'interrupted' ? `<span class="s-int-dot" title="${esc(s.interruptedReason || '待恢复')}"></span>` : '');
+      : (isInt ? `<span class="s-int-dot" title="${esc(s.interruptedReason || '待恢复')}"></span>` : '');
     const rt = relTime(s.lastMsgTs, s.lm);
     return `<div class="session-item${activeCls}" data-sid="${esc(s.id)}" data-pinned="${s.pinned ? '1' : '0'}" data-arch="${s.archived ? '1' : '0'}" onclick="selectSession('${esc(s.id)}')" title="${esc(s.title)}">
       <div class="s-main">
@@ -1628,12 +1665,15 @@
     const shown = items.slice(0, lim);
     const rest = items.length - shown.length;
     const more = rest > 0 ? `<div class="more-row"><button type="button" title="还有 ${rest} 条会话" onclick="groupMore('${esc(key)}')">显示更多</button></div>` : '';
+    const hasRun = !open && items.some((s) => isSessionRunningState(effectiveSessionLive(s)));
+    const hasInt = !open && !hasRun && items.some((s) => effectiveSessionLive(s) === 'interrupted');
     const hasUnread = items.some(isUnread);
-    const showHeaderUnread = !open && hasUnread;
-    const hasRun = !open && items.some((s) => s.live === 'running');
+    const showHeaderUnread = !open && !hasRun && !hasInt && hasUnread;
     const gdot = hasRun
       ? '<span class="s-run-dot" title="该分组有运行中会话"></span>'
-      : (showHeaderUnread ? '<span class="udot" title="该分组有未读回复"></span>' : '');
+      : (hasInt
+        ? '<span class="s-int-dot" title="该分组有会话待恢复"></span>'
+        : (showHeaderUnread ? '<span class="udot" title="该分组有未读回复"></span>' : ''));
     const ico = iconType === 'pin'
       ? `<span class="group-icon">${ICON_PIN_GROUP}</span>`
       : (iconType === 'project'
@@ -2177,13 +2217,30 @@
     return String(text || '').trim().replace(/^\[Notice\]\s*/i, '').replace(/\s+/g, ' ');
   }
 
-  function msgDomSig(m, allowPlanSteps = true) {
+  function msgBaseSig(m) {
     const full = (m.truncated && m.idx != null) ? (fullTextByKey.get(fullKey(cur, m.idx)) || '') : '';
     const qSt = m.questionCard ? `${m.questionCard.interactionId}:${m.questionCard.status}:${m.questionCard.answered ? 1 : 0}` : '';
     const pSt = m.planReview ? `${m.planReview.interactionId || ''}:${m.planReview.status || ''}:${m.planReview.approved ? 1 : 0}:${(m.planReview.plan || '').length}` : '';
-    const psSt = allowPlanSteps ? (m.planSteps || []).map((x) => `${x.step}:${x.status}`).join('|') : '';
     const kind = isSystemNoticeMsg(m) ? 'notice' : (m.type || '');
-    return `${m.role}|${kind}|${m.ts}|${(m.text || '').length}|${full.length}|${m.truncated ? 1 : 0}|${(m.steps || []).length}|${qSt}|${pSt}|${psSt}|${(m.attachments || []).length}`;
+    return `${m.role}|${kind}|${m.ts}|${(m.text || '').length}|${full.length}|${m.truncated ? 1 : 0}|${(m.steps || []).length}|${qSt}|${pSt}|${(m.attachments || []).length}`;
+  }
+
+  function msgPlanSig(m, allowPlanSteps = true) {
+    return allowPlanSteps ? (m.planSteps || []).map((x) => `${x.step}:${x.status}`).join('|') : '';
+  }
+
+  function msgDomSig(m, allowPlanSteps = true) {
+    return msgBaseSig(m) + '::' + msgPlanSig(m, allowPlanSteps);
+  }
+
+  function refreshMessageAgoLabels() {
+    if (!window.ABUI || !UI.formatAgo) return;
+    document.querySelectorAll('.msg-ago[data-msg-ts]').forEach((el) => {
+      const ts = Number(el.dataset.msgTs || 0);
+      if (!ts) return;
+      const next = UI.formatAgo(ts);
+      if (next && el.textContent !== next) el.textContent = next;
+    });
   }
 
   window.toggleStepsWrap = function (btn, liveKey) {
@@ -2203,27 +2260,75 @@
     return t;
   }
 
+  const STEP_ICO_MAP = { thought: ICON_THOUGHT, file: ICON_FILE, cmd: ICON_CMD, tool: ICON_TOOL };
+
+  function buildStepRowsHtml(steps) {
+    return (steps || []).map((s) => (
+      `<div class="step-row">${STEP_ICO_MAP[s.kind] || ICON_TOOL}<span class="step-name">${esc(s.name || '步骤')}</span><span class="step-sum">${esc(cleanStepSummaryText(s.summary || ''))}</span></div>`
+    )).join('');
+  }
+
   function stepsHtml(steps, opt = {}) {
     if (!steps || !steps.length) return '';
-    let files = 0, cmds = 0;
-    steps.forEach((s) => { if (s.kind === 'file') files++; else if (s.kind === 'cmd') cmds++; });
-    const parts = [`已执行 ${steps.length} 步`];
-    if (files) parts.push(`文件 ${files}`);
-    if (cmds) parts.push(`命令 ${cmds}`);
-    const icoMap = { thought: ICON_THOUGHT, file: ICON_FILE, cmd: ICON_CMD, tool: ICON_TOOL };
-    const rows = steps.map((s) => (
-      `<div class="step-row">${icoMap[s.kind] || ICON_TOOL}<span class="step-name">${esc(s.name || '步骤')}</span><span class="step-sum">${esc(cleanStepSummaryText(s.summary || ''))}</span></div>`
-    )).join('');
+    const summary = `已执行 ${steps.length} 步`;
     const liveKey = opt.liveKey ? String(opt.liveKey) : '';
-    let latestHtml = '';
+    let latestText = '';
     if (liveKey) {
       const last = steps[steps.length - 1] || {};
-      const latestText = cleanStepSummaryText(last.summary) || String(last.name || '').trim();
-      if (latestText) latestHtml = `<span class="steps-latest">· ${esc(latestText)}</span>`;
+      latestText = cleanStepSummaryText(last.summary) || String(last.name || '').trim();
     }
     const isOpen = liveKey ? (liveStepsOpenByKey.get(liveKey) === true) : false;
     const clickExpr = liveKey ? `toggleStepsWrap(this,'${esc(liveKey)}')` : `toggleStepsWrap(this,'')`;
-    return `<div class="steps-wrap${isOpen ? ' open' : ''}"><button type="button" class="steps-toggle" onclick="${clickExpr}"><span class="st-chev">${ICON_CHEV_R_SM}</span><span class="steps-summary">${ICON_TOOL}<span>${esc(parts.join(' · '))}</span></span>${latestHtml}</button><div class="steps-list">${rows}</div></div>`;
+    return UI.stepsDisclosure({
+      summary,
+      latest: latestText,
+      rowsHtml: buildStepRowsHtml(steps),
+      open: isOpen,
+      liveKey,
+      onclick: clickExpr,
+    });
+  }
+
+  function reconcileStepsWrap(slotEl, steps, liveKey) {
+    if (!slotEl) return;
+    if (!steps || !steps.length) {
+      if (slotEl.firstChild) slotEl.innerHTML = '';
+      return;
+    }
+    const sig = steps.map((s) => `${s.kind || ''}|${s.name || ''}|${String(s.summary || '').slice(0, 60)}`).join('\n');
+    let wrap = slotEl.querySelector(':scope > .steps-wrap');
+    if (!wrap) {
+      slotEl.innerHTML = stepsHtml(steps, { liveKey });
+      wrap = slotEl.querySelector(':scope > .steps-wrap');
+      if (wrap) wrap.dataset.stepsSig = sig;
+      return;
+    }
+    if (wrap.dataset.stepsSig === sig) return;
+    wrap.dataset.stepsSig = sig;
+    const sumSpan = wrap.querySelector('.steps-summary > span');
+    const nextSummary = `已执行 ${steps.length} 步`;
+    if (sumSpan && sumSpan.textContent !== nextSummary) sumSpan.textContent = nextSummary;
+    const last = steps[steps.length - 1] || {};
+    const latestText = liveKey ? (cleanStepSummaryText(last.summary) || String(last.name || '').trim()) : '';
+    const toggleBtn = wrap.querySelector('.steps-toggle');
+    let latestEl = wrap.querySelector('.steps-latest');
+    if (latestText) {
+      if (!latestEl && toggleBtn) {
+        latestEl = document.createElement('span');
+        latestEl.className = 'steps-latest';
+        const chev = toggleBtn.querySelector('.st-chev');
+        toggleBtn.insertBefore(latestEl, chev || null);
+      }
+      if (latestEl) latestEl.textContent = '· ' + latestText;
+    } else if (latestEl) {
+      latestEl.remove();
+    }
+    const listEl = wrap.querySelector('.steps-list');
+    if (listEl) {
+      const wasAtBottom = (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight) < 24;
+      listEl.innerHTML = buildStepRowsHtml(steps);
+      if (wasAtBottom) listEl.scrollTop = listEl.scrollHeight;
+    }
   }
 
   function msgAttsHtml(atts) {
@@ -2286,17 +2391,9 @@
     const el = document.createElement('div');
     el.className = `msg ${isUser ? 'user' : 'model'}${m.interruptedPartial ? ' partial' : ''}`;
     el.dataset.msgKey = key;
+    el.dataset.msgBaseSig = msgBaseSig(m);
+    el.dataset.msgPlanSig = msgPlanSig(m, allowPlanSteps);
     el.dataset.msgSig = sig;
-
-    const roleLabel = isUser ? '你' : esc(m.model || apiBase().name);
-    const bridgeBadge = (isUser && m.type === 'bridge') ? '<span class="bridge-pill">桥接</span>' : '';
-    const partialBadge = m.interruptedPartial ? '<span class="tag warn">中断保留片段</span>' : '';
-    const timeStr = m.time ? `<span>· ${esc(m.time)}</span>` : '';
-
-    const metaDiv = document.createElement('div');
-    metaDiv.className = 'm-meta';
-    metaDiv.innerHTML = `<span class="m-role">${roleLabel}</span>${bridgeBadge}${partialBadge}${timeStr}`;
-    el.appendChild(metaDiv);
 
     if (!isUser && m.steps && m.steps.length) {
       const tmp = document.createElement('div');
@@ -2342,30 +2439,35 @@
       if (pr) el.appendChild(pr);
     }
 
-    if (rawText) {
-      const tools = document.createElement('div');
-      tools.className = 'msg-tools';
-      const btnCopy = document.createElement('button');
-      btnCopy.type = 'button';
-      btnCopy.className = 'msg-tool-btn';
-      btnCopy.title = '复制全文';
-      btnCopy.setAttribute('aria-label', '复制');
-      btnCopy.innerHTML = ICON_COPY;
-      btnCopy.onclick = () => {
-        copyPlainText(rawText, '已复制');
-        btnCopy.innerHTML = ICON_CHECK;
-        setTimeout(() => { btnCopy.innerHTML = ICON_COPY; }, 1400);
-      };
-      const btnQuote = document.createElement('button');
-      btnQuote.type = 'button';
-      btnQuote.className = 'msg-tool-btn';
-      btnQuote.title = '引用回复';
-      btnQuote.setAttribute('aria-label', '引用');
-      btnQuote.innerHTML = ICON_QUOTE;
-      btnQuote.onclick = () => insertIntoComposer('> ' + rawText.split('\n').slice(0, 5).join('\n> ') + '\n\n');
-      tools.appendChild(btnCopy);
-      tools.appendChild(btnQuote);
-      el.appendChild(tools);
+    const footerHtml = UI.msgFooter({
+      ts: m.ts || 0,
+      showCopy: !!rawText,
+      showQuote: !!rawText,
+      statusHtml: m.interruptedPartial ? '<span class="tag warn">中断保留</span>' : '',
+    });
+    if (footerHtml) {
+      const tmpFoot = document.createElement('div');
+      tmpFoot.innerHTML = footerHtml;
+      const tools = tmpFoot.firstElementChild;
+      if (tools) {
+        const btnCopy = tools.querySelector('[data-act="copy"]');
+        if (btnCopy) {
+          btnCopy.onclick = () => {
+            copyPlainText(rawText, '已复制');
+            btnCopy.innerHTML = ICON_CHECK;
+            setTimeout(() => { if (btnCopy.isConnected) btnCopy.innerHTML = ICON_COPY; }, 1400);
+          };
+        }
+        const btnQuote = tools.querySelector('[data-act="quote"]');
+        if (btnQuote) {
+          btnQuote.onclick = () => addComposerContextChip({
+            kind: 'quote',
+            title: isUser ? '引用消息' : '引用回复',
+            content: rawText,
+          });
+        }
+        if (tools.children.length > 0) el.appendChild(tools);
+      }
     }
 
     decorateCodeBlocks(el);
@@ -2397,7 +2499,7 @@
         olderEl.className = 'load-older';
         listEl.prepend(olderEl);
       }
-      olderEl.innerHTML = `<button type="button" onclick="loadMoreMsgs()"><span class="dd-opt-row">${ICON_ARROW_UP_SM}<span>加载更早消息${start > 0 ? `（还有 ${start} 条）` : ''}</span></span></button>`;
+      olderEl.innerHTML = `<button type="button" onclick="loadMoreMsgs()"><span class="dd-opt-row">${ICON_ARROW_UP_SM}<span>加载更早消息</span></span></button>`;
     } else if (olderEl) {
       olderEl.remove();
     }
@@ -2434,10 +2536,21 @@
     slice.forEach((m, i) => {
       const key = m.idx != null ? ('idx_' + m.idx) : ('m_' + (start + i));
       const allowPs = allowedPlanSet.has(m);
-      const sig = msgDomSig(m, allowPs);
+      const baseSig = msgBaseSig(m);
+      const planSig = msgPlanSig(m, allowPs);
+      const sig = baseSig + '::' + planSig;
       const prev = existingMap.get(key);
       if (prev && prev.dataset.msgSig === sig) {
         desiredNodes.push(prev);
+      } else if (prev && prev.dataset.msgBaseSig === baseSig && allowPs && m.planSteps && m.planSteps.length && window.BridgeCards) {
+        const card = prev.querySelector('.ab-steps-card');
+        if (card && BridgeCards.updatePlanStepsCard(card, m.planSteps, { live: false, explanation: m.planExplanation || '' })) {
+          prev.dataset.msgPlanSig = planSig;
+          prev.dataset.msgSig = sig;
+          desiredNodes.push(prev);
+        } else {
+          desiredNodes.push(buildMessageElement(m, key, sig, allowPs));
+        }
       } else {
         desiredNodes.push(buildMessageElement(m, key, sig, allowPs));
       }
@@ -2457,7 +2570,13 @@
         const stIcon = p.done
           ? `<span class="dd-opt-row" style="gap:3px;color:var(--ok)" title="已送达">${ICON_CHECK_SM}</span>`
           : (p.queued ? `<span class="dd-opt-row" style="gap:3px;color:var(--warn)" title="离线排队中，恢复网络后自动发送">${ICON_CLOCK_SM}</span>` : '<span class="s-run-dot" title="发送中"></span>');
-        el.innerHTML = `<div class="m-meta"><span class="m-role">你</span>${stIcon}</div><div class="bubble" style="opacity:.68">${msgAttsHtml(p.attachments)}${md(p.text)}</div>`;
+        const footHtml = UI.msgFooter({ ts: p.ts || Date.now(), showCopy: true, showQuote: true, statusHtml: stIcon });
+        el.innerHTML = `<div class="bubble" style="opacity:.72">${msgAttsHtml(p.attachments)}${md(p.text)}</div>${footHtml}`;
+        const pendTxt = p.rawText != null ? String(p.rawText) : String(p.text || '');
+        const cp = el.querySelector('[data-act="copy"]');
+        if (cp) cp.onclick = () => copyPlainText(pendTxt, '已复制');
+        const qt = el.querySelector('[data-act="quote"]');
+        if (qt) qt.onclick = () => addComposerContextChip({ kind: 'quote', title: '引用消息', content: pendTxt });
         desiredNodes.push(el);
       }
     });
@@ -2476,7 +2595,7 @@
       }
     });
 
-    if (sseSource && sseCid === cur && sseHasReceivedEvent) {
+    if ((sseSource || sseHandOffPending) && sseCid === cur && sseHasReceivedEvent) {
       renderSseStream({ fromRenderMsgs: true });
     }
     renderInteractiveHost();
@@ -2485,56 +2604,108 @@
   function renderInteractiveHost() {
     const host = document.getElementById('convCardsHost');
     if (!host) return;
-    host.innerHTML = '';
-    if (!cur) return;
+    if (!cur) {
+      if (host.firstChild) host.innerHTML = '';
+      return;
+    }
+
+    const prevMap = new Map();
+    Array.from(host.children).forEach((ch) => {
+      if (ch.dataset && ch.dataset.hostKey) prevMap.set(ch.dataset.hostKey, ch);
+    });
+    const desired = [];
 
     if (curSendErr && window.BridgeCards) {
-      host.appendChild(BridgeCards.renderErrorCard(curSendErr, () => send()));
+      const errSig = JSON.stringify(curSendErr);
+      const prevErr = prevMap.get('err');
+      if (prevErr && prevErr.dataset.hostSig === errSig) {
+        desired.push(prevErr);
+      } else {
+        const card = BridgeCards.renderErrorCard(curSendErr, () => send());
+        card.dataset.hostKey = 'err';
+        card.dataset.hostSig = errSig;
+        desired.push(card);
+      }
     }
 
     if (curLive === 'interrupted' || curInterruptedInfo) {
       const reason = (curInterruptedInfo && curInterruptedInfo.reason) || window.curInterruptedReason || '';
-      if (window.BridgeCards) host.appendChild(BridgeCards.renderInterruptedCard(curTab, cur, reason));
+      const intSig = `${curTab}|${cur}|${reason}`;
+      const prevInt = prevMap.get('interrupted');
+      if (prevInt && prevInt.dataset.hostSig === intSig) {
+        desired.push(prevInt);
+      } else if (window.BridgeCards) {
+        const card = BridgeCards.renderInterruptedCard(curTab, cur, reason);
+        card.dataset.hostKey = 'interrupted';
+        card.dataset.hostSig = intSig;
+        desired.push(card);
+      }
     }
 
     let renderedPollPlanSteps = false;
     if (isSessionRunningState(curLive) && !sseRenderedSteps) {
-      const wrap = document.createElement('div');
-      wrap.className = 'msg model live-poll-msg';
-      const srcTag = curLiveSource === 'desktop' ? '<span class="tag">桌面端同步</span>' : '';
-      wrap.innerHTML = `<div class="m-meta"><span class="m-role">${esc(apiBase().name)}</span><span class="s-run-dot" title="执行中"></span>${srcTag}</div>`;
+      let wrap = prevMap.get('poll_live');
+      if (!wrap) {
+        wrap = document.createElement('div');
+        wrap.className = 'msg model live-poll-msg';
+        wrap.dataset.hostKey = 'poll_live';
+        wrap.innerHTML = '<div class="poll-steps-slot"></div><div class="poll-plan-slot"></div>';
+      }
+      const stepsSlot = wrap.querySelector('.poll-steps-slot');
+      const planSlot = wrap.querySelector('.poll-plan-slot');
       if (curLiveSteps && curLiveSteps.length) {
-        const tmp = document.createElement('div');
         const lkey = `${curNode}|${curTab}|${cur}`;
-        tmp.innerHTML = stepsHtml(curLiveSteps, { liveKey: lkey });
-        if (tmp.firstChild) {
-          wrap.appendChild(tmp.firstChild);
+        reconcileStepsWrap(stepsSlot, curLiveSteps, lkey);
+      } else if (stepsSlot) {
+        if (!stepsSlot.querySelector('.steps-toggle.live-idle-hint')) {
+          stepsSlot.innerHTML = `<div class="steps-wrap"><span class="steps-toggle live-idle-hint" style="pointer-events:none"><span class="steps-summary">${ICON_THOUGHT}<span>正在思考与执行中…</span></span></span></div>`;
         }
-      } else {
-        const b = document.createElement('div');
-        b.className = 'bubble';
-        b.style.opacity = '.75';
-        b.textContent = '正在思考与执行中…';
-        wrap.appendChild(b);
       }
-      if (!sseRenderedPlanSteps && curLivePlanSteps && curLivePlanSteps.length && window.BridgeCards) {
-        const ps = BridgeCards.renderPlanStepsCard(curLivePlanSteps, { live: true });
-        if (ps) {
-          wrap.appendChild(ps);
+      if (planSlot && !sseRenderedPlanSteps && curLivePlanSteps && curLivePlanSteps.length && window.BridgeCards) {
+        const existingCard = planSlot.querySelector('.ab-steps-card');
+        if (existingCard && BridgeCards.updatePlanStepsCard(existingCard, curLivePlanSteps, { live: true })) {
           renderedPollPlanSteps = true;
+        } else {
+          planSlot.innerHTML = '';
+          const ps = BridgeCards.renderPlanStepsCard(curLivePlanSteps, { live: true });
+          if (ps) {
+            planSlot.appendChild(ps);
+            renderedPollPlanSteps = true;
+          }
         }
+      } else if (planSlot && planSlot.firstChild) {
+        planSlot.innerHTML = '';
       }
-      host.appendChild(wrap);
+      desired.push(wrap);
     }
 
     if (isSessionRunningState(curLive) && !sseRenderedPlanSteps && !renderedPollPlanSteps && curLivePlanSteps && curLivePlanSteps.length && window.BridgeCards) {
-      const ps = BridgeCards.renderPlanStepsCard(curLivePlanSteps, { live: true });
-      if (ps) host.appendChild(ps);
+      let ps = prevMap.get('live_plan');
+      if (ps && ps.classList.contains('ab-steps-card') && BridgeCards.updatePlanStepsCard(ps, curLivePlanSteps, { live: true })) {
+        desired.push(ps);
+      } else {
+        ps = BridgeCards.renderPlanStepsCard(curLivePlanSteps, { live: true });
+        if (ps) {
+          ps.dataset.hostKey = 'live_plan';
+          desired.push(ps);
+        }
+      }
+    } else if (!isSessionRunningState(curLive) && !sseRenderedPlanSteps && curOrphanPlanSteps && curOrphanPlanSteps.length && window.BridgeCards) {
+      let ops = prevMap.get('orphan_plan');
+      if (ops && ops.classList.contains('ab-steps-card') && BridgeCards.updatePlanStepsCard(ops, curOrphanPlanSteps, { live: false, explanation: curOrphanPlanExpl || '' })) {
+        desired.push(ops);
+      } else {
+        ops = BridgeCards.renderPlanStepsCard(curOrphanPlanSteps, { live: false, explanation: curOrphanPlanExpl || '' });
+        if (ops) {
+          ops.dataset.hostKey = 'orphan_plan';
+          desired.push(ops);
+        }
+      }
     }
 
     // Show pending interactions not yet materialized in #msgList or currently rendered in #sseStreamHost
     const { iids: committedIids, planFps: committedPlanFps } = getCommittedInteractionSets();
-    (curPendingInteractions || []).forEach((ix) => {
+    (curPendingInteractions || []).forEach((ix, idx) => {
       if (!ix || ix.status !== 'pending') return;
       if (ix.kind === 'permission') return;
       if (ix.kind === 'plan_review' && curSessionMode !== 'plan') return;
@@ -2543,10 +2714,34 @@
         const fp = planReviewFingerprint(ix);
         if (fp && (committedPlanFps.has(fp) || sseRenderedPlanFps.has(fp))) return;
       }
+      const hk = 'ix_' + (ix.interactionId || idx);
+      const hSig = `${ix.kind}:${ix.status}:${ix.updated_ms || ''}:${(ix.plan || '').length}`;
+      const prevIx = prevMap.get(hk);
+      if (prevIx && prevIx.dataset.hostSig === hSig) {
+        desired.push(prevIx);
+        return;
+      }
       const c = ix.kind === 'plan_review'
         ? BridgeCards.renderPlanReviewCard(ix)
         : BridgeCards.renderQuestionCard(ix);
-      if (c) host.appendChild(c);
+      if (c) {
+        c.dataset.hostKey = hk;
+        c.dataset.hostSig = hSig;
+        desired.push(c);
+      }
+    });
+
+    const keepSet = new Set(desired);
+    Array.from(host.children).forEach((ch) => {
+      if (!keepSet.has(ch)) ch.remove();
+    });
+    let cursor = host.firstElementChild;
+    desired.forEach((node) => {
+      if (node === cursor) {
+        cursor = cursor.nextElementSibling;
+      } else {
+        host.insertBefore(node, cursor);
+      }
     });
   }
 
@@ -2556,12 +2751,12 @@
     body.innerHTML =
       UI.sheetItem({ id: 'maCopyAll', iconHtml: ICON_COPY, label: '复制全文', chevron: false }) +
       (codeText ? UI.sheetItem({ id: 'maCopyCode', iconHtml: ICON_CODE, label: '复制代码块', chevron: false }) : '') +
-      UI.sheetItem({ id: 'maQuote', iconHtml: ICON_QUOTE, label: '引用到输入框', chevron: false });
+      UI.sheetItem({ id: 'maQuote', iconHtml: ICON_QUOTE, label: '作为引用加入输入区', chevron: false });
     document.getElementById('maCopyAll').onclick = () => { closeSheet('msgActionSheet'); copyPlainText(text, '消息已复制'); };
     if (codeText) document.getElementById('maCopyCode').onclick = () => { closeSheet('msgActionSheet'); copyPlainText(codeText, '代码已复制'); };
     document.getElementById('maQuote').onclick = () => {
       closeSheet('msgActionSheet');
-      insertIntoComposer('> ' + String(text || '').split('\n').slice(0, 6).join('\n> ') + '\n\n');
+      addComposerContextChip({ kind: 'quote', title: '引用内容', content: String(text || '') });
     };
     document.getElementById('msgActionSheet').classList.add('on');
   }
@@ -2710,7 +2905,7 @@
     const btn = document.getElementById('sendBtn');
     if (!btn) return;
     const ta = document.getElementById('inp');
-    const hasInput = Boolean(((ta && ta.value) || '').trim() || pendingAtts.length > 0);
+    const hasInput = Boolean(((ta && ta.value) || '').trim() || pendingAtts.length > 0 || pendingContexts.length > 0);
     const showStop = Boolean(cur && curLive === 'running' && !hasInput && apiBase().stop);
     const nextMode = showStop ? 'stop' : 'send';
     if (btn.dataset.mode !== nextMode) {
@@ -3050,37 +3245,90 @@
 
   function applyTranscriptUiState(id, data, opt = {}) {
     const silent = !!opt.silent;
-    const merged = Array.isArray(data.messages) ? data.messages : [];
+    const merged = Array.isArray(data.messages) ? data.messages.map((m) => (m ? { ...m } : m)) : [];
     prunePending(merged, id);
-    const newSig = computeMsgSig(merged);
+
     const prevLive = curLive;
     const wasNearBottom = silent ? isNearBottom() : true;
 
     curLive = data.live || '';
     curLiveSource = data.liveSource || '';
-    if (!isSessionRunningState(curLive)) {
+    const isRunningNow = isSessionRunningState(curLive);
+    if (!isRunningNow) {
       liveStepsOpenByKey.delete(`${curNode}|${curTab}|${id}`);
     }
-    if (isSessionRunningState(curLive) && !isSessionRunningState(prevLive)) {
+    if (isRunningNow && !isSessionRunningState(prevLive)) {
       sseFails = 0;
     }
+
     window.curInterruptedReason = data.interruptedReason || '';
     curInterruptedInfo = data.interruptedInfo || null;
     curSubagents = data.subagents || [];
     curGoal = data.goal || null;
-    curLiveSteps = isSessionRunningState(curLive) ? (data.liveSteps || []) : [];
-    if (isSessionRunningState(curLive)) {
+    curLiveSteps = isRunningNow ? (data.liveSteps || []) : [];
+
+    // Ensure completed turns retain their plan card permanently without flicker or gap
+    const sseFallbackPlan = (sseCid === id && sseState.planSteps && sseState.planSteps.length) ? sseState.planSteps.slice() : [];
+    const sseFallbackExpl = (sseCid === id && sseState.planExplanation) ? sseState.planExplanation : '';
+    const cachedDonePlan = (lastTurnCompletedPlan && lastTurnCompletedPlan.cid === id && Array.isArray(lastTurnCompletedPlan.steps) && lastTurnCompletedPlan.steps.length)
+      ? lastTurnCompletedPlan
+      : null;
+
+    if (isRunningNow) {
       const sseActive = Boolean(sseSource && sseCid === id && sseHasReceivedEvent && sseState.planSteps.length);
       curLivePlanSteps = sseActive ? sseState.planSteps.slice() : (data.livePlanSteps || []);
+      curOrphanPlanSteps = [];
+      curOrphanPlanExpl = '';
+      if (curLivePlanSteps.length) {
+        lastTurnCompletedPlan = { cid: id, steps: curLivePlanSteps.slice(), explanation: sseFallbackExpl || '', ts: Date.now() };
+      }
     } else {
       curLivePlanSteps = [];
+      let lastUserIdx = -1;
+      for (let i = merged.length - 1; i >= 0; i--) {
+        if (merged[i] && merged[i].role === 'user') { lastUserIdx = i; break; }
+      }
+      let lastTurnModelIdx = -1;
+      let lastTurnHasPlan = false;
+      for (let i = lastUserIdx + 1; i < merged.length; i++) {
+        const m = merged[i];
+        if (!m || m.role === 'user' || isSystemNoticeMsg(m)) continue;
+        lastTurnModelIdx = i;
+        if (Array.isArray(m.planSteps) && m.planSteps.length) lastTurnHasPlan = true;
+      }
+      const fallbackSteps = (Array.isArray(data.lastTurnPlanSteps) && data.lastTurnPlanSteps.length)
+        ? data.lastTurnPlanSteps
+        : (sseFallbackPlan.length ? sseFallbackPlan : (cachedDonePlan ? cachedDonePlan.steps : []));
+      const fallbackExpl = data.lastTurnPlanExplanation || sseFallbackExpl || (cachedDonePlan ? cachedDonePlan.explanation : '') || '';
+      if (!lastTurnHasPlan && fallbackSteps.length) {
+        if (lastTurnModelIdx >= 0) {
+          merged[lastTurnModelIdx].planSteps = fallbackSteps.slice();
+          if (fallbackExpl) merged[lastTurnModelIdx].planExplanation = fallbackExpl;
+          curOrphanPlanSteps = [];
+          curOrphanPlanExpl = '';
+        } else {
+          curOrphanPlanSteps = fallbackSteps.slice();
+          curOrphanPlanExpl = fallbackExpl;
+        }
+        lastTurnCompletedPlan = { cid: id, steps: fallbackSteps.slice(), explanation: fallbackExpl, ts: Date.now() };
+      } else {
+        curOrphanPlanSteps = [];
+        curOrphanPlanExpl = '';
+      }
     }
+
+    const finishingHandOff = Boolean(sseHandOffPending && sseCid === id && !isRunningNow);
+    if (finishingHandOff) {
+      closeSse({ silent: true });
+    }
+
+    const newSig = computeMsgSig(merged);
     curPendingInteractions = data.pendingInteractions || [];
     const nextQueued = Array.isArray(data.queuedMessages) ? data.queuedMessages : [];
     const queueChanged = JSON.stringify(curQueuedMsgs) !== JSON.stringify(nextQueued);
     curQueuedMsgs = nextQueued;
     if (queueChanged || !editingQueueId) renderQueuedTray();
-    const nextExtrasSig = computeLiveExtrasSig();
+    const nextExtrasSig = computeLiveExtrasSig() + '|' + curOrphanPlanSteps.map((x) => `${x.step}:${x.status}`).join('|');
     const extrasChanged = nextExtrasSig !== liveExtrasSig;
     liveExtrasSig = nextExtrasSig;
     if (data.mode) { curSessionMode = data.mode; updateModeTogglePill(); }
@@ -3113,7 +3361,7 @@
         const ta = document.getElementById('inp');
         if (ta) ta.focus();
       }
-    } else if (newSig !== msgSignature || prevLive !== curLive || extrasChanged) {
+    } else if (finishingHandOff || newSig !== msgSignature || prevLive !== curLive || extrasChanged) {
       const prevLen = msgData.length;
       msgData = merged;
       msgSignature = newSig;
@@ -3127,7 +3375,12 @@
       }
       renderGroups();
     }
-    syncSseStream();
+
+    if (sseHandOffPending && isRunningNow && sseCid === id) {
+      setTimeout(() => { if (cur === id && sseHandOffPending) loadConv(id, { silent: true, forceRefresh: true }); }, 450);
+    } else if (!sseHandOffPending) {
+      syncSseStream();
+    }
   }
 
   async function loadConv(id, opt = {}) {
@@ -3153,6 +3406,9 @@
       window.curInterruptedReason = '';
       curLiveSteps = [];
       curLivePlanSteps = [];
+      curOrphanPlanSteps = [];
+      curOrphanPlanExpl = '';
+      lastTurnCompletedPlan = null;
       curPendingInteractions = [];
       liveExtrasSig = '';
       renderQueuedTray();
@@ -3263,13 +3519,17 @@
     }
   }
 
-  // ---------- 11. Real-Time SSE Streaming (AGY & Codex, with Last-Event-ID & rAF Throttle) ----------
+  // ---------- 11. Real-Time SSE Streaming (AGY & Codex, with Last-Event-ID & 60fps In-Place Reconcile) ----------
   let sseSource = null;
   let sseCid = '';
   let sseLastEid = 0;
   let sseFails = 0;
-  let sseRenderTimer = null;
   let sseHasReceivedEvent = false;
+  let sseHandOffPending = false;
+  let sseHandOffTimer = null;
+  let sseStreamRenderedLen = 0;
+  let sseStreamLastMdTs = 0;
+  let sseStreamRafId = 0;
   let sseRenderedPlanSteps = false;
   let sseRenderedSteps = false;
   const sseRenderedIids = new Set();
@@ -3278,9 +3538,13 @@
 
   function closeSse(opt = {}) {
     if (sseSource) { try { sseSource.close(); } catch (e) {} sseSource = null; }
-    clearTimeout(sseRenderTimer); sseRenderTimer = null;
+    if (sseStreamRafId) { cancelAnimationFrame(sseStreamRafId); sseStreamRafId = 0; }
+    if (sseHandOffTimer) { clearTimeout(sseHandOffTimer); sseHandOffTimer = null; }
     sseCid = '';
     sseHasReceivedEvent = false;
+    sseHandOffPending = false;
+    sseStreamRenderedLen = 0;
+    sseStreamLastMdTs = 0;
     sseRenderedPlanSteps = false;
     sseRenderedSteps = false;
     sseRenderedIids.clear();
@@ -3291,12 +3555,59 @@
     if (!opt.silent && cur) renderInteractiveHost();
   }
 
+  function stepSseStreamFrame(nowTs) {
+    sseStreamRafId = 0;
+    if (!cur || (!isSessionRunningState(curLive) && !sseHandOffPending) || !sseHasReceivedEvent || sseCid !== cur) {
+      return;
+    }
+    const { text: remText } = dedupeSseAgainstMessages();
+    const targetLen = remText.length;
+    if (sseStreamRenderedLen > targetLen) sseStreamRenderedLen = targetLen;
+    if (sseStreamRenderedLen < targetLen) {
+      const rem = targetLen - sseStreamRenderedLen;
+      if (rem <= 4) {
+        sseStreamRenderedLen = targetLen;
+      } else {
+        const advance = Math.max(12, Math.ceil(rem * 0.38));
+        sseStreamRenderedLen = Math.min(targetLen, sseStreamRenderedLen + advance);
+      }
+      if (sseStreamRenderedLen >= targetLen || (nowTs - sseStreamLastMdTs) >= 28) {
+        sseStreamLastMdTs = nowTs;
+        renderSseStream({ visibleLen: sseStreamRenderedLen });
+      }
+      if (sseStreamRenderedLen < targetLen) {
+        sseStreamRafId = requestAnimationFrame(stepSseStreamFrame);
+      }
+    } else {
+      renderSseStream({ visibleLen: targetLen });
+    }
+  }
+
   function scheduleSseRender() {
-    if (sseRenderTimer) return;
-    sseRenderTimer = setTimeout(() => {
-      sseRenderTimer = null;
-      renderSseStream();
-    }, 100);
+    if (sseStreamRafId) return;
+    sseStreamRafId = requestAnimationFrame(stepSseStreamFrame);
+  }
+
+  function ensureSseShell(host) {
+    let wrap = host.querySelector(':scope > .sse-live-msg');
+    if (!wrap) {
+      host.innerHTML = '';
+      wrap = document.createElement('div');
+      wrap.className = 'msg model sse-live-msg';
+      wrap.innerHTML =
+        `<div class="sse-steps-slot"></div>` +
+        `<div class="sse-plan-slot"></div>` +
+        `<div class="sse-bubble-slot"></div>` +
+        `<div class="sse-cards-slot"></div>`;
+      host.appendChild(wrap);
+    }
+    return {
+      wrap,
+      stepsSlot: wrap.querySelector('.sse-steps-slot'),
+      planSlot: wrap.querySelector('.sse-plan-slot'),
+      bubbleSlot: wrap.querySelector('.sse-bubble-slot'),
+      cardsSlot: wrap.querySelector('.sse-cards-slot'),
+    };
   }
 
   function renderSseStream(opt = {}) {
@@ -3306,8 +3617,8 @@
     sseRenderedIids.clear();
     sseRenderedPlanFps.clear();
     if (!host) return;
-    if (!cur || curLive !== 'running' || !sseHasReceivedEvent) {
-      host.innerHTML = '';
+    if (!cur || (!isSessionRunningState(curLive) && !sseHandOffPending) || !sseHasReceivedEvent) {
+      if (host.firstChild) host.innerHTML = '';
       if (!opt.fromRenderMsgs && cur) renderInteractiveHost();
       return;
     }
@@ -3336,72 +3647,110 @@
     const activePlanSteps = (sseState.planSteps && sseState.planSteps.length) ? sseState.planSteps : curLivePlanSteps;
     const hasContent = Boolean(remText || effSteps.length || (activePlanSteps && activePlanSteps.length) || showSsePlanReview || pendingIxs.length);
     if (!hasContent) {
-      host.innerHTML = '';
+      if (host.firstChild) host.innerHTML = '';
       if (!opt.fromRenderMsgs) renderInteractiveHost();
       return;
     }
 
     const wasNear = isNearBottom();
-    const wrap = document.createElement('div');
-    wrap.className = 'msg model';
-    const isDesktopSrc = (sseState.source === 'desktop' || curLiveSource === 'desktop');
-    const srcTag = isDesktopSrc ? '<span class="tag">桌面端同步</span>' : '';
-    wrap.innerHTML = `<div class="m-meta"><span class="m-role">${esc(apiBase().name)}</span><span class="s-run-dot" title="实时输出中"></span>${srcTag}</div>`;
+    const { stepsSlot, planSlot, bubbleSlot, cardsSlot } = ensureSseShell(host);
 
     if (effSteps.length) {
-      const tmp = document.createElement('div');
       const lkey = `${curNode}|${curTab}|${cur}`;
-      tmp.innerHTML = stepsHtml(effSteps, { liveKey: lkey });
-      if (tmp.firstChild) {
-        wrap.appendChild(tmp.firstChild);
-        sseRenderedSteps = true;
-      }
+      reconcileStepsWrap(stepsSlot, effSteps, lkey);
+      if (stepsSlot.firstChild) sseRenderedSteps = true;
+    } else if (stepsSlot.firstChild) {
+      stepsSlot.innerHTML = '';
     }
+
     if (activePlanSteps && activePlanSteps.length && window.BridgeCards) {
-      const ps = BridgeCards.renderPlanStepsCard(activePlanSteps, { live: true, explanation: sseState.planExplanation || '' });
-      if (ps) {
-        wrap.appendChild(ps);
+      const existingCard = planSlot.querySelector('.ab-steps-card');
+      if (existingCard && BridgeCards.updatePlanStepsCard(existingCard, activePlanSteps, { live: true, explanation: sseState.planExplanation || '' })) {
         sseRenderedPlanSteps = true;
-      }
-    }
-    if (remText) {
-      const b = document.createElement('div');
-      b.className = 'bubble';
-      b.innerHTML = md(remText);
-      decorateCodeBlocks(b);
-      wrap.appendChild(b);
-    }
-    if (showSsePlanReview && window.BridgeCards) {
-      const pr = BridgeCards.renderPlanReviewCard(prObj);
-      if (pr) {
-        wrap.appendChild(pr);
-        if (prObj.interactionId) sseRenderedIids.add(prObj.interactionId);
-        const fp = planReviewFingerprint(prObj);
-        if (fp) sseRenderedPlanFps.add(fp);
-      }
-    }
-    pendingIxs.forEach((ix) => {
-      if (!window.BridgeCards) return;
-      const c = ix.kind === 'plan_review'
-        ? BridgeCards.renderPlanReviewCard(ix)
-        : BridgeCards.renderQuestionCard(ix);
-      if (c) {
-        wrap.appendChild(c);
-        if (ix.interactionId) sseRenderedIids.add(ix.interactionId);
-        if (ix.kind === 'plan_review') {
-          const fp = planReviewFingerprint(ix);
-          if (fp) sseRenderedPlanFps.add(fp);
+      } else {
+        planSlot.innerHTML = '';
+        const ps = BridgeCards.renderPlanStepsCard(activePlanSteps, { live: true, explanation: sseState.planExplanation || '' });
+        if (ps) {
+          planSlot.appendChild(ps);
+          sseRenderedPlanSteps = true;
         }
       }
+    } else if (planSlot.firstChild) {
+      planSlot.innerHTML = '';
+    }
+
+    const capLen = opt.flush ? remText.length : (opt.visibleLen != null ? Math.min(remText.length, opt.visibleLen) : (sseStreamRenderedLen > 0 ? Math.min(remText.length, sseStreamRenderedLen) : remText.length));
+    const visibleText = remText.slice(0, capLen);
+    if (visibleText) {
+      let b = bubbleSlot.querySelector(':scope > .bubble');
+      if (!b) {
+        b = document.createElement('div');
+        b.className = 'bubble';
+        bubbleSlot.appendChild(b);
+      }
+      if (b.dataset.renderedText !== visibleText) {
+        b.dataset.renderedText = visibleText;
+        b.innerHTML = md(visibleText);
+        decorateCodeBlocks(b);
+      }
+    } else if (bubbleSlot.firstChild) {
+      bubbleSlot.innerHTML = '';
+    }
+
+    const desiredCards = [];
+    if (showSsePlanReview && window.BridgeCards) {
+      const prKey = 'pr_' + (prObj.interactionId || planReviewFingerprint(prObj).slice(0, 40));
+      const prSig = `${prObj.status || ''}:${prObj.approved ? 1 : 0}:${(prObj.plan || '').length}`;
+      const prevPr = cardsSlot.querySelector(`[data-sse-card="${CSS.escape(prKey)}"]`);
+      if (prevPr && prevPr.dataset.sseSig === prSig) {
+        desiredCards.push(prevPr);
+      } else {
+        const pr = BridgeCards.renderPlanReviewCard(prObj);
+        if (pr) {
+          pr.dataset.sseCard = prKey;
+          pr.dataset.sseSig = prSig;
+          desiredCards.push(pr);
+        }
+      }
+      if (prObj.interactionId) sseRenderedIids.add(prObj.interactionId);
+      const fp = planReviewFingerprint(prObj);
+      if (fp) sseRenderedPlanFps.add(fp);
+    }
+    pendingIxs.forEach((ix, idx) => {
+      if (!window.BridgeCards) return;
+      const ck = 'ix_' + (ix.interactionId || idx);
+      const cs = `${ix.kind}:${ix.status}:${ix.updated_ms || ''}:${(ix.plan || '').length}`;
+      const prevC = cardsSlot.querySelector(`[data-sse-card="${CSS.escape(ck)}"]`);
+      if (prevC && prevC.dataset.sseSig === cs) {
+        desiredCards.push(prevC);
+      } else {
+        const c = ix.kind === 'plan_review'
+          ? BridgeCards.renderPlanReviewCard(ix)
+          : BridgeCards.renderQuestionCard(ix);
+        if (c) {
+          c.dataset.sseCard = ck;
+          c.dataset.sseSig = cs;
+          desiredCards.push(c);
+        }
+      }
+      if (ix.interactionId) sseRenderedIids.add(ix.interactionId);
+      if (ix.kind === 'plan_review') {
+        const fp = planReviewFingerprint(ix);
+        if (fp) sseRenderedPlanFps.add(fp);
+      }
+    });
+    const keepCards = new Set(desiredCards);
+    Array.from(cardsSlot.children).forEach((ch) => { if (!keepCards.has(ch)) ch.remove(); });
+    desiredCards.forEach((node, idx) => {
+      if (cardsSlot.children[idx] !== node) cardsSlot.insertBefore(node, cardsSlot.children[idx] || null);
     });
 
-    host.innerHTML = '';
-    host.appendChild(wrap);
     if (!opt.fromRenderMsgs) renderInteractiveHost();
     if (wasNear) scrollToBottom(false);
   }
 
   function syncSseStream() {
+    if (sseHandOffPending) return;
     if (!cur || !apiBase().stream || curLive !== 'running') { closeSse(); return; }
     if (sseSource && sseCid === cur) return;
     if (sseFails >= 2) return; // Fallback smoothly to delta polling
@@ -3421,12 +3770,17 @@
           sseHasReceivedEvent = true;
           sseState.source = d.source || sseState.source || '';
           if (d.source) curLiveSource = d.source;
+          const hadText = Boolean(sseState.text);
           sseState.text = d.text || '';
+          if (!hadText && sseState.text.length && sseStreamRenderedLen === 0) {
+            sseStreamRenderedLen = sseState.text.length;
+          }
           sseState.steps = Array.isArray(d.steps) ? d.steps : [];
           sseState.planSteps = Array.isArray(d.planSteps) ? d.planSteps : [];
           sseState.planExplanation = d.explanation || '';
           if (sseState.planSteps.length) {
             curLivePlanSteps = sseState.planSteps.slice();
+            lastTurnCompletedPlan = { cid: targetId, steps: sseState.planSteps.slice(), explanation: sseState.planExplanation || '', ts: Date.now() };
             liveExtrasSig = computeLiveExtrasSig();
           }
           sseState.planReview = d.planReview || null;
@@ -3463,19 +3817,22 @@
           if (idx >= 0) sseState.steps[idx] = Object.assign({}, sseState.steps[idx], d.step);
           else sseState.steps.push(d.step);
           sseState.steps = sseState.steps.slice(-40);
-          scheduleSseRender();
+          renderSseStream();
         } else if (d.type === 'plan_steps' && Array.isArray(d.planSteps)) {
           sseHasReceivedEvent = true;
           sseState.planSteps = d.planSteps;
           sseState.planExplanation = d.explanation || '';
           curLivePlanSteps = d.planSteps.slice();
+          if (d.planSteps.length) {
+            lastTurnCompletedPlan = { cid: targetId, steps: d.planSteps.slice(), explanation: sseState.planExplanation || '', ts: Date.now() };
+          }
           liveExtrasSig = computeLiveExtrasSig();
           if (prevHadLivePlan !== hasActiveLivePlanSteps()) renderMsgs();
           else renderSseStream();
         } else if (d.type === 'plan_delta' || d.type === 'plan_review') {
           sseHasReceivedEvent = true;
           if (d.planReview) sseState.planReview = d.planReview;
-          scheduleSseRender();
+          renderSseStream();
         } else if (d.type === 'interaction' && d.interaction) {
           sseHasReceivedEvent = true;
           sseState.interactions = sseState.interactions.filter((x) => x.interactionId !== d.interaction.interactionId);
@@ -3487,16 +3844,37 @@
           renderSseStream();
         } else if (d.type === 'done' || d.type === 'error' || d.type === 'idle') {
           liveStepsOpenByKey.delete(`${curNode}|${curTab}|${targetId}`);
-          closeSse();
+          if (sseSource) { try { sseSource.close(); } catch (e) {} sseSource = null; }
+          if (sseStreamRafId) { cancelAnimationFrame(sseStreamRafId); sseStreamRafId = 0; }
           sseLastEid = 0;
+          const snapPlan = (sseState.planSteps && sseState.planSteps.length) ? sseState.planSteps.slice() : curLivePlanSteps.slice();
+          if (snapPlan.length) {
+            lastTurnCompletedPlan = { cid: targetId, steps: snapPlan, explanation: sseState.planExplanation || '', ts: Date.now() };
+          }
+          sseHandOffPending = Boolean(sseHasReceivedEvent);
+          if (sseHandOffPending) {
+            sseStreamRenderedLen = 1e9;
+            renderSseStream({ flush: true });
+            if (sseHandOffTimer) clearTimeout(sseHandOffTimer);
+            sseHandOffTimer = setTimeout(() => {
+              if (sseHandOffPending && cur === targetId) {
+                closeSse();
+                loadConv(targetId, { silent: true, forceRefresh: true });
+              }
+            }, 4500);
+          } else {
+            closeSse();
+          }
           if (d.type === 'error' && (d.err || d.error)) {
-            const host = document.getElementById('convCardsHost');
-            if (host && window.BridgeCards) {
-              host.querySelectorAll('.ab-err-card').forEach((n) => n.remove());
-              host.appendChild(BridgeCards.renderErrorCard(d, () => loadConv(targetId, { silent: false })));
+            const cHost = document.getElementById('convCardsHost');
+            if (cHost && window.BridgeCards) {
+              cHost.querySelectorAll('.ab-err-card').forEach((n) => n.remove());
+              const ec = BridgeCards.renderErrorCard(d, () => loadConv(targetId, { silent: false }));
+              ec.dataset.hostKey = 'err';
+              cHost.appendChild(ec);
             }
           }
-          loadConv(targetId, { silent: true });
+          loadConv(targetId, { silent: true, forceRefresh: true });
           loadList({ silent: true, force: true });
         }
       } catch (e) {}
@@ -4182,8 +4560,8 @@
     if (!ta) return;
     try {
       const txt = ta.value || '';
-      if (!txt && !pendingAtts.length) localStorage.removeItem(draftKey(cur));
-      else localStorage.setItem(draftKey(cur), JSON.stringify({ text: txt, atts: pendingAtts }));
+      if (!txt && !pendingAtts.length && !pendingContexts.length) localStorage.removeItem(draftKey(cur));
+      else localStorage.setItem(draftKey(cur), JSON.stringify({ text: txt, atts: pendingAtts, ctxs: pendingContexts }));
     } catch (e) {}
   }
 
@@ -4192,11 +4570,69 @@
     if (!ta || !id) return;
     try {
       const raw = localStorage.getItem(draftKey(id));
-      if (raw) { const d = JSON.parse(raw); ta.value = d.text || ''; pendingAtts = Array.isArray(d.atts) ? d.atts : []; }
-      else { ta.value = ''; pendingAtts = []; }
-    } catch (e) { ta.value = ''; pendingAtts = []; }
+      if (raw) {
+        const d = JSON.parse(raw);
+        ta.value = d.text || '';
+        pendingAtts = Array.isArray(d.atts) ? d.atts : [];
+        pendingContexts = Array.isArray(d.ctxs) ? d.ctxs : [];
+      } else {
+        ta.value = '';
+        pendingAtts = [];
+        pendingContexts = [];
+      }
+    } catch (e) { ta.value = ''; pendingAtts = []; pendingContexts = []; }
     autoGrow(ta);
     renderAttPreview();
+  }
+
+  function addComposerContextChip(rawCtx) {
+    if (!rawCtx) return;
+    const kind = rawCtx.kind || 'quote';
+    let item;
+    if (kind === 'file') {
+      const fp = String(rawCtx.path || '').trim();
+      if (!fp) return;
+      const base = fp.split(/[\\/]/).pop() || fp;
+      item = { kind: 'file', title: '@' + base, meta: fp, preview: fp, path: fp };
+    } else if (kind === 'code') {
+      const codeTxt = String(rawCtx.content || '').trim();
+      if (!codeTxt) return;
+      const lang = String(rawCtx.lang || 'code').trim();
+      const firstLn = String(rawCtx.meta || codeTxt.split('\n').find((x) => x.trim()) || '').trim().slice(0, 40);
+      item = { kind: 'code', title: String(rawCtx.title || (lang + ' 片段')), meta: firstLn, preview: codeTxt.slice(0, 140), content: codeTxt, lang };
+    } else if (kind === 'plan') {
+      const planTxt = String(rawCtx.content || '').trim();
+      item = { kind: 'plan', title: String(rawCtx.title || '调整实施计划'), meta: 'Plan', preview: planTxt.slice(0, 140), content: planTxt };
+    } else {
+      const qTxt = String(rawCtx.content || '').trim();
+      if (!qTxt) return;
+      const firstLn = String(qTxt.split('\n').find((x) => x.trim()) || '').trim().slice(0, 42);
+      item = { kind: 'quote', title: String(rawCtx.title || '引用回复'), meta: firstLn, preview: qTxt.slice(0, 140), content: qTxt };
+    }
+    const sig = `${item.kind}|${item.path || ''}|${(item.content || '').slice(0, 200)}`;
+    if (!pendingContexts.some((x) => `${x.kind}|${x.path || ''}|${(x.content || '').slice(0, 200)}` === sig)) {
+      pendingContexts.push(item);
+      renderAttPreview();
+      saveDraft();
+      syncComposerActionBtn();
+    }
+    const ta = document.getElementById('inp');
+    if (ta) ta.focus();
+  }
+
+  function formatContextForPrompt(ctx) {
+    if (!ctx) return '';
+    if (ctx.kind === 'file' && ctx.path) return `@${ctx.path}`;
+    if (ctx.kind === 'code' && ctx.content) {
+      return '```' + (ctx.lang || '') + '\n' + ctx.content + '\n```';
+    }
+    if (ctx.kind === 'plan' && ctx.content) {
+      return ctx.content.split('\n').slice(0, 18).map((ln) => '> ' + ln).join('\n');
+    }
+    if (ctx.content) {
+      return ctx.content.split('\n').slice(0, 12).map((ln) => '> ' + ln).join('\n');
+    }
+    return '';
   }
 
   function pushPromptHistory(text) {
@@ -4251,15 +4687,26 @@
   function renderAttPreview() {
     const box = document.getElementById('attPreview');
     if (!box) return;
-    box.classList.toggle('on', pendingAtts.length > 0);
-    if (!pendingAtts.length) { box.innerHTML = ''; return; }
-    box.innerHTML = pendingAtts.map((a, idx) => (
+    const hasItems = pendingContexts.length > 0 || pendingAtts.length > 0;
+    box.classList.toggle('on', hasItems);
+    if (!hasItems) { box.innerHTML = ''; return; }
+    const ctxHtml = pendingContexts.map((c, idx) => UI.contextChip({
+      idx,
+      kind: c.kind,
+      title: c.title,
+      meta: c.meta,
+      preview: c.preview,
+      onRemove: `removePendingContext(${idx})`,
+    })).join('');
+    const attHtml = pendingAtts.map((a, idx) => (
       `<div class="att-item">` +
       (a.is_image ? `<img src="${esc(a.previewUrl || nodePath(a.url))}" alt="${esc(a.name)}" onclick="openLightbox(this.src)">` : `<span style="display:inline-flex;align-items:center;padding:0 4px;color:var(--ink-secondary)">${ICON_CLIP}</span>`) +
       `<div class="att-info"><span class="att-name">${esc(a.name)}</span><span class="att-meta">${fmtBytes(a.size)}</span></div>` +
       `<button type="button" class="att-del" onclick="removePendingAtt(${idx})" title="移除" aria-label="移除">${ICON_CLOSE_SM}</button></div>`
     )).join('');
+    box.innerHTML = ctxHtml + attHtml;
   }
+  window.removePendingContext = function (idx) { pendingContexts.splice(idx, 1); renderAttPreview(); saveDraft(); syncComposerActionBtn(); };
   window.removePendingAtt = function (idx) { pendingAtts.splice(idx, 1); renderAttPreview(); saveDraft(); syncComposerActionBtn(); };
 
   function blobToDataUrl(blob) {
@@ -4470,7 +4917,7 @@
     }).join('');
     tray.innerHTML =
       `<div class="qt-head">` +
-      `<span class="qt-head-left">${ICON_CLOCK_SM}<span>排队中 (${curQueuedMsgs.length})</span></span>` +
+      `<span class="qt-head-left">${ICON_CLOCK_SM}<span>待发送队列</span></span>` +
       `<button type="button" class="qt-icon-btn danger" title="清空全部排队" aria-label="清空排队" onclick="clearQueuedTurns()">${ICON_TRASH_SM}</button>` +
       `</div>` +
       `<div class="qt-list">${itemsHtml}</div>`;
@@ -4718,7 +5165,7 @@
   window.onComposerPrimaryAction = function () {
     if (!cur) return;
     const ta = document.getElementById('inp');
-    const hasInput = Boolean(((ta && ta.value) || '').trim() || pendingAtts.length > 0);
+    const hasInput = Boolean(((ta && ta.value) || '').trim() || pendingAtts.length > 0 || pendingContexts.length > 0);
     if (curLive === 'running' && !hasInput && apiBase().stop) {
       stopConv();
       return;
@@ -4730,10 +5177,19 @@
     if (!cur || sending) return;
     if (attUploading) { toast('附件仍在上传中，请稍候'); return; }
     const ta = document.getElementById('inp');
-    const text = (ta.value || '').trim();
+    const rawUserText = (ta.value || '').trim();
+    const ctxs = pendingContexts.slice();
     const atts = pendingAtts.slice();
     const attIds = atts.map((a) => a.id);
-    if (!text && !attIds.length) return;
+    if (!rawUserText && !ctxs.length && !attIds.length) return;
+
+    const ctxBlocks = ctxs.map(formatContextForPrompt).filter(Boolean);
+    const hasPlanRev = ctxs.some((c) => c.kind === 'plan');
+    const combinedParts = [];
+    if (ctxBlocks.length) combinedParts.push(ctxBlocks.join('\n\n'));
+    if (rawUserText) combinedParts.push(rawUserText);
+    else if (hasPlanRev) combinedParts.push('请按上述引用调整计划');
+    const text = combinedParts.join('\n\n').trim();
 
     closePopMenus();
     sending = true;
@@ -4742,21 +5198,25 @@
     btn.disabled = true;
     ta.value = '';
     pendingAtts = [];
+    pendingContexts = [];
     autoGrow(ta); renderAttPreview(); saveDraft();
-    if (text) pushPromptHistory(text);
+    if (rawUserText) pushPromptHistory(rawUserText);
 
     const mid = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
     const sendCur = cur;
     if (curLive !== 'running') {
       curLiveSteps = [];
       curLivePlanSteps = [];
+      curOrphanPlanSteps = [];
+      curOrphanPlanExpl = '';
+      lastTurnCompletedPlan = null;
       curPendingInteractions = [];
       curInterruptedInfo = null;
       window.curInterruptedReason = '';
       liveExtrasSig = '';
       sseLastEid = 0;
     }
-    const pend = { mid, cid: sendCur, text: text || '（已发送附件）', rawText: text, attachments: atts, ts: Date.now(), done: false };
+    const pend = { mid, cid: sendCur, text: text || '（已发送附件）', rawText: rawUserText || text, attachments: atts, ts: Date.now(), done: false };
     pendingMsgs.push(pend);
     renderMsgs();
     scrollToBottom(true);
@@ -4819,7 +5279,7 @@
         setTimeout(() => { if (cur === nextId) loadConv(nextId, { silent: true }); loadList({ silent: true, force: true }); }, 2500);
       } else {
         dropPend();
-        ta.value = text; pendingAtts = atts; autoGrow(ta); renderAttPreview(); saveDraft();
+        ta.value = rawUserText; pendingAtts = atts; pendingContexts = ctxs; autoGrow(ta); renderAttPreview(); saveDraft();
         curSendErr = j || { error: '发送失败' };
         renderInteractiveHost();
         scrollToBottom(true);
@@ -4846,8 +5306,6 @@
     { cmd: '/plan ', desc: '切换或要求先提交详细计划' },
     { cmd: '/goal ', desc: '设定长期自主完成目标' },
     { cmd: '/compact', desc: '压缩总结当前会话上下文' },
-    { cmd: '请运行相关测试并汇报完整结果（含命令和通过数）。', desc: '模板：运行测试并汇报' },
-    { cmd: '总结当前工作区改动、验证结果与回退点，不要自行 commit/push。', desc: '模板：总结改动与回退点' },
   ];
   let fileSearchTimer = null;
 
@@ -4866,7 +5324,13 @@
     closePopMenus();
     showSlashMenu(SLASH_TEMPLATES.map((t) => ({
       label: t.cmd, sub: t.desc,
-      onSelect: () => { const ta = document.getElementById('inp'); if (ta) { ta.value = t.cmd; autoGrow(ta); saveDraft(); ta.focus(); } },
+      onSelect: () => {
+        const ta = document.getElementById('inp');
+        if (!ta) return;
+        const curTxt = (ta.value || '').trim();
+        ta.value = (!curTxt || curTxt.startsWith('/')) ? t.cmd : (t.cmd.trimEnd() + ' ' + curTxt);
+        autoGrow(ta); saveDraft(); ta.focus();
+      },
     })));
   };
 
@@ -4900,11 +5364,12 @@
           if (epochSnap !== nodeEpoch || nodeSnap !== curNode || cidSnap !== cur || wsSnap !== curWsPath) return;
           if (j && j.ok) {
             showSlashMenu((j.files || []).map((fp) => ({
-              label: '@' + fp, sub: '工作区文件',
+              label: '@' + fp, sub: '添加文件引用',
               onSelect: () => {
                 const startIdx = before.lastIndexOf('@');
-                ta.value = val.slice(0, startIdx) + '@' + fp + ' ' + val.slice(cursor);
-                autoGrow(ta); saveDraft(); ta.focus();
+                ta.value = (val.slice(0, startIdx) + val.slice(cursor)).replace(/^\s+/, '');
+                autoGrow(ta); saveDraft();
+                addComposerContextChip({ kind: 'file', path: fp });
               },
             })));
           }
@@ -5317,7 +5782,7 @@
       const j = await api('/api/fs/git-diff?ws=' + encodeURIComponent(wsSnap) + '&file=' + encodeURIComponent(file || ''), { nodeId: nodeSnap, signal: sig });
       if (epochSnap !== nodeEpoch || nodeSnap !== curNode || cidSnap !== cur || !box.isConnected) return;
       if (!j.ok || !j.diff) { box.innerHTML = `<div class="side-empty">${esc(j.error || '无 Diff 内容')}</div>`; return; }
-      box.innerHTML = `<div class="ws-preview-box"><div class="ws-preview-head"><span>${esc(file || '全量 Diff')}</span>${file ? `<button type="button" class="copy-code-btn" title="引用路径" aria-label="引用路径" onclick="BridgeApp.focusComposerWith('@${esc(file)} ')">${UI.icon('at', { size: 13 })}</button>` : ''}</div><pre>${highlightCode(j.diff, 'diff')}</pre></div>`;
+      box.innerHTML = `<div class="ws-preview-box"><div class="ws-preview-head"><span>${esc(file || '全量 Diff')}</span>${file ? `<button type="button" class="copy-code-btn" title="添加为引用胶囊" aria-label="引用路径" data-fp="${esc(file)}" onclick="BridgeApp.addFileRef(this.dataset.fp)">${UI.icon('at', { size: 13 })}</button>` : ''}</div><pre>${highlightCode(j.diff, 'diff')}</pre></div>`;
     } catch (e) { if (epochSnap === nodeEpoch && nodeSnap === curNode && cidSnap === cur && box.isConnected) box.innerHTML = '<div class="side-empty">加载失败</div>'; }
   };
   let wsSearchDeb = null;
@@ -5332,7 +5797,7 @@
       if (epochSnap !== nodeEpoch || nodeSnap !== curNode || cidSnap !== cur || !box.isConnected) return;
       const files = (j && j.ok && j.files) || [];
       box.innerHTML = files.length
-        ? UI.listStack(files.map((fp) => `<div class="ws-file-row" onclick="loadWsFilePreview('${esc(fp)}')"><span class="ws-file-path">${esc(fp)}</span><button type="button" class="msg-tool-btn" title="在输入框中 @引用" aria-label="引用文件" onclick="event.stopPropagation();BridgeApp.focusComposerWith('@${esc(fp)} ')">${UI.icon('at', { size: 13 })}</button></div>`).join(''))
+        ? UI.listStack(files.map((fp) => `<div class="ws-file-row" onclick="loadWsFilePreview('${esc(fp)}')"><span class="ws-file-path">${esc(fp)}</span><button type="button" class="msg-tool-btn" title="添加为引用胶囊" aria-label="引用文件" data-fp="${esc(fp)}" onclick="event.stopPropagation();BridgeApp.addFileRef(this.dataset.fp)">${UI.icon('at', { size: 13 })}</button></div>`).join(''))
         : UI.emptyState({ title: '未匹配到文件' });
     } catch (e) { if (epochSnap === nodeEpoch && nodeSnap === curNode && cidSnap === cur && box.isConnected) box.innerHTML = '<div class="side-empty">加载失败</div>'; }
   }
@@ -5347,7 +5812,7 @@
       if (epochSnap !== nodeEpoch || nodeSnap !== curNode || cidSnap !== cur || !box.isConnected) return;
       if (!j.ok) { box.innerHTML = `<div class="side-empty">${esc(j.error || '')}</div>`; return; }
       if (j.binary) { box.innerHTML = `<div class="side-empty">二进制文件 (${fmtBytes(j.size)})</div>`; return; }
-      box.innerHTML = `<div class="ws-preview-box"><div class="ws-preview-head"><span>${esc(fp)} (${j.lines} 行)</span><button type="button" class="copy-code-btn" title="在输入框中 @引用" aria-label="引用文件" onclick="BridgeApp.focusComposerWith('@${esc(fp)} ')">${UI.icon('at', { size: 13 })}</button></div><pre>${highlightCode(j.content || '', fp.split('.').pop())}</pre></div>`;
+      box.innerHTML = `<div class="ws-preview-box"><div class="ws-preview-head"><span>${esc(fp)}</span><button type="button" class="copy-code-btn" title="添加为引用胶囊" aria-label="引用文件" data-fp="${esc(fp)}" onclick="BridgeApp.addFileRef(this.dataset.fp)">${UI.icon('at', { size: 13 })}</button></div><pre>${highlightCode(j.content || '', fp.split('.').pop())}</pre></div>`;
     } catch (e) { if (epochSnap === nodeEpoch && nodeSnap === curNode && cidSnap === cur && box.isConnected) box.innerHTML = '<div class="side-empty">读取失败</div>'; }
   };
   window.openArtifactItem = async function (rel, kind, url) {
@@ -5397,7 +5862,8 @@
             const cleanTxt = formatNoticeText(m.text);
             return `<div class="msg notice"><div class="notice-bar" title="${esc(cleanTxt)}" onclick="this.classList.toggle('expanded')">${ICON_INFO_SM}<span class="notice-txt">${esc(cleanTxt)}</span></div></div>`;
           }
-          return `<div class="msg ${m.role === 'user' ? 'user' : 'model'}"><div class="m-meta"><span class="m-role">${m.role === 'user' ? '你' : esc(AGENTS[splitTarget.tab].name)}</span></div><div class="bubble" style="max-width:96%">${md(m.text || '')}</div></div>`;
+          const agoHtml = UI.msgFooter({ ts: m.ts || 0, showCopy: false, showQuote: false });
+          return `<div class="msg ${m.role === 'user' ? 'user' : 'model'}"><div class="bubble">${md(m.text || '')}</div>${agoHtml}</div>`;
         }).join('') || '<div class="side-empty">暂无记录</div>';
         decorateCodeBlocks(box);
         box.scrollTop = box.scrollHeight;
@@ -5703,10 +6169,9 @@
         syncSseStream();
       }
     },
-    focusComposerWith: (txt) => {
-      const ta = document.getElementById('inp');
-      if (ta) { ta.value = txt; autoGrow(ta); saveDraft(); ta.focus(); }
-    },
+    addComposerContextChip,
+    addFileRef: (fp) => addComposerContextChip({ kind: 'file', path: fp }),
+    focusComposerWith: (txt) => insertIntoComposer(txt),
     onPlanApproved: () => { curSessionMode = curTab === 'workbuddy' ? 'craft' : 'default'; updateModeTogglePill(); },
     pushModalState: (modalName) => pushNavState(location.hash || buildHash(curTab, cur, curNode), modalName, false),
   };
@@ -6160,7 +6625,12 @@
       loadNodes().then(() => { setInterval(loadNodes, 15000); });
       checkAdminStatus();
       loadAllVisibleQuotas();
-      if (!quotaUiTimer) quotaUiTimer = setInterval(renderAllQuotaRings, 30000);
+      if (!quotaUiTimer) {
+        quotaUiTimer = setInterval(() => {
+          renderAllQuotaRings();
+          refreshMessageAgoLabels();
+        }, 30000);
+      }
       if (cur) ensureModelCatalog(bootNode2, bootTab2);
     }, 35);
     await Promise.all([pBootList, pBootHealth]);

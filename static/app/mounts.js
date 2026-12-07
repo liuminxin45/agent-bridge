@@ -124,19 +124,16 @@
       return;
     }
     box.style.display = 'flex';
-    const totalCount = nodesData.reduce((acc, n) => acc + ((n.mounts && n.mounts.length) || 0), 0);
     const pills = [
-      `<button type="button" class="web-filter-chip${filterNode === 'all' ? ' active' : ''}" onclick="BridgeMounts.setFilter('all')">全部节点 <span>${totalCount}</span></button>`,
+      `<button type="button" class="web-filter-chip${filterNode === 'all' ? ' active' : ''}" onclick="BridgeMounts.setFilter('all')">全部节点</button>`,
     ];
     nodesData.forEach((n) => {
-      const cnt = (n.mounts && n.mounts.length) || 0;
       const stDot = n.online ? (n.supported ? 'ok' : 'warn') : 'bad';
       const tip = !n.online ? '节点离线' : (!n.supported ? '节点版本较旧，尚未支持应用' : '在线');
       pills.push(
         `<button type="button" class="web-filter-chip${filterNode === n.id ? ' active' : ''}" title="${esc(tip)}" onclick="BridgeMounts.setFilter('${esc(n.id)}')">` +
         ui().statusDot(stDot) +
         `<span>${esc(n.name || n.id)}</span>` +
-        `<span>${cnt}</span>` +
         `</button>`
       );
     });
@@ -234,14 +231,14 @@
           `</div>` +
           `<div class="web-card-title">${esc(mount.name || mount.id)}${isLive ? '<span class="web-live-dot" title="标签页运行中"></span>' : ''}</div>` +
           `<div class="web-card-url" title="${esc(mount.url)}">${esc(subMeta)}</div>` +
-          `<div class="web-card-foot">${nodeChip}<span class="web-card-id">/p/${esc(mount.id)}</span></div>` +
+          (nodeChip ? `<div class="web-card-foot">${nodeChip}</div>` : '') +
           `</div>`
         );
       }).join('');
 
       sectionsHtml.push(
         `<section class="web-group">` +
-        (showGroupHeaders ? `<div class="web-group-title">${esc(gName)} <span>${items.length}</span></div>` : '') +
+        (showGroupHeaders ? `<div class="web-group-title">${esc(gName)}</div>` : '') +
         `<div class="web-grid">${cardsHtml}</div>` +
         `</section>`
       );
@@ -285,6 +282,18 @@
     }
   }
 
+  function ensureFrameCurtain(host) {
+    if (!host) return null;
+    let c = host.querySelector('.web-frame-curtain');
+    if (!c) {
+      c = document.createElement('div');
+      c.className = 'web-frame-curtain hidden';
+      c.innerHTML = ui().icon('spin', { size: 18, strokeWidth: 2.2, style: 'animation:spin 0.9s linear infinite' });
+      host.appendChild(c);
+    }
+    return c;
+  }
+
   function activateTabInternal(key, pushHistory = true) {
     const tab = openTabs.get(key);
     if (!tab) return;
@@ -295,6 +304,8 @@
     openTabs.forEach((t, k) => {
       if (t.iframe) t.iframe.classList.toggle('active', k === key);
     });
+    const curtain = ensureFrameCurtain(document.getElementById('webFrameHost'));
+    if (curtain) curtain.classList.toggle('hidden', !!tab.loaded);
 
     syncViews();
     renderViewerBar();
@@ -365,7 +376,25 @@
       iframe.className = 'web-frame';
       iframe.src = src;
       iframe.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen');
+      const nObj = findNodeObj(nid);
+      tab = {
+        key,
+        nodeId: nid,
+        nodeName: (nObj && nObj.name) || nid,
+        mount: m,
+        iframe,
+        src,
+        loaded: false,
+        liveTitle: m.name || m.id,
+        livePath: src,
+        lastUsed: Date.now(),
+      };
       iframe.addEventListener('load', () => {
+        tab.loaded = true;
+        if (tab.key === activeTabKey) {
+          const curtain = ensureFrameCurtain(host);
+          if (curtain) curtain.classList.add('hidden');
+        }
         try {
           const loc = iframe.contentWindow.location;
           if (loc && loc.pathname) {
@@ -377,18 +406,6 @@
         } catch (e) {}
       });
       host.appendChild(iframe);
-      const nObj = findNodeObj(nid);
-      tab = {
-        key,
-        nodeId: nid,
-        nodeName: (nObj && nObj.name) || nid,
-        mount: m,
-        iframe,
-        src,
-        liveTitle: m.name || m.id,
-        livePath: src,
-        lastUsed: Date.now(),
-      };
       openTabs.set(key, tab);
     } else {
       tab.mount = m;
@@ -643,6 +660,9 @@
     const tab = openTabs.get(activeTabKey);
     if (!tab || !tab.iframe) return;
     if (cmd === 'reload') {
+      tab.loaded = false;
+      const curtain = ensureFrameCurtain(document.getElementById('webFrameHost'));
+      if (curtain) curtain.classList.remove('hidden');
       try {
         tab.iframe.contentWindow.location.reload();
         return;

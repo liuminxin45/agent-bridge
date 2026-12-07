@@ -3,24 +3,29 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta id="metaThemeColor" name="theme-color" content="#f8fafd">
+  <meta id="metaThemeColor" name="theme-color" content="#131314">
   <title>Agent Bridge UI Kit &amp; Design System</title>
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <style id="abCriticalStyle">
+    html, body { margin: 0; padding: 0; background: #131314; color: #e3e3e3; }
+  </style>
   <script>
     (function () {
       try {
         var t = localStorage.getItem('bridge_theme');
         if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) t = 'dark';
+        var m = document.getElementById('metaThemeColor');
         if (t === 'dark') {
           document.documentElement.setAttribute('data-theme', 'dark');
-          var m = document.getElementById('metaThemeColor');
           if (m) m.setAttribute('content', '#131314');
+        } else if (t === 'light') {
+          if (m) m.setAttribute('content', '#ffffff');
         }
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=5.8">
-  <link rel="stylesheet" href="/static/app/theme.css?v=5.8">
+  <link rel="stylesheet" href="/static/app/ui.css?v=5.9">
+  <link rel="stylesheet" href="/static/app/theme.css?v=5.9">
   <style>
     html, body {
       height: auto;
@@ -259,6 +264,7 @@
       <a class="web-filter-chip" href="#sec-forms">Forms</a>
       <a class="web-filter-chip" href="#sec-cards">Cards</a>
       <a class="web-filter-chip" href="#sec-lists">Lists &amp; Tray</a>
+      <a class="web-filter-chip" href="#sec-chat">Chat &amp; Chips</a>
       <a class="web-filter-chip" href="#sec-overlays">Overlays</a>
       <span id="ukActions" class="uk-row"></span>
     </nav>
@@ -460,6 +466,33 @@
         <div class="uk-row" id="ukOverlayTriggers"></div>
       </div>
     </section>
+
+    <!-- 10. Bubbleless Chat Stream, Steps Disclosure, Context Chips & Center FAB -->
+    <section id="sec-chat" class="uk-sec">
+      <div class="uk-sec-head">
+        <h2 class="uk-sec-title">10. 无气泡对话流、思考滚动器、上下文芯片与居中回到底部</h2>
+        <span class="uk-sec-desc">移除消息头部元信息；<code>ABUI.msgFooter</code> 在引用按钮右侧展示 <code>xxx ago</code>；无边框思考折叠器内置 <code>196px</code> 滚动区</span>
+      </div>
+      <div class="uk-grid-2">
+        <div class="uk-panel">
+          <div class="uk-panel-title"><span>对话消息与思考/工具披露</span><code>.msg.user / .msg.model / .steps-wrap / .msg-tools</code></div>
+          <div id="ukChatStream" style="display:flex;flex-direction:column;gap:14px"></div>
+        </div>
+        <div class="uk-panel" style="justify-content:space-between">
+          <div>
+            <div class="uk-panel-title"><span>附件式上下文引用芯片</span><code>ABUI.contextChip (quote / code / file / plan)</code></div>
+            <div id="ukChipsHost" class="att-preview" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+          </div>
+          <div style="margin-top:14px">
+            <div class="uk-panel-title"><span>居中迷你回到底部悬浮球</span><code>.scroll-bottom-btn (28px × 28px · center)</code></div>
+            <div id="ukFabDemo" style="position:relative;height:56px;border-radius:12px;background:var(--bg-surface-2);border:1px solid var(--line-subtle);display:flex;align-items:center;padding:0 12px;color:var(--ink-muted);font-size:var(--text-sm)">
+              <span>消息列表底部参考区域</span>
+              <button type="button" id="ukFabBtn" class="scroll-bottom-btn show" title="回到底部" aria-label="回到底部"></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <!-- Live Showcase Modal -->
@@ -487,7 +520,8 @@
 
   <div id="toast" class="toast"></div>
 
-  <script src="/static/app/ui.js?v=5.8"></script>
+  <script src="/static/app/ui.js?v=5.9"></script>
+  <script src="/static/app/cards.js?v=5.9"></script>
   <script>
     (function () {
       'use strict';
@@ -496,7 +530,7 @@
       function syncThemeMeta() {
         const dark = UI.theme.get() === 'dark';
         const m = document.getElementById('metaThemeColor');
-        if (m) m.setAttribute('content', dark ? '#131314' : '#f8fafd');
+        if (m) m.setAttribute('content', dark ? '#131314' : '#ffffff');
         const actions = document.getElementById('ukActions');
         if (actions) {
           actions.innerHTML =
@@ -535,9 +569,14 @@
         const tokens = [
           ['--bg-app', '主画布背景'],
           ['--bg-sidebar', '侧边栏背景'],
+          ['--bg-composer', '输入框底色'],
           ['--bg-surface', '卡片/浮层表面'],
           ['--bg-surface-2', '次级表面'],
           ['--bg-hover', '悬停高亮'],
+          ['--user-bg', '用户消息底色'],
+          ['--stop-bg', '停止按钮底色'],
+          ['--stop-fg', '停止按钮强调'],
+          ['--curtain-bg', '加载黑屏幕布'],
           ['--accent', '主题强调色'],
           ['--accent-soft', 'Tonal / Active 底色'],
           ['--ok-dot', '成功 / 运行中'],
@@ -545,7 +584,6 @@
           ['--danger-dot', '危险 / 错误'],
           ['--plan', 'Plan 规划模式'],
           ['--line', '常规描边'],
-          ['--line-strong', '强描边（hover）'],
           ['--tip-bg', 'M3 Tooltip 底色'],
         ];
         const cs = getComputedStyle(document.documentElement);
@@ -584,8 +622,8 @@
         UI.button({ label: '批准', variant: 'primary' }) +
         UI.button({ label: '暂停', variant: 'warn' }) +
         UI.button({ label: '删除', variant: 'danger' }) +
-        `<button type="button" class="send-btn" title="发送">${UI.icon('sendUp', { size: 16, strokeWidth: 2.2 })}</button>` +
-        `<button type="button" class="send-btn is-stop" title="停止">${UI.icon('stopSq', { size: 13 })}</button>`;
+        UI.sendButton({ mode: 'send', title: '发送' }) +
+        UI.sendButton({ mode: 'stop', title: '中断输出' });
 
       // Menus Showcase
       function renderMenus() {
@@ -645,9 +683,9 @@
         UI.segmented({ variant: 'ev', items: [{ label: '事件流', active: true }, { label: 'Webhook' }, { label: '协议' }] }) +
         UI.segmented({ variant: 'ws', items: [{ label: 'Git', active: true }, { label: '文件' }, { label: '产物' }] }) +
         `<div class="uk-row">` +
-        `<button type="button" class="web-filter-chip active">全部节点 <span>4</span></button>` +
-        `<button type="button" class="web-filter-chip">${UI.statusDot('ok')}<span>Home</span><span>3</span></button>` +
-        `<button type="button" class="web-filter-chip">${UI.statusDot('warn')}<span>Office</span><span>1</span></button>` +
+        `<button type="button" class="web-filter-chip active">全部节点</button>` +
+        `<button type="button" class="web-filter-chip">${UI.statusDot('ok')}<span>Home</span></button>` +
+        `<button type="button" class="web-filter-chip">${UI.statusDot('warn')}<span>Office</span></button>` +
         `</div>`;
 
       document.getElementById('ukBadges').innerHTML =
@@ -678,15 +716,27 @@
       });
 
       // Cards
-      document.getElementById('ukCardsHost').innerHTML =
-        `<div class="ab-card ab-steps-card collapsible">` +
-        `<div class="ab-card-head"><span class="dd-opt-row">${UI.icon('list', { size: 15, color: 'var(--plan)' })}<span>计划进度卡片 (.ab-steps-card)</span></span>${UI.badge({ text: '2/3 (67%)', variant: 'plan' })}</div>` +
-        UI.progressBar(67) +
-        `<div class="ab-pstep-list">` +
-        `<div class="ab-pstep completed">${UI.icon('check', { size: 14, strokeWidth: 2.4, color: 'var(--ok)' })}<span>抽离 ui.css 基础设计令牌与 4px 菜单间距</span></div>` +
-        `<div class="ab-pstep in_progress">${UI.icon('spin', { size: 14, strokeWidth: 2.2, color: 'var(--accent)', style: 'animation:spin 0.9s linear infinite' })}<span>全量迁移模块至 ABUI 组件库</span></div>` +
-        `<div class="ab-pstep pending">${UI.icon('waitCircle', { size: 14, color: 'var(--ink-faint)' })}<span>部署上线并完成无头回归验证</span></div>` +
-        `</div></div>` +
+      let ukPlanDone = 2;
+      const ukPlanTotal = 5;
+      function buildDemoPlanSteps(done) {
+        const labels = [
+          '重构停顿按钮与无气泡消息样式',
+          '迁移思考折叠器至无边框滚动容器',
+          '实现 60fps 自适应流式与平滑交接',
+          '统一 running > interrupted > unread 互斥状态',
+          '更新 UI Kit 调试台并运行无头 CDP 回归',
+        ];
+        return labels.map((step, i) => ({
+          step,
+          status: i < done ? 'completed' : (i === done ? 'in_progress' : 'pending'),
+        }));
+      }
+      const cardsHost = document.getElementById('ukCardsHost');
+      cardsHost.innerHTML =
+        `<div id="ukPlanCardWrap" style="display:flex;flex-direction:column;gap:8px">` +
+        `<div id="ukPlanSlot"></div>` +
+        `<div style="display:flex;gap:8px;align-items:center">${UI.button({ label: '推进进度动画', variant: 'tonal', icon: 'play', onclick: 'ukAdvancePlanDemo()' })}<span style="font-size:var(--text-sm);color:var(--ink-muted)">原地 DOM 协调更新 · 仅展示 done/total</span></div>` +
+        `</div>` +
         `<div class="ab-card ab-q-card">` +
         `<div class="ab-card-head"><span class="dd-opt-row">${UI.icon('help', { size: 15, color: 'var(--accent)' })}<span>提问交互卡 (.ab-q-card)</span></span></div>` +
         `<div class="ab-q-item"><div class="ab-q-label">选择菜单项悬浮视觉间距</div>` +
@@ -696,19 +746,28 @@
         `<div class="ab-card-head"><span class="dd-opt-row">${UI.icon('warn', { size: 15, color: 'var(--warn)' })}<span>连接异常恢复卡片 (.ab-err-card)</span></span><span class="ab-err-code">RPC_TIMEOUT</span></div>` +
         `<div class="ab-err-detail">与本地 Agent 服务通信超时，可一键重试或切回本机节点。</div>` +
         `<div class="ab-card-acts">${UI.iconButton({ variant: 'primary', icon: 'refresh', iconSize: 14, title: '立即重试' })}${UI.iconButton({ icon: 'home', iconSize: 14, title: '切换至本机节点' })}</div></div>` +
-        `<div class="web-card"><div class="web-card-top"><div class="web-card-ico"><span class="web-card-mono" style="display:flex;background:linear-gradient(135deg,#1a73e8,#0b57d0)">C</span></div><div class="web-card-acts">${UI.iconButton({ size: 'sm', icon: 'external', iconSize: 14, title: '新标签直连' })}${UI.iconButton({ size: 'sm', icon: 'edit', iconSize: 14, title: '编辑' })}${UI.iconButton({ size: 'sm', variant: 'danger', icon: 'close', iconSize: 14, title: '删除' })}</div></div><div class="web-card-title">ComfyUI Studio<span class="web-live-dot" title="运行中"></span></div><div class="web-card-url">127.0.0.1:8188 · 直连</div><div class="web-card-foot"><span class="web-card-node">Home</span><span class="web-card-id">/p/comfyui</span></div></div>`;
+        `<div class="web-card"><div class="web-card-top"><div class="web-card-ico"><span class="web-card-mono" style="display:flex;background:linear-gradient(135deg,#1a73e8,#0b57d0)">C</span></div><div class="web-card-acts">${UI.iconButton({ size: 'sm', icon: 'external', iconSize: 14, title: '新标签直连' })}${UI.iconButton({ size: 'sm', icon: 'edit', iconSize: 14, title: '编辑' })}${UI.iconButton({ size: 'sm', variant: 'danger', icon: 'close', iconSize: 14, title: '删除' })}</div></div><div class="web-card-title">ComfyUI Studio<span class="web-live-dot" title="运行中"></span></div><div class="web-card-url">127.0.0.1:8188 · 直连</div><div class="web-card-foot"><span class="web-card-node">Home</span></div></div>`;
+      const ukPlanCard = window.BridgeCards.renderPlanStepsCard(buildDemoPlanSteps(ukPlanDone), { live: true });
+      if (ukPlanCard) document.getElementById('ukPlanSlot').appendChild(ukPlanCard);
+      window.ukAdvancePlanDemo = function () {
+        ukPlanDone = ukPlanDone >= ukPlanTotal ? 1 : ukPlanDone + 1;
+        const card = document.querySelector('#ukPlanSlot .ab-steps-card');
+        if (card) window.BridgeCards.updatePlanStepsCard(card, buildDemoPlanSteps(ukPlanDone), { live: true });
+      };
 
       // Nav Tree, Queue & Empty/Skeleton
       document.getElementById('ukTreeHost').innerHTML =
-        `<div class="group open"><div class="group-header"><span class="group-icon">${UI.icon('folderOpen', { size: 15, strokeWidth: 1.75 })}</span><span class="group-title">agent-bridge</span></div>` +
+        `<div class="group open"><div class="group-header"><span class="group-icon">${UI.icon('folderOpen', { size: 15, strokeWidth: 1.75 })}</span><span class="group-title">agent-bridge（running &gt; unread 互斥）</span></div>` +
         `<div class="group-body">` +
-        `<div class="session-item active"><div class="s-main"><span class="s-run-dot" title="运行中"></span><span class="s-title">UI 设计系统与组件库落地</span></div><div class="s-tail"><span class="s-time">刚刚</span></div></div>` +
-        `<div class="session-item unread"><div class="s-main"><span class="s-title">修复下拉菜单悬浮间距问题</span></div><div class="s-tail"><span class="udot" title="未读"></span><span class="s-time">5分前</span></div></div>` +
-        `</div></div>`;
+        `<div class="session-item active running"><div class="s-main"><span class="s-run-dot" title="执行中（不显示未读蓝点）"></span><span class="s-title">UI 设计系统与组件库落地</span></div><div class="s-tail"><span class="s-time">刚刚</span></div></div>` +
+        `<div class="session-item"><div class="s-main"><span class="s-int-dot" title="等待确认或中断"></span><span class="s-title">待审批实施计划</span></div><div class="s-tail"><span class="s-time">3m ago</span></div></div>` +
+        `<div class="session-item unread"><div class="s-main"><span class="s-title">修复下拉菜单悬浮间距问题</span></div><div class="s-tail"><span class="udot" title="未读"></span><span class="s-time">5m ago</span></div></div>` +
+        `</div></div>` +
+        `<div class="group"><div class="group-header has-unread"><span class="group-icon">${UI.icon('folder', { size: 15, strokeWidth: 1.75 })}</span><span class="group-title">Easel（已折叠且含未读）</span><span class="udot" title="组内存在未读"></span></div></div>`;
 
       document.getElementById('ukQueueHost').innerHTML =
         `<div class="queued-tray on" style="margin:0">` +
-        `<div class="qt-head"><span class="qt-head-left">${UI.icon('clock', { size: 12, strokeWidth: 2.1 })}<span>排队中 (2)</span></span><button type="button" class="qt-icon-btn danger" title="清空排队">${UI.icon('trash', { size: 12 })}</button></div>` +
+        `<div class="qt-head"><span class="qt-head-left">${UI.icon('clock', { size: 12, strokeWidth: 2.1 })}<span>待发送队列</span></span><button type="button" class="qt-icon-btn danger" title="清空排队">${UI.icon('trash', { size: 12 })}</button></div>` +
         `<div class="qt-list">` +
         `<div class="qt-item"><span class="qt-grip" title="按住拖拽排序">${UI.icon('grip', { size: 13 })}</span><span class="qt-idx">#1</span><span class="qt-text">运行发布前全量 preflight 与无头回归</span><span class="qt-acts"><button type="button" class="qt-icon-btn steer" title="引导立即执行">${UI.icon('exec', { size: 12 })}</button><button type="button" class="qt-icon-btn" title="编辑">${UI.icon('edit', { size: 12 })}</button><button type="button" class="qt-icon-btn danger" title="移除">${UI.icon('close', { size: 12 })}</button></span></div>` +
         `<div class="qt-item"><span class="qt-grip" title="按住拖拽排序">${UI.icon('grip', { size: 13 })}</span><span class="qt-idx">#2</span><span class="qt-text">git commit 并运行 deploy.ps1 优雅部署</span><span class="qt-acts"><button type="button" class="qt-icon-btn steer" title="引导立即执行">${UI.icon('exec', { size: 12 })}</button><button type="button" class="qt-icon-btn" title="编辑">${UI.icon('edit', { size: 12 })}</button><button type="button" class="qt-icon-btn danger" title="移除">${UI.icon('close', { size: 12 })}</button></span></div>` +
@@ -737,6 +796,29 @@
         UI.button({ label: '打开 Bottom Sheet 示例', onclick: "ABUI.sheet.open('ukSheet')" }) +
         UI.button({ label: '触发 Toast 通知', onclick: "ABUI.toast('ABUI.toast() 统一轻提示示例')" }) +
         `<button type="button" class="icon-btn" title="将鼠标悬停于此处查看 Google M3 Plain Tooltip">${UI.icon('info', { size: 15 })}</button>`;
+
+      // Section 10: Bubbleless Chat, Scrollable Thought Disclosure, Context Chips & Center FAB
+      const demoStepRows = Array.from({ length: 10 }, (_, idx) =>
+        `<div class="step-row">${UI.icon('file', { size: 13 })}<span class="step-name">读取文件</span><span class="step-sum">static/app/step_${idx + 1}.js</span></div>`
+      ).join('');
+      const nowMs = Date.now();
+      document.getElementById('ukChatStream').innerHTML =
+        `<div class="msg user"><div class="bubble">请按 Antigravity 规范精简消息流并展示引用芯片</div>` +
+        UI.msgFooter({ ts: nowMs - 22 * 60000, showCopy: false, showQuote: true, onQuote: "ABUI.toast('引用用户消息至输入框附件区')" }) +
+        `</div>` +
+        `<div class="msg model">` +
+        UI.stepsDisclosure({ summary: '已执行 10 步', latest: 'static/app/step_10.js', rowsHtml: demoStepRows, open: true, onclick: "this.parentElement.classList.toggle('open')" }) +
+        `<div class="bubble"><p>AI 回复已移除背景气泡、边框与投影，并省去顶部角色时间栏；所有思考步骤收纳在 <code>196px</code> 有界滚动容器内，右侧仅保留简洁的相对时间。</p></div>` +
+        UI.msgFooter({ ts: nowMs - 5000, showCopy: true, showQuote: true, onCopy: "ABUI.toast('已复制回复全文')", onQuote: "ABUI.toast('已作为引用芯片加入输入框')" }) +
+        `</div>`;
+
+      document.getElementById('ukChipsHost').innerHTML =
+        UI.contextChip({ idx: 0, kind: 'quote', title: '引用回复', meta: 'AI 消息 · 22m ago', preview: '已完成 UI 设计系统迁移…', onRemove: "ABUI.toast('移除 Quote 芯片')" }) +
+        UI.contextChip({ idx: 1, kind: 'code', title: '代码片段', meta: 'javascript · 18 行', preview: 'updatePlanStepsCard(card, steps)', onRemove: "ABUI.toast('移除 Code 芯片')" }) +
+        UI.contextChip({ idx: 2, kind: 'file', title: 'ui.css', meta: 'static/app/ui.css', preview: 'static/app/ui.css', onRemove: "ABUI.toast('移除 File 芯片')" }) +
+        UI.contextChip({ idx: 3, kind: 'plan', title: '调整实施计划', meta: '5 个步骤', preview: '请优化进度条平滑过渡', onRemove: "ABUI.toast('移除 Plan 芯片')" });
+
+      document.getElementById('ukFabBtn').innerHTML = UI.icon('chevDown', { size: 14, strokeWidth: 2.2 });
 
       UI.tooltip.init();
     })();
