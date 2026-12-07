@@ -1412,8 +1412,6 @@ _restart_state = {
     "requested_ms": 0,
     "reason": "",
     "force": False,
-    "allow_timeout_force": True,
-    "timeout_s": 1800,
     "grace_s": 2.0,
     "waiting_turns": [],
 }
@@ -1836,8 +1834,6 @@ def _drain_and_restart_worker():
             if not _restart_state["pending"]:
                 return
             force = bool(_restart_state["force"])
-            allow_timeout_force = bool(_restart_state.get("allow_timeout_force", True))
-            timeout_s = max(5, int(_restart_state["timeout_s"] or 1800))
             grace_s = max(0.2, float(_restart_state.get("grace_s", 2.0)))
             req_ms = int(_restart_state["requested_ms"] or 0)
             reason = str(_restart_state.get("reason") or "api")
@@ -1857,12 +1853,19 @@ def _drain_and_restart_worker():
                 ready = True
         else:
             idle_since = None
-            if allow_timeout_force and elapsed_s >= timeout_s:
-                ready = True
 
         if not ready:
             time.sleep(0.35)
             continue
+
+        if not force:
+            turns = _active_bridge_turns()
+            if turns:
+                with _restart_lock:
+                    _restart_state["waiting_turns"] = turns
+                idle_since = None
+                time.sleep(0.35)
+                continue
 
         with _restart_lock:
             if _restart_state["restarting"]:
@@ -1888,7 +1891,7 @@ def _drain_and_restart_worker():
         os._exit(0)
 
 
-def _schedule_bridge_restart(reason="deploy", force=False, timeout_s=1800, grace_s=2.0, allow_timeout_force=True):
+def _schedule_bridge_restart(reason="deploy", force=False, grace_s=2.0, **_ignored):
     turns = _active_bridge_turns()
     with _restart_lock:
         already = bool(_restart_state["pending"])
@@ -1896,8 +1899,6 @@ def _schedule_bridge_restart(reason="deploy", force=False, timeout_s=1800, grace
         _restart_state["requested_ms"] = _restart_state["requested_ms"] or int(time.time() * 1000)
         _restart_state["reason"] = str(reason or "deploy")
         _restart_state["force"] = bool(force) or bool(_restart_state["force"])
-        _restart_state["allow_timeout_force"] = bool(_restart_state.get("allow_timeout_force", True)) and bool(allow_timeout_force)
-        _restart_state["timeout_s"] = max(5, int(timeout_s or 1800))
         _restart_state["grace_s"] = max(0.2, float(grace_s if grace_s is not None else 2.0))
         _restart_state["waiting_turns"] = turns
         start_thread = not already
@@ -10296,7 +10297,6 @@ class Handler(BaseHTTPRequestHandler):
                 res = _schedule_bridge_restart(
                     reason=data.get("reason") or "deploy",
                     force=bool(data.get("force")),
-                    timeout_s=int(data.get("timeout_s") or 1800),
                     grace_s=float(data.get("grace_s") if data.get("grace_s") is not None else 2.0),
                 )
                 self._json(res)

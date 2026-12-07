@@ -4,7 +4,6 @@ import copy
 import datetime as dt
 import glob
 import hashlib
-import inspect
 import json
 import os
 import re
@@ -470,20 +469,7 @@ class UpdateManager:
     def current_version(self):
         return get_local_version(self.root_dir)
 
-    def _call_schedule_restart(self, *, reason, force=False, grace_s=0.5, allow_timeout_force=False):
-        try:
-            sig = inspect.signature(self._schedule_restart_fn)
-            if "allow_timeout_force" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
-                return self._schedule_restart_fn(
-                    reason=reason,
-                    force=bool(force),
-                    grace_s=grace_s,
-                    allow_timeout_force=bool(allow_timeout_force),
-                )
-        except Exception:
-            pass
+    def _call_schedule_restart(self, *, reason, force=False, grace_s=0.5):
         return self._schedule_restart_fn(reason=reason, force=bool(force), grace_s=grace_s)
 
     def _load_config(self):
@@ -1227,7 +1213,6 @@ class UpdateManager:
                         reason=reason,
                         force=bool(force_restart),
                         grace_s=0.4,
-                        allow_timeout_force=bool(force_restart),
                     )
                     return
 
