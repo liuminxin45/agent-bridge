@@ -192,7 +192,7 @@ def _sse_buf():
 
 
 def _turn_q():
-    return get_turn_queue()
+    return get_turn_queue(HERE)
 
 
 _ext_queue_lock = threading.Lock()
@@ -1643,12 +1643,18 @@ def session_recover(agent, sid, action, prompt=""):
 
     send_text = str(prompt or "").strip()
     if act == "continue" and not send_text:
+        p_steps = info.get("partialPlanSteps") or []
+        plan_hint = ""
+        if isinstance(p_steps, list) and p_steps:
+            done_n = sum(1 for x in p_steps if isinstance(x, dict) and x.get("status") == "completed")
+            active_step = next((str(x.get("step") or "") for x in p_steps if isinstance(x, dict) and x.get("status") == "in_progress"), "")
+            plan_hint = f"（原计划已完成 {done_n}/{len(p_steps)} 步" + (f"，当前步骤：「{active_step}」" if active_step else "") + "）"
         partial = str(info.get("partialText") or "").strip()
         if partial:
             tail = partial[-180:].replace("\n", " ")
-            send_text = f"上一轮回复因服务重启/连接中断停在：「{tail}」。请检查上下文与工作区现状，从断点继续完成剩余工作。"
+            send_text = f"上一轮回复因服务重启/连接中断停在：「{tail}」{plan_hint}。请检查上下文与工作区现状，不要重复已完成步骤，从断点继续完成剩余工作。"
         else:
-            send_text = "上一轮执行因连接或服务中断未完成，请检查上下文与当前状态并继续完成。"
+            send_text = f"上一轮执行因连接或服务中断未完成{plan_hint}，请检查上下文与当前状态，不要重复已完成步骤并继续完成。"
     elif act == "retry" and not send_text:
         msgs = []
         if agent == "agy":
@@ -1675,7 +1681,6 @@ def session_recover(agent, sid, action, prompt=""):
     ok = bool(res.get("ok", True))
     if ok:
         _turn_clear_interrupted(agent, sid)
-        _wal.clear(agent, sid)
     return {"ok": ok, "id": res.get("id", sid), "action": act, "error": res.get("error", ""), "result": res}
 
 
@@ -1977,15 +1982,29 @@ def _draft_list(agent):
     return items
 
 
+def _put_sse_queue_ring(q, ev_with_id):
+    """Push an SSE event into a subscriber queue, evicting oldest on slow-client overflow."""
+    try:
+        q.put_nowait(ev_with_id)
+    except queue.Full:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            q.put_nowait(ev_with_id)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def _agy_stream_emit(cid, ev):
     _, ev_with_id = _sse_buf().record(f"agy:{cid}", ev)
     with _agy_stream_lock:
         subs = list(_agy_stream_subs.get(cid) or ())
     for q in subs:
-        try:
-            q.put_nowait(ev_with_id)
-        except Exception:
-            pass
+        _put_sse_queue_ring(q, ev_with_id)
 
 
 def _agy_extract_update_text(upd):
@@ -2562,6 +2581,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
     msg_q = state["msg_q"]
     stderr_lines = state["stderr_lines"]
     turn_started_ms = int(time.time() * 1000)
+    leg_started_ms = turn_started_ms
     last_activity_ts = time.monotonic()
     auto_resume_count = 0
     cancel_deadline = 0.0
@@ -2585,6 +2605,98 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
             merged["planReview"] = st_cur["planReview"]
         return merged
 
+    def _fail_turn_interrupted(reason_msg):
+        if cur_done_ev.is_set():
+            return
+        w_snap = _snapshot_live_wal()
+        _turn_mark_interrupted("agy", cid, reason_msg, wal_rec=w_snap, started_ms=turn_started_ms)
+        cur_res.update({"ok": False, "error": reason_msg, "interrupted": True})
+        _agy_stream_emit(cid, {
+            "type": "error",
+            "interrupted": True,
+            "error": reason_msg,
+            "err": err_response(RuntimeError(reason_msg), agent="agy")["err"],
+        })
+        _emit_bus_event("session.turn.failed", subject=f"agy:{cid}", agent="agy", sessionId=cid, error=reason_msg)
+        cur_done_ev.set()
+
+    def _try_auto_resume(err_detail, need_respawn=False):
+        nonlocal proc, stdin_lock, msg_q, stderr_lines, cur_prompt_id, auto_resume_count, last_activity_ts, leg_started_ms
+        if auto_resume_count >= 2 or state.get("cancel_sent") or _restart_state.get("restarting"):
+            return False, err_detail
+        auto_resume_count += 1
+        now_ms = int(time.time() * 1000)
+        retry_step = {
+            "kind": "error",
+            "name": f"上游接口/进程瞬态中断，自动续接 ({auto_resume_count}/2)",
+            "summary": str(err_detail or "")[:140],
+            "ts": now_ms,
+        }
+        with _agy_stream_lock:
+            st_r = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "seq": 0})
+            st_r["steps"].append(retry_step)
+            st_r["steps"] = st_r["steps"][-40:]
+            st_r["ts"] = now_ms
+            st_r["seq"] = int(st_r.get("seq") or 0) + 1
+            snap_txt, snap_st, snap_ps, snap_pr = st_r["text"], list(st_r["steps"]), list(st_r.get("planSteps") or []), st_r.get("planReview")
+        _wal.update("agy", cid, text=snap_txt, steps=snap_st, plan_steps=snap_ps, plan_review=snap_pr)
+        _agy_stream_emit(cid, {"type": "step", "step": retry_step, "ts": now_ms})
+        try:
+            audit("agy_acp_auto_resume", id=cid, attempt=auto_resume_count, respawn=bool(need_respawn), reason=str(err_detail)[:200])
+        except Exception:
+            pass
+        wait_end = time.monotonic() + (1.2 * auto_resume_count)
+        while time.monotonic() < wait_end:
+            if state.get("cancel_sent") or _restart_state.get("restarting"):
+                return False, err_detail
+            time.sleep(0.2)
+        if state.get("cancel_sent") or _restart_state.get("restarting"):
+            return False, err_detail
+        if need_respawn or (proc and proc.poll() is not None):
+            agy_exe_path = state.get("agy_exe") or resolve_agy_cli()
+            if not agy_exe_path:
+                return False, err_detail
+            _agy_acp_close_proc(proc, stdin_lock)
+            try:
+                new_proc, new_stdin_lock, new_msg_q, new_stderr, new_next_id, _ = _agy_acp_open_session(
+                    agy_exe_path,
+                    state["app_data_dir"],
+                    cid,
+                    state.get("cwd") or HOME,
+                    timeout=25,
+                    mode=state.get("mode", ""),
+                    prefs=state.get("prefs"),
+                    create_new=False,
+                )
+            except Exception as re_err:
+                return False, f"{err_detail} (重连 ACP 失败: {re_err})"
+            with _agy_turns_lock:
+                proc, stdin_lock, msg_q, stderr_lines = new_proc, new_stdin_lock, new_msg_q, new_stderr
+                state["proc"] = new_proc
+                state["stdin_lock"] = new_stdin_lock
+                state["msg_q"] = new_msg_q
+                state["stderr_lines"] = new_stderr
+                state["next_id"] = new_next_id
+        leg_started_ms = int(time.time() * 1000)
+        resume_text = (
+            f"{AGY_AUTO_RESUME_MARKER}\n"
+            f"系统检测到上一步模型生成因上游接口/进程瞬态错误中断（{str(err_detail)[:120]}），"
+            f"此前已执行的工具调用与结果均已保存在会话上下文中。请勿重复已完成的操作，"
+            f"直接紧接上一步工具结果继续执行剩余任务并输出完整回复。"
+        )
+        cur_prompt_id = state["next_id"]
+        state["next_id"] += 1
+        try:
+            _agy_acp_send_json(
+                proc, stdin_lock,
+                {"jsonrpc": "2.0", "id": cur_prompt_id, "method": "session/prompt",
+                 "params": {"sessionId": cid, "prompt": [{"type": "text", "text": resume_text}]}},
+            )
+            last_activity_ts = time.monotonic()
+            return True, ""
+        except Exception as send_err:
+            return False, f"{err_detail} (自动续接发送失败: {send_err})"
+
     _emit_bus_event("session.turn.started", subject=f"agy:{cid}", agent="agy", sessionId=cid, mode=state.get("mode", "default"))
     try:
         while True:
@@ -2601,29 +2713,47 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                             _agy_stream_emit(cid, {"type": "done", "interrupted": True})
                         break
                 if proc.poll() is not None and msg_q.empty():
-                    if not cur_done_ev.is_set():
+                    if not cur_done_ev.is_set() and not state.get("cancel_sent"):
+                        tail_chk = _agy_inspect_turn_tail(cid)
+                        if tail_chk["complete"] and tail_chk["last_type"] != "EMPTY" and tail_chk["last_ts"] >= turn_started_ms - 2000:
+                            cur_res.update({"ok": True, "transport": "agy-acp", "result": {}})
+                            _wal.clear("agy", cid)
+                            _agy_stream_emit(cid, {"type": "done", "result": {}})
+                            _emit_bus_event("session.turn.completed", subject=f"agy:{cid}", agent="agy", sessionId=cid,
+                                            durationMs=int(time.time() * 1000) - turn_started_ms)
+                            cur_done_ev.set()
+                            break
                         tail = " | ".join(stderr_lines)
-                        err = f"ACP 进程意外退出 (code={proc.returncode}): {tail or '无输出'}"
-                        cur_res.update({"ok": False, "error": err})
-                        _agy_stream_emit(cid, {"type": "error", "error": err, "err": err_response(RuntimeError(err), agent="agy")["err"]})
-                        _emit_bus_event("session.turn.failed", subject=f"agy:{cid}", agent="agy", sessionId=cid, error=err)
+                        acp_err = _agy_recent_acp_error(stderr_lines, since_ms=leg_started_ms)
+                        err_base = acp_err or f"ACP 进程意外退出 (code={proc.returncode}): {tail or '无输出'}"
+                        resumed, new_err = _try_auto_resume(err_base, need_respawn=True)
+                        if resumed:
+                            continue
+                        _fail_turn_interrupted(new_err or err_base)
                     break
                 if (now_mono - last_activity_ts) >= idle_limit and proc.poll() is None:
-                    if not cur_done_ev.is_set():
-                        err = "ACP 长时间无响应，已自动中止以便恢复"
-                        cur_res.update({"ok": False, "error": err})
-                        _agy_stream_emit(cid, {"type": "error", "error": err, "err": err_response(RuntimeError(err), agent="agy")["err"]})
-                        _emit_bus_event("session.turn.failed", subject=f"agy:{cid}", agent="agy", sessionId=cid, error=err)
+                    _fail_turn_interrupted("ACP 长时间无响应，已自动中止以便恢复")
                     break
                 continue
             last_activity_ts = time.monotonic()
             if line is None:
-                if not cur_done_ev.is_set():
+                if not cur_done_ev.is_set() and not state.get("cancel_sent"):
+                    tail_chk = _agy_inspect_turn_tail(cid)
+                    if tail_chk["complete"] and tail_chk["last_type"] != "EMPTY" and tail_chk["last_ts"] >= turn_started_ms - 2000:
+                        cur_res.update({"ok": True, "transport": "agy-acp", "result": {}})
+                        _wal.clear("agy", cid)
+                        _agy_stream_emit(cid, {"type": "done", "result": {}})
+                        _emit_bus_event("session.turn.completed", subject=f"agy:{cid}", agent="agy", sessionId=cid,
+                                        durationMs=int(time.time() * 1000) - turn_started_ms)
+                        cur_done_ev.set()
+                        break
                     tail = " | ".join(stderr_lines)
-                    err = f"ACP 连接已关闭: {tail or '无输出'}"
-                    cur_res.update({"ok": False, "error": err})
-                    _agy_stream_emit(cid, {"type": "error", "error": err, "err": err_response(RuntimeError(err), agent="agy")["err"]})
-                    _emit_bus_event("session.turn.failed", subject=f"agy:{cid}", agent="agy", sessionId=cid, error=err)
+                    acp_err = _agy_recent_acp_error(stderr_lines, since_ms=leg_started_ms)
+                    err_base = acp_err or f"ACP 连接已关闭: {tail or '无输出'}"
+                    resumed, new_err = _try_auto_resume(err_base, need_respawn=True)
+                    if resumed:
+                        continue
+                    _fail_turn_interrupted(new_err or err_base)
                 break
             try:
                 o = json.loads(line)
@@ -2646,11 +2776,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                         cur_res.update({"ok": True, "transport": "agy-acp", "interrupted": True})
                         _wal.clear("agy", cid)
                     else:
-                        w_snap = _snapshot_live_wal()
-                        _turn_mark_interrupted("agy", cid, err, wal_rec=w_snap, started_ms=turn_started_ms)
-                        cur_res.update({"ok": False, "error": err, "interrupted": True})
-                        _agy_stream_emit(cid, {"type": "error", "interrupted": True, "error": err, "err": err_response(RuntimeError(err), agent="agy")["err"]})
-                        _emit_bus_event("session.turn.failed", subject=f"agy:{cid}", agent="agy", sessionId=cid, error=err)
+                        _fail_turn_interrupted(err)
                 else:
                     premature = False
                     err_detail = ""
@@ -2669,64 +2795,17 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                             has_final_live_text = bool((st_now.get("text") or "").strip() and not st_now.get("msg_boundary"))
                             tail_chk = _agy_inspect_turn_tail(cid)
                         if not (tail_chk["complete"] or has_final_live_text or has_pending_review or has_pending_ix):
-                            acp_err = _agy_recent_acp_error(stderr_lines, since_ms=turn_started_ms)
+                            acp_err = _agy_recent_acp_error(stderr_lines, since_ms=leg_started_ms)
                             err_detail = acp_err or f"模型流在工具步骤 ({tail_chk['last_type']}) 后意外中止"
-                            if auto_resume_count < 2 and proc.poll() is None and not state.get("cancel_sent"):
-                                auto_resume_count += 1
-                                now_ms = int(time.time() * 1000)
-                                retry_step = {
-                                    "kind": "error",
-                                    "name": f"上游接口瞬态中断，自动续接 ({auto_resume_count}/2)",
-                                    "summary": err_detail[:140],
-                                    "ts": now_ms,
-                                }
-                                with _agy_stream_lock:
-                                    st_r = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "seq": 0})
-                                    st_r["steps"].append(retry_step)
-                                    st_r["steps"] = st_r["steps"][-40:]
-                                    st_r["ts"] = now_ms
-                                    st_r["seq"] = int(st_r.get("seq") or 0) + 1
-                                    snap_txt, snap_st, snap_ps, snap_pr = st_r["text"], list(st_r["steps"]), list(st_r.get("planSteps") or []), st_r.get("planReview")
-                                _wal.update("agy", cid, text=snap_txt, steps=snap_st, plan_steps=snap_ps, plan_review=snap_pr)
-                                _agy_stream_emit(cid, {"type": "step", "step": retry_step, "ts": now_ms})
-                                try:
-                                    audit("agy_acp_auto_resume", id=cid, attempt=auto_resume_count, reason=err_detail[:200])
-                                except Exception:
-                                    pass
-                                wait_end = time.monotonic() + (1.2 * auto_resume_count)
-                                while time.monotonic() < wait_end:
-                                    if state.get("cancel_sent") or proc.poll() is not None:
-                                        break
-                                    time.sleep(0.2)
-                                if not state.get("cancel_sent") and proc.poll() is None:
-                                    resume_text = (
-                                        f"{AGY_AUTO_RESUME_MARKER}\n"
-                                        f"系统检测到上一步模型生成因上游接口瞬态错误中断（{err_detail[:120]}），"
-                                        f"此前已执行的工具调用与结果均已保存在会话上下文中。请勿重复已完成的操作，"
-                                        f"直接紧接上一步工具结果继续执行剩余任务并输出完整回复。"
-                                    )
-                                    cur_prompt_id = state["next_id"]
-                                    state["next_id"] += 1
-                                    try:
-                                        _agy_acp_send_json(
-                                            proc, stdin_lock,
-                                            {"jsonrpc": "2.0", "id": cur_prompt_id, "method": "session/prompt",
-                                             "params": {"sessionId": cid, "prompt": [{"type": "text", "text": resume_text}]}},
-                                        )
-                                        last_activity_ts = time.monotonic()
-                                        continue
-                                    except Exception as send_err:
-                                        err_detail = f"{err_detail} (自动续接发送失败: {send_err})"
+                            resumed, new_err = _try_auto_resume(err_detail, need_respawn=(proc.poll() is not None))
+                            if resumed:
+                                continue
+                            err_detail = new_err or err_detail
                             premature = True
 
                     if premature and not state.get("cancel_sent"):
-                        w_snap = _snapshot_live_wal()
                         reason = f"模型执行中途异常中断（{err_detail[:160]}），已保留当前进度"
-                        _turn_mark_interrupted("agy", cid, reason, wal_rec=w_snap, started_ms=turn_started_ms)
-                        cur_res.update({"ok": False, "error": reason, "interrupted": True})
-                        _agy_stream_emit(cid, {"type": "error", "interrupted": True, "error": reason, "err": err_response(RuntimeError(reason), agent="agy")["err"]})
-                        _emit_bus_event("session.turn.failed", subject=f"agy:{cid}", agent="agy", sessionId=cid, error=reason)
-                        cur_done_ev.set()
+                        _fail_turn_interrupted(reason)
                         with _agy_turns_lock:
                             if _agy_active_turns.get(cid) is state:
                                 _agy_active_turns.pop(cid, None)
@@ -2763,6 +2842,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                 _emit_queue_state("agy", cid, "queue_updated")
                 _emit_queue_state("agy", cid, "queued_dispatched", item=_turn_q().to_public(next_raw))
                 turn_started_ms = int(time.time() * 1000)
+                leg_started_ms = turn_started_ms
                 auto_resume_count = 0
                 with _agy_stream_lock:
                     _agy_live_state[cid] = {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": turn_started_ms, "turnTs": turn_started_ms, "seq": 0}
@@ -2777,10 +2857,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                          "params": {"sessionId": cid, "prompt": next_blocks}},
                     )
                 except Exception as e:
-                    cur_res.update({"ok": False, "error": f"发送排队消息失败: {e}"})
-                    _agy_stream_emit(cid, {"type": "error", "error": cur_res["error"]})
-                    _emit_bus_event("session.turn.failed", subject=f"agy:{cid}", agent="agy", sessionId=cid, error=cur_res["error"])
-                    cur_done_ev.set()
+                    _fail_turn_interrupted(f"发送排队消息失败: {e}")
                     break
     finally:
         with _agy_turns_lock:
@@ -2794,11 +2871,10 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
         _turn_mark_done("agy", cid)
         accepted_ev.set()
         if not cur_done_ev.is_set() or (not cur_res.get("ok", True) and not state.get("cancel_sent")):
-            if not cur_res.get("interrupted"):
-                if final_live_snap and (final_live_snap.get("text") or final_live_snap.get("steps") or final_live_snap.get("planSteps")) and not state.get("cancel_sent"):
-                    _turn_mark_interrupted("agy", cid, cur_res.get("error") or "ACP 会话提前结束，已保留已输出片段", wal_rec=final_live_snap, started_ms=turn_started_ms)
-                else:
-                    _wal.clear("agy", cid)
+            if not cur_res.get("interrupted") and not state.get("cancel_sent"):
+                _turn_mark_interrupted("agy", cid, cur_res.get("error") or "ACP 会话提前结束，已保留当前现场", wal_rec=final_live_snap, started_ms=turn_started_ms)
+            elif not cur_res.get("interrupted"):
+                _wal.clear("agy", cid)
         else:
             _wal.clear("agy", cid)
         if not cur_done_ev.is_set():
@@ -2848,7 +2924,7 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
     queued_list_snap = None
     steer_interrupted = False
 
-    def _start_acp_prompt(target_cid, app_dir, proc, stdin_lock, msg_q, stderr_lines, next_id, mode=""):
+    def _start_acp_prompt(target_cid, app_dir, proc, stdin_lock, msg_q, stderr_lines, next_id, mode="", cwd="", prefs=None):
         prompt_id = next_id
         state = {
             "proc": proc,
@@ -2856,6 +2932,9 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
             "msg_q": msg_q,
             "stderr_lines": stderr_lines,
             "app_data_dir": app_dir,
+            "agy_exe": agy_exe,
+            "cwd": cwd or HOME,
+            "prefs": dict(prefs or {}),
             "mode": mode,
             "next_id": next_id + 1,
             "waiters": {},
@@ -2925,7 +3004,7 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
             cid = real_cid
             _emit_bus_event("session.created", subject=f"agy:{cid}", agent="agy", sessionId=cid, cwd=cwd)
             state, first_done_ev, first_res, accepted_ev, driver = _start_acp_prompt(
-                cid, app_dir, proc, stdin_lock, msg_q, stderr_lines, next_id, mode=prefs.get("mode", ""),
+                cid, app_dir, proc, stdin_lock, msg_q, stderr_lines, next_id, mode=prefs.get("mode", ""), cwd=cwd, prefs=prefs,
             )
         else:
             cid = _draft_resolve_id(cid)
@@ -3005,7 +3084,7 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
                 if last_open_err is not None:
                     raise last_open_err
                 state, first_done_ev, first_res, accepted_ev, driver = _start_acp_prompt(
-                    cid, app_dir, proc, stdin_lock, msg_q, stderr_lines, next_id, mode=prefs.get("mode", ""),
+                    cid, app_dir, proc, stdin_lock, msg_q, stderr_lines, next_id, mode=prefs.get("mode", ""), cwd=cwd, prefs=prefs,
                 )
 
     if att_metas and queued_pub_item is None:
@@ -4326,26 +4405,62 @@ def read_transcript_bundle(cid, limit=100, full=False):
         full_fp = None
         full_line_no = -1
         full_disabled = not os.path.exists(full_p)
+        full_ring = deque(maxlen=24)
 
-        def _read_full_line_obj(target_idx, expected_created_at=""):
+        def _full_matches(fo, expected_created_at="", expected_step_idx=None):
+            if not isinstance(fo, dict):
+                return False
+            if expected_step_idx is not None and fo.get("step_index") is not None:
+                if int(fo.get("step_index")) != int(expected_step_idx):
+                    return False
+                if expected_created_at and fo.get("created_at") and fo.get("created_at") != expected_created_at:
+                    return False
+                return True
+            if expected_created_at:
+                return fo.get("created_at") == expected_created_at
+            return True
+
+        def _read_full_line_obj(target_idx, expected_created_at="", expected_step_idx=None):
             nonlocal full_fp, full_line_no, full_disabled
-            if full_disabled or target_idx < full_line_no:
+            for r_idx, r_fo in reversed(full_ring):
+                if _full_matches(r_fo, expected_created_at, expected_step_idx):
+                    return r_fo
+            if full_disabled:
                 return None
             try:
                 if full_fp is None:
                     full_fp = open(full_p, "r", encoding="utf-8", errors="replace")
-                line_str = None
                 while full_line_no < target_idx:
                     line_str = full_fp.readline()
                     if not line_str:
                         full_disabled = True
                         return None
                     full_line_no += 1
-                if not line_str:
-                    return None
-                fo = json.loads(line_str)
-                if isinstance(fo, dict) and (not expected_created_at or fo.get("created_at") == expected_created_at):
-                    return fo
+                    try:
+                        parsed_fo = json.loads(line_str)
+                        if isinstance(parsed_fo, dict):
+                            full_ring.append((full_line_no, parsed_fo))
+                    except Exception:
+                        parsed_fo = None
+                if full_ring and full_ring[-1][0] == target_idx and _full_matches(full_ring[-1][1], expected_created_at, expected_step_idx):
+                    return full_ring[-1][1]
+                # If shifted (e.g. extra system/meta lines in transcript_full), scan forward up to 32 lines by step_index
+                lookahead = 0
+                while lookahead < 32:
+                    lookahead += 1
+                    line_str = full_fp.readline()
+                    if not line_str:
+                        full_disabled = True
+                        break
+                    full_line_no += 1
+                    try:
+                        parsed_fo = json.loads(line_str)
+                    except Exception:
+                        parsed_fo = None
+                    if isinstance(parsed_fo, dict):
+                        full_ring.append((full_line_no, parsed_fo))
+                        if _full_matches(parsed_fo, expected_created_at, expected_step_idx):
+                            return parsed_fo
             except Exception:
                 return None
             return None
@@ -4390,7 +4505,7 @@ def read_transcript_bundle(cid, limit=100, full=False):
                             and not full_disabled
                             and any(isinstance(x, dict) and str(x.get("name") or "").lower() in _PLAN_KEY_TOOLS for x in tool_calls_list)
                         ):
-                            fo = _read_full_line_obj(idx_line, o.get("created_at") or "")
+                            fo = _read_full_line_obj(idx_line, o.get("created_at") or "", o.get("step_index"))
                             if fo and isinstance(fo.get("tool_calls"), list):
                                 tool_calls_list = fo["tool_calls"]
                         for tc in tool_calls_list:
@@ -5116,10 +5231,7 @@ def _codex_stream_emit(tid, ev):
     with _codex_stream_lock:
         subs = list(_codex_stream_subs.get(tid) or ())
     for q in subs:
-        try:
-            q.put_nowait(ev_with_id)
-        except Exception:
-            pass
+        _put_sse_queue_ring(q, ev_with_id)
 
 
 class _CodexDesktopLocked(RuntimeError):
@@ -5393,8 +5505,33 @@ def _codex_drive_turn(tid, state):
     stdin_lock = state["stdin_lock"]
     msg_q = state["msg_q"]
     turn_started_ms = int(time.time() * 1000)
+    last_activity_ts = time.monotonic()
+    try:
+        idle_limit = max(60.0, float(os.environ.get("CODEX_IDLE_TIMEOUT_S", "600") or 600))
+    except Exception:
+        idle_limit = 600.0
     turn_completed_clean = False
+    interrupted_recorded = False
     turn_error_msg = ""
+
+    def _snapshot_codex_wal():
+        w = _wal.read("codex", tid) or {}
+        with _codex_turns_lock:
+            ls_steps = list(_codex_live_steps.get(tid) or ())
+        with _codex_stream_lock:
+            st_cur = dict(_codex_live_state.get(tid) or {})
+        merged = dict(w) if isinstance(w, dict) else {}
+        if st_cur.get("text") and len(str(st_cur.get("text") or "")) >= len(str(merged.get("text") or "")):
+            merged["text"] = str(st_cur["text"])
+        eff_steps = st_cur.get("steps") or ls_steps
+        if eff_steps:
+            merged["steps"] = list(eff_steps)
+        if st_cur.get("planSteps"):
+            merged["planSteps"] = list(st_cur["planSteps"])
+        if st_cur.get("planReview"):
+            merged["planReview"] = st_cur["planReview"]
+        return merged
+
     _emit_bus_event("session.turn.started", subject=f"codex:{tid}", agent="codex", sessionId=tid, turnId=state.get("turn_id", ""))
     try:
         while True:
@@ -5403,7 +5540,18 @@ def _codex_drive_turn(tid, state):
             except queue.Empty:
                 if proc.poll() is not None and msg_q.empty():
                     break
+                if (time.monotonic() - last_activity_ts) >= idle_limit and proc.poll() is None:
+                    turn_error_msg = "Codex 长时间无响应，已自动中止以便恢复"
+                    _codex_stream_emit(tid, {
+                        "type": "error",
+                        "interrupted": True,
+                        "error": turn_error_msg,
+                        "err": err_response(RuntimeError(turn_error_msg), agent="codex")["err"],
+                    })
+                    _emit_bus_event("session.turn.failed", subject=f"codex:{tid}", agent="codex", sessionId=tid, error=turn_error_msg)
+                    break
                 continue
+            last_activity_ts = time.monotonic()
             if line is None:
                 break
             try:
@@ -5492,7 +5640,15 @@ def _codex_drive_turn(tid, state):
                 if is_err:
                     err_info = params.get("error") or (params.get("turn") or {}).get("error") or {}
                     turn_error_msg = str(err_info.get("message") if isinstance(err_info, dict) else err_info or "Codex turn failed")[:300]
-                    _codex_stream_emit(tid, {"type": "error", "error": turn_error_msg, "err": err_response(RuntimeError(turn_error_msg), agent="codex")["err"]})
+                    if not state.get("cancel_sent"):
+                        _turn_mark_interrupted("codex", tid, turn_error_msg, wal_rec=_snapshot_codex_wal(), started_ms=turn_started_ms)
+                        interrupted_recorded = True
+                    _codex_stream_emit(tid, {
+                        "type": "error",
+                        "interrupted": not state.get("cancel_sent"),
+                        "error": turn_error_msg,
+                        "err": err_response(RuntimeError(turn_error_msg), agent="codex")["err"],
+                    })
                     _emit_bus_event("session.turn.failed", subject=f"codex:{tid}", agent="codex", sessionId=tid, error=turn_error_msg)
                 else:
                     turn_completed_clean = True
@@ -5523,8 +5679,10 @@ def _codex_drive_turn(tid, state):
                 _emit_queue_state("codex", tid, "queue_updated")
                 _emit_queue_state("codex", tid, "queued_dispatched", item=_turn_q().to_public(next_raw))
                 turn_completed_clean = False
+                interrupted_recorded = False
                 turn_error_msg = ""
                 turn_started_ms = int(time.time() * 1000)
+                last_activity_ts = time.monotonic()
                 with _codex_stream_lock:
                     _codex_live_state[tid] = {"text": "", "steps": [], "planSteps": [], "planText": "", "planReview": None, "ts": turn_started_ms, "turnTs": turn_started_ms, "seq": 0}
                 _wal.clear("codex", tid)
@@ -5553,6 +5711,7 @@ def _codex_drive_turn(tid, state):
                 except Exception:
                     break
     finally:
+        final_codex_snap = _snapshot_codex_wal()
         with _codex_turns_lock:
             if _codex_active_turns.get(tid) is state:
                 _codex_active_turns.pop(tid, None)
@@ -5563,11 +5722,8 @@ def _codex_drive_turn(tid, state):
         _ix_mgr().expire_session("codex", tid)
         _turn_mark_done("codex", tid)
         if not turn_completed_clean and not state.get("cancel_sent"):
-            wal_rec = _wal.read("codex", tid)
-            if wal_rec and (wal_rec.get("text") or wal_rec.get("steps")):
-                _turn_mark_interrupted("codex", tid, turn_error_msg or "Codex 进程提前结束，已保留已输出片段", wal_rec=wal_rec, started_ms=turn_started_ms)
-            else:
-                _wal.clear("codex", tid)
+            if not interrupted_recorded:
+                _turn_mark_interrupted("codex", tid, turn_error_msg or "Codex 进程提前结束，已保留执行进度", wal_rec=final_codex_snap, started_ms=turn_started_ms)
         else:
             _wal.clear("codex", tid)
         _COLLECT_CACHE["ts"] = 0
@@ -7055,8 +7211,11 @@ def _append_jsonl(path, rec, max_bytes=2_000_000):
                 os.replace(path, path + ".1")
         except OSError:
             pass
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
 
 
 def audit(event, **kw):
@@ -7922,6 +8081,15 @@ class Handler(BaseHTTPRequestHandler):
             if can_resume:
                 for mev in missed:
                     _write_ev(mev)
+                    if mev.get("type") in ("done", "error"):
+                        return
+                if not missed and not is_running_fn(sid):
+                    inter = _turn_interrupted_info(agent, sid)
+                    if inter and (int(time.time() * 1000) - int(inter.get("interrupted_ms") or 0)) < 30000:
+                        _write_ev({"type": "error", "interrupted": True, "error": inter.get("reason") or "执行已中断"})
+                    else:
+                        _write_ev({"type": "idle"})
+                    return
             elif agent == "agy" and (not is_running_fn(sid)) and _agy_is_externally_running(sid):
                 # 桌面端正在运行：通过 SSE 低延迟 tail transcript.jsonl 推送实时思考/步骤与计划进度
                 last_stat_sig = None
@@ -8008,7 +8176,22 @@ class Handler(BaseHTTPRequestHandler):
                     if _restart_state.get("restarting"):
                         break
                     if not is_running_fn(sid):
-                        _write_ev({"type": "done"})
+                        saw_terminal = False
+                        while True:
+                            try:
+                                ev2 = q.get_nowait()
+                                _write_ev(ev2)
+                                if ev2.get("type") in ("done", "error"):
+                                    saw_terminal = True
+                                    break
+                            except queue.Empty:
+                                break
+                        if not saw_terminal:
+                            inter = _turn_interrupted_info(agent, sid)
+                            if inter and (int(time.time() * 1000) - int(inter.get("interrupted_ms") or 0)) < 30000:
+                                _write_ev({"type": "error", "interrupted": True, "error": inter.get("reason") or "执行已中断"})
+                            else:
+                                _write_ev({"type": "done"})
                         break
                     now = time.monotonic()
                     if now - last_ping >= 12.0:

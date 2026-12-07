@@ -2154,7 +2154,7 @@
 
   function hasActiveLivePlanSteps() {
     return curLive === 'running' && Boolean(
-      (sseSource && sseCid === cur && sseHasReceivedEvent && sseState.planSteps.length) ||
+      ((sseSource || sseReconnectTimer) && sseCid === cur && sseHasReceivedEvent && sseState.planSteps.length) ||
       (curLivePlanSteps && curLivePlanSteps.length)
     );
   }
@@ -2622,7 +2622,7 @@
       }
     });
 
-    if ((sseSource || sseHandOffPending) && sseCid === cur && sseHasReceivedEvent) {
+    if ((sseSource || sseHandOffPending || sseReconnectTimer) && sseCid === cur && sseHasReceivedEvent) {
       renderSseStream({ fromRenderMsgs: true });
     }
     renderInteractiveHost();
@@ -3305,7 +3305,7 @@
       : null;
 
     if (isRunningNow) {
-      const sseActive = Boolean(sseSource && sseCid === id && sseHasReceivedEvent && sseState.planSteps && sseState.planSteps.length);
+      const sseActive = Boolean((sseSource || sseReconnectTimer) && sseCid === id && sseHasReceivedEvent && sseState.planSteps && sseState.planSteps.length);
       const dataLivePlan = (Array.isArray(data.livePlanSteps) && data.livePlanSteps.length) ? data.livePlanSteps.slice() : [];
       const activeTurnPlan = (activeTurnModelPlan && activeTurnModelPlan.length) ? activeTurnModelPlan.slice() : [];
       curLivePlanSteps = sseActive ? sseState.planSteps.slice() : (dataLivePlan.length ? dataLivePlan : activeTurnPlan);
@@ -3356,7 +3356,7 @@
       liveStepsOpenByKey.delete(`${curNode}|${curTab}|${id}`);
     }
     if (isRunningNow && !isSessionRunningState(prevLive)) {
-      sseFails = 0;
+      resetSseBackoff();
     }
 
     window.curInterruptedReason = data.interruptedReason || '';
@@ -3441,7 +3441,7 @@
     let cached = null;
 
     if (!silent) {
-      sseFails = 0;
+      resetSseBackoff();
       preemptBackgroundPreloadsFor(nodeSnap, tabSnap, id);
       if (convAbortCtl) { try { convAbortCtl.abort(); } catch (e) {} }
       convAbortCtl = new AbortController();
@@ -3578,6 +3578,8 @@
   let sseCid = '';
   let sseLastEid = 0;
   let sseFails = 0;
+  let sseRetryAfterTs = 0;
+  let sseReconnectTimer = null;
   let sseHasReceivedEvent = false;
   let sseHandOffPending = false;
   let sseHandOffTimer = null;
@@ -3590,10 +3592,24 @@
   const sseRenderedPlanFps = new Set();
   let sseState = { text: '', steps: [], planSteps: [], planExplanation: '', planReview: null, interactions: [], source: '' };
 
+  function resetSseBackoff() {
+    sseFails = 0;
+    sseRetryAfterTs = 0;
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+  }
+
   function closeSse(opt = {}) {
+    if (!opt.keepRetryTimer && sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
     if (sseSource) { try { sseSource.close(); } catch (e) {} sseSource = null; }
     if (sseStreamRafId) { cancelAnimationFrame(sseStreamRafId); sseStreamRafId = 0; }
     if (sseHandOffTimer) { clearTimeout(sseHandOffTimer); sseHandOffTimer = null; }
+    if (opt.preserveDom) return;
     sseCid = '';
     sseHasReceivedEvent = false;
     sseHandOffPending = false;
@@ -3807,8 +3823,10 @@
     if (sseHandOffPending) return;
     if (webMode || !cur || !apiBase().stream || curLive !== 'running') { closeSse({ silent: true }); return; }
     if (sseSource && sseCid === cur) return;
-    if (sseFails >= 2) return; // Fallback smoothly to delta polling
-    closeSse({ silent: true });
+    if (Date.now() < sseRetryAfterTs) return;
+    if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
+    const sameCidResume = Boolean(sseCid === cur && sseHasReceivedEvent);
+    closeSse({ silent: true, preserveDom: sameCidResume, keepRetryTimer: true });
     sseCid = cur;
     const targetId = cur;
     const es = new EventSource(nodePath(apiBase().stream(targetId, sseLastEid)));
@@ -3816,6 +3834,7 @@
     es.onmessage = (ev) => {
       if (targetId !== cur) { closeSse(); return; }
       sseFails = 0;
+      sseRetryAfterTs = 0;
       try {
         const d = JSON.parse(ev.data || '{}');
         if (d.event_id && d.event_id > sseLastEid) sseLastEid = d.event_id;
@@ -3934,8 +3953,24 @@
       } catch (e) {}
     };
     es.onerror = () => {
+      if (sseSource !== es) return;
       sseFails++;
-      closeSse();
+      const stillRunning = Boolean(cur && targetId === cur && !webMode && isSessionRunningState(curLive));
+      if (stillRunning) {
+        const delay = Math.min(12000, Math.round(1200 * Math.pow(1.8, Math.min(sseFails - 1, 4))));
+        sseRetryAfterTs = Date.now() + delay;
+        closeSse({ silent: true, preserveDom: true, keepRetryTimer: true });
+        if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = setTimeout(() => {
+          sseReconnectTimer = null;
+          if (cur === targetId && !webMode && isSessionRunningState(curLive)) {
+            syncSseStream();
+            loadConv(targetId, { silent: true });
+          }
+        }, delay);
+      } else {
+        closeSse();
+      }
     };
   }
 
@@ -4420,7 +4455,7 @@
     webMode = false;
     closeSse();
     if (convAbortCtl) { try { convAbortCtl.abort(); } catch (e) {} convAbortCtl = null; }
-    sseFails = 0; sseLastEid = 0;
+    resetSseBackoff(); sseLastEid = 0;
     curTab = t;
     document.querySelectorAll('.agent-tab').forEach((x) => x.classList.remove('active'));
     document.getElementById('tab-' + t).classList.add('active');
@@ -4457,7 +4492,7 @@
       if (sl) savedSideScroll = sl.scrollTop;
     }
     closeSse();
-    sseFails = 0; sseLastEid = 0;
+    resetSseBackoff(); sseLastEid = 0;
     cur = id;
     resetActiveChatTransientState();
     msgData = []; msgCount = 12; fetchLimit = 12; msgSignature = ''; curSessionMode = 'default';
@@ -4559,7 +4594,7 @@
     }
 
     cur = targetId || '';
-    closeSse(); sseFails = 0; sseLastEid = 0;
+    closeSse(); resetSseBackoff(); sseLastEid = 0;
     if (!cur) {
       resetActiveChatTransientState(); msgSignature = '';
       syncLayoutState();
@@ -5310,7 +5345,7 @@
         if (cur === nextId) {
           curLive = 'running';
           curLiveSource = 'bridge';
-          sseFails = 0;
+          resetSseBackoff();
           updateStopAndLiveUI();
           syncSseStream();
         }
@@ -6236,7 +6271,7 @@
         curInterruptedInfo = null;
         window.curInterruptedReason = '';
         curSendErr = null;
-        sseFails = 0;
+        resetSseBackoff();
         updateStopAndLiveUI();
         syncSseStream();
       }
@@ -6677,14 +6712,24 @@
       if (init.web) BridgeMounts.open(init.node || '', init.mountId || '', false);
     }
 
-    window.addEventListener('online', flushSendQueue);
+    window.addEventListener('online', () => {
+      resetSseBackoff();
+      flushSendQueue();
+      if (cur && !webMode && isSessionRunningState(curLive) && !sseSource) {
+        syncSseStream();
+      }
+    });
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) {
+        resetSseBackoff();
         flushSendQueue();
         loadNodes();
         checkAllHealth({ respectCooldown: true });
         loadList({ silent: true });
-        if (cur) loadConv(cur, { silent: true });
+        if (cur) {
+          loadConv(cur, { silent: true });
+          if (!webMode && isSessionRunningState(curLive) && !sseSource) syncSseStream();
+        }
         renderAllQuotaRings();
         loadAllVisibleQuotas();
       }

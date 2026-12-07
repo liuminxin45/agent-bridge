@@ -34,32 +34,52 @@ def safe_json_load(path, default=None):
 
 
 def atomic_json_save(path, obj, *, indent=1):
-    """Atomically write JSON with flush and .bak rolling backup."""
+    """Atomically write JSON with flush, .bak rolling backup, and Windows lock-retry safety."""
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.tmp.{threading.get_ident()}"
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
     bak = path + ".bak"
     with _IO_LOCK:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=indent)
-            f.flush()
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False, indent=indent)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            if os.path.exists(path):
+                try:
+                    with open(path, "rb") as rf:
+                        old = rf.read()
+                    if old.strip():
+                        with open(bak + ".tmp", "wb") as bf:
+                            bf.write(old)
+                            bf.flush()
+                        os.replace(bak + ".tmp", bak)
+                except OSError:
+                    pass
+            for attempt in range(4):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except OSError:
+                    if attempt < 3:
+                        time.sleep(0.015 * (2 ** attempt))
+                    else:
+                        raise
+        finally:
             try:
-                os.fsync(f.fileno())
+                if os.path.exists(tmp):
+                    os.remove(tmp)
             except OSError:
                 pass
-        if os.path.exists(path):
             try:
-                with open(path, "rb") as rf:
-                    old = rf.read()
-                if old.strip():
-                    with open(bak + ".tmp", "wb") as bf:
-                        bf.write(old)
-                        bf.flush()
-                    os.replace(bak + ".tmp", bak)
+                if os.path.exists(bak + ".tmp"):
+                    os.remove(bak + ".tmp")
             except OSError:
                 pass
-        os.replace(tmp, path)
 
 
 def _safe_id(val):
@@ -155,10 +175,21 @@ class StreamWAL:
             self._mem.pop(key, None)
             self._last_flush.pop(key, None)
         p = self._path(agent, sid)
+        base_tmp_prefix = os.path.basename(p) + ".tmp."
         for cand in (p, p + ".bak", p + ".tmp"):
             try:
                 if os.path.exists(cand):
                     os.remove(cand)
+            except OSError:
+                pass
+        if os.path.isdir(self.wal_dir):
+            try:
+                for fn in os.listdir(self.wal_dir):
+                    if fn.startswith(base_tmp_prefix):
+                        try:
+                            os.remove(os.path.join(self.wal_dir, fn))
+                        except OSError:
+                            pass
             except OSError:
                 pass
 

@@ -122,8 +122,14 @@ function Wait-ReleaseWorkflow([string]$Tag, [datetime]$StartedUtc, [int]$Timeout
             $hit = $runs | Where-Object {
                 if ($_.headBranch -ne $Tag) { return $false }
                 try {
-                    $cUtc = [DateTimeOffset]::Parse($_.createdAt).UtcDateTime
-                    return $cUtc -ge $StartedUtc.AddSeconds(-60)
+                    if ($_.createdAt -is [DateTime]) {
+                        $cUtc = if ($_.createdAt.Kind -eq [DateTimeKind]::Local) { $_.createdAt.ToUniversalTime() } else { [DateTime]::SpecifyKind($_.createdAt, [DateTimeKind]::Utc) }
+                    } elseif ($_.createdAt -is [DateTimeOffset]) {
+                        $cUtc = $_.createdAt.UtcDateTime
+                    } else {
+                        $cUtc = [DateTimeOffset]::Parse([string]$_.createdAt).UtcDateTime
+                    }
+                    return $cUtc -ge $StartedUtc.AddSeconds(-90)
                 } catch {
                     return $true
                 }
@@ -132,6 +138,16 @@ function Wait-ReleaseWorkflow([string]$Tag, [datetime]$StartedUtc, [int]$Timeout
                 $targetRun = $hit
                 break
             }
+        }
+        $relJson = gh release view $Tag --json tagName,isDraft 2>$null
+        if ($LASTEXITCODE -eq 0 -and $relJson) {
+            try {
+                $relObj = $relJson | ConvertFrom-Json
+                if ($relObj.tagName -eq $Tag -and -not $relObj.isDraft) {
+                    Write-Host "  已检测到 Release $Tag 发布完成。"
+                    return
+                }
+            } catch {}
         }
         Start-Sleep -Seconds 3
     }
