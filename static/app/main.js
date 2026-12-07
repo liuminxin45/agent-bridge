@@ -515,11 +515,18 @@
 
   // ---------- 4. Theme & Internal UI Registry ----------
   const UI = window.ABUI;
+  function syncThemeColorMeta() {
+    const meta = document.getElementById('metaThemeColor');
+    if (!meta) return;
+    const dark = UI.theme.get() === 'dark';
+    const view = document.body.getAttribute('data-view') || 'list';
+    const isList = isMobile() && view === 'list';
+    meta.setAttribute('content', dark ? (isList ? '#1e1f20' : '#131314') : (isList ? '#f0f4f9' : '#ffffff'));
+  }
   function applyThemeUI() {
     const dark = UI.theme.get() === 'dark';
     const btn = document.getElementById('themeBtn');
-    const meta = document.getElementById('metaThemeColor');
-    if (meta) meta.setAttribute('content', dark ? '#131314' : '#f0f4f9');
+    syncThemeColorMeta();
     if (btn) btn.innerHTML = UI.icon(dark ? 'sun' : 'moon', { size: 16 });
   }
 
@@ -800,8 +807,10 @@
     const sel = document.getElementById('nodeSel');
     const lbl = document.getElementById('nodeSelLabel');
     const pop = document.getElementById('nodePop');
-    if (!sel) return;
+    const sb = document.getElementById('sidebar');
     const switchable = getSwitchableNodes();
+    if (sb) sb.classList.toggle('has-node-sel', switchable.length >= 2);
+    if (!sel) return;
     if (switchable.length < 2) {
       sel.style.display = 'none';
       if (pop) pop.classList.remove('on');
@@ -1337,7 +1346,7 @@
     launchAgentClient(tab, { btn, switchAfter: true });
   };
 
-  function syncNewChatAgentSelect() {
+  function syncNewChatAgentSelect(forcedAgent = '') {
     const sel = document.getElementById('ncAgent');
     if (!sel) return [];
     const visible = getVisibleBarAgents();
@@ -1345,9 +1354,11 @@
     const list = visible.length ? visible : (installed.length ? installed : AGENT_KEYS);
     const prevVal = sel.value;
     sel.innerHTML = list.map((t) => `<option value="${t}">${esc(AGENTS[t].name)}</option>`).join('');
-    sel.value = list.includes(prevVal) ? prevVal : (list.includes(curTab) ? curTab : list[0]);
+    sel.value = (forcedAgent && list.includes(forcedAgent))
+      ? forcedAgent
+      : (list.includes(prevVal) ? prevVal : (list.includes(curTab) ? curTab : list[0]));
     const field = sel.closest('.ab-field');
-    if (field) field.style.display = list.length <= 1 ? 'none' : '';
+    if (field) field.style.display = (forcedAgent || list.length <= 1) ? 'none' : '';
     return list;
   }
 
@@ -1624,12 +1635,6 @@
   function syncArchUI() {
     const bar = document.getElementById('archBar');
     if (bar) bar.classList.toggle('on', !!showArchived);
-    const btn = document.getElementById('archToggleBtn');
-    if (btn) {
-      btn.classList.toggle('on', !!showArchived);
-      btn.title = showArchived ? '返回常规会话列表' : '查看已归档会话';
-      btn.setAttribute('aria-label', btn.title);
-    }
   }
 
   // ---------- 8. Session List & Node-Scoped SWR Store ----------
@@ -1737,7 +1742,7 @@
   };
 
   window.openNewChatForProject = function (projId) {
-    openNewChatModal({ projId });
+    openNewChatModal({ agent: curTab, projId });
   };
 
   window.openGroupActionSheet = function (key, label, iconType) {
@@ -1838,8 +1843,12 @@
     return bucket;
   }
 
+  function renderNewChatRowHtml(agent = curTab) {
+    return `<button type="button" class="side-new-chat-row" onclick="openNewChatModal({ agent: '${esc(agent)}' })">${UI.icon('newChat', { size: 16, strokeWidth: 1.85 })}<span>新建会话</span></button>`;
+  }
+
   function renderSideSkeletonHtml() {
-    return UI.skeletonList();
+    return renderNewChatRowHtml() + UI.skeletonList();
   }
 
   function renderGroups() {
@@ -1865,18 +1874,18 @@
       updateTabUnreadDots();
       return;
     }
+    const newChatRow = renderNewChatRowHtml();
     const d = getSessionBucket(curTab, curNode, showArchived);
     if (!d) {
       syncArchUI();
       renderMirrorBadgeForBucket(null);
-      container.innerHTML = renderSideSkeletonHtml();
+      container.innerHTML = newChatRow + UI.skeletonList();
       updateTabUnreadDots();
       return;
     }
     renderMirrorBadgeForBucket(d);
-    const footHtml = `<div class="side-arch-foot"><button id="archToggleBtn" type="button" class="icon-btn${showArchived ? ' on' : ''}" title="${showArchived ? '返回常规会话列表' : '查看已归档会话'}" aria-label="${showArchived ? '返回常规会话列表' : '查看已归档会话'}" onclick="toggleArchivedFilter()">${ICON_ARCHIVE}</button></div>`;
     if (!d.all.length) {
-      container.innerHTML = `<div class="side-empty">${showArchived ? '暂无已归档会话' : '暂无可显示的会话'}</div>${footHtml}`;
+      container.innerHTML = newChatRow + `<div class="side-empty">${showArchived ? '暂无已归档会话' : '暂无可显示的会话'}</div>`;
       syncArchUI();
       updateTabUnreadDots();
       return;
@@ -1889,7 +1898,7 @@
       if (items && items.length) html += groupSectionHtml('p_' + p.id, p.name, 'project', items);
     });
     if (d.noProj.length) html += groupSectionHtml('none', '无项目会话', 'none', d.noProj);
-    container.innerHTML = (html || '<div class="side-empty">暂无可显示的会话</div>') + footHtml;
+    container.innerHTML = newChatRow + (html || '<div class="side-empty">暂无可显示的会话</div>');
     syncArchUI();
     container.scrollTop = prevScroll;
     updateTabUnreadDots();
@@ -2875,6 +2884,7 @@
     const nextView = webMode ? 'web' : (cur ? 'chat' : 'list');
     cancelSideLongPress();
     document.body.setAttribute('data-view', nextView);
+    syncThemeColorMeta();
     document.getElementById('emptyPane').style.display = (cur || webMode) ? 'none' : 'flex';
     document.getElementById('chatPane').classList.toggle('on', !webMode && !!cur);
     const wp = document.getElementById('webPane');
@@ -4018,8 +4028,6 @@
   }
 
   function buildChatMoreHtml() {
-    const isPlan = curSessionMode === 'plan';
-    const execModeVal = curTab === 'workbuddy' ? 'craft' : 'default';
     const splitPane = document.getElementById('splitPane');
     const splitOn = !!(splitPane && splitPane.classList.contains('on'));
     const meta = cur ? findSessionMeta(cur) : { pinned: false, archived: false };
@@ -4031,24 +4039,12 @@
       `<button type="button" class="ws-quick-btn${wsActive('files') ? ' active' : ''}" onclick="openWsTabFromMenu('files')">文件</button>` +
       `<button type="button" class="ws-quick-btn${wsActive('artifacts') ? ' active' : ''}" onclick="openWsTabFromMenu('artifacts')">产物</button>` +
       `</div>`;
-    const modeSeg =
-      UI.menuSection('执行模式', isPlan ? '先规划' : '全权限') +
-      UI.segmented({
-        items: [
-          { iconHtml: ICON_EXEC, label: '执行', active: !isPlan, onclick: `pickModeOption('${execModeVal}')` },
-          { iconHtml: ICON_PLAN, label: 'Plan', active: isPlan, onclick: "pickModeOption('plan')" },
-        ],
-      });
-    const modelDisp = getModelDisplayName(getActiveModelId());
     const items =
-      UI.menuItem({ variant: 'more', iconHtml: ICON_SLIDERS, label: '切换模型与深度', sub: `${modelDisp}${curEffortVal ? ' · ' + curEffortVal : ''}`, onclick: 'closePopMenus();toggleModelMenu()' }) +
       UI.menuItem({ variant: 'more', iconHtml: ICON_SPLIT, label: splitOn ? '关闭分屏对照' : '开启分屏对照', sub: splitOn ? '已开' : '', onclick: 'closePopMenus();toggleSplitPane()' }) +
-      UI.menuItem({ variant: 'more', iconHtml: ICON_REFRESH, label: '刷新当前对话', onclick: 'closePopMenus();manualRefresh()' }) +
-      UI.menuItem({ variant: 'more', iconHtml: ICON_TARGET, label: '将输入设为目标', onclick: 'closePopMenus();setGoal()' }) +
+      UI.menuItem({ variant: 'more', iconHtml: ICON_REFRESH, label: '刷新当前对话', onclick: 'closePopMenus();BridgeApp.reloadCurrent()' }) +
       (cur ? UI.menuItem({ variant: 'more', iconHtml: ICON_PIN, label: meta.pinned ? '取消置顶会话' : '置顶此会话', onclick: 'closePopMenus();togglePinCurrent()' }) : '') +
-      (cur ? UI.menuItem({ variant: 'more', iconHtml: meta.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, label: meta.archived ? '取消归档' : '归档此会话', onclick: 'closePopMenus();toggleArchiveCurrent()' }) : '') +
-      UI.menuItem({ variant: 'more', iconHtml: ICON_BELL, label: '事件与 Webhook', onclick: 'closePopMenus();openEventsModal()' });
-    return `${metaBox}${modeSeg}${UI.menuDivider()}${UI.menuSection('工作区')}${wsGrid}${UI.menuDivider()}${items}`;
+      (cur ? UI.menuItem({ variant: 'more', iconHtml: meta.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, label: meta.archived ? '取消归档' : '归档此会话', onclick: 'closePopMenus();toggleArchiveCurrent()' }) : '');
+    return `${metaBox}${UI.menuSection('工作区')}${wsGrid}${UI.menuDivider()}${items}`;
   }
 
   function renderModePopHtml() {
@@ -4194,18 +4190,13 @@
     const btn = document.getElementById('hdrModelBtn');
     if (!pop) return;
     const willOpen = !pop.classList.contains('on');
+    if (willOpen && Date.now() - lastSessionEnterTs < 320) return;
     closePopMenus();
     if (willOpen) {
       if (!getModelCatalog(curTab, curNode)) {
         ensureModelCatalog(curNode, curTab).then((d) => { if (d && d.ok) refreshOpenModelViews(); });
       }
       pop.innerHTML = renderModelPickerHtml();
-      const pane = document.getElementById('chatPane');
-      if (pane && btn) {
-        const cp = pane.getBoundingClientRect();
-        const br = btn.getBoundingClientRect();
-        pop.style.right = Math.max(12, Math.round(cp.right - br.right)) + 'px';
-      }
       pop.classList.add('on');
       if (btn) btn.classList.add('open');
     }
@@ -5792,9 +5783,7 @@
       if (sp && sp.classList.contains('on')) toggleSplitPane(false);
     }
     const dr = document.getElementById('wsDrawer');
-    const btn = document.getElementById('wsBtn');
     if (dr) dr.classList.toggle('on', wsDrawerOpen);
-    if (btn) btn.classList.toggle('active', wsDrawerOpen);
     if (wsDrawerOpen) refreshWsDrawer();
   };
   window.switchWsTab = function (t) {
@@ -5973,7 +5962,8 @@
       toast('请先在引导页选择并启动一个 Agent');
       return;
     }
-    syncNewChatAgentSelect();
+    const forcedAgent = (opt && opt.agent) ? String(opt.agent) : '';
+    syncNewChatAgentSelect(forcedAgent);
     onNewChatAgentChange(opt && opt.projId ? opt.projId : '');
     openModal('newChatModal');
   };
@@ -6162,39 +6152,23 @@
     mobileSheetKind = 'more';
     const body = document.getElementById('mobileSheetBody');
     if (!body) return;
-    const isPlan = curSessionMode === 'plan';
-    const execModeVal = curTab === 'workbuddy' ? 'craft' : 'default';
     const meta = cur ? findSessionMeta(cur) : { pinned: false, archived: false };
+    const wsActive = (tab) => wsDrawerOpen && wsTab === tab;
     const metaBox = renderSessionMetaBoxHtml();
-    const modeSec =
-      UI.menuSection('执行模式', isPlan ? '先规划' : '全权限') +
-      UI.segmented({
-        items: [
-          { iconHtml: ICON_EXEC, label: '执行', active: !isPlan, onclick: `pickModeOption('${execModeVal}')` },
-          { iconHtml: ICON_PLAN, label: 'Plan', active: isPlan, onclick: "pickModeOption('plan')" },
-        ],
-      });
-    const modelSub = `${getModelDisplayName(getActiveModelId())}${curEffortVal ? ' · ' + curEffortVal : ''}`;
     const wsSec =
       UI.menuSection('工作区') +
       `<div class="ws-quick-grid">` +
-      `<button type="button" class="ws-quick-btn" onclick="openWsTabFromMenu('git')">Git</button>` +
-      `<button type="button" class="ws-quick-btn" onclick="openWsTabFromMenu('files')">文件</button>` +
-      `<button type="button" class="ws-quick-btn" onclick="openWsTabFromMenu('artifacts')">产物</button>` +
+      `<button type="button" class="ws-quick-btn${wsActive('git') ? ' active' : ''}" onclick="openWsTabFromMenu('git')">Git</button>` +
+      `<button type="button" class="ws-quick-btn${wsActive('files') ? ' active' : ''}" onclick="openWsTabFromMenu('files')">文件</button>` +
+      `<button type="button" class="ws-quick-btn${wsActive('artifacts') ? ' active' : ''}" onclick="openWsTabFromMenu('artifacts')">产物</button>` +
       `</div>`;
     body.innerHTML =
       metaBox +
-      modeSec +
-      UI.menuDivider() +
-      UI.sheetItem({ iconHtml: ICON_SLIDERS, label: '切换模型与深度', sub: modelSub, onclick: 'openModelSheet()' }) +
-      UI.menuDivider() +
       wsSec +
       UI.menuDivider() +
-      UI.sheetItem({ iconHtml: ICON_REFRESH, label: '刷新当前对话', onclick: "closeSheet('mobileSheet');manualRefresh()" }) +
-      UI.sheetItem({ iconHtml: ICON_TARGET, label: '将输入设为持久目标', onclick: "closeSheet('mobileSheet');setGoal()" }) +
+      UI.sheetItem({ iconHtml: ICON_REFRESH, label: '刷新当前对话', onclick: "closeSheet('mobileSheet');BridgeApp.reloadCurrent()" }) +
       (cur ? UI.sheetItem({ iconHtml: ICON_PIN, label: meta.pinned ? '取消置顶会话' : '置顶此会话', onclick: "closeSheet('mobileSheet');togglePinCurrent()" }) : '') +
-      (cur ? UI.sheetItem({ iconHtml: meta.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, label: meta.archived ? '取消归档' : '归档此会话', onclick: "closeSheet('mobileSheet');toggleArchiveCurrent()" }) : '') +
-      UI.sheetItem({ iconHtml: ICON_BELL, label: '事件与 Webhook', onclick: "closeSheet('mobileSheet');openEventsModal()" });
+      (cur ? UI.sheetItem({ iconHtml: meta.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, label: meta.archived ? '取消归档' : '归档此会话', onclick: "closeSheet('mobileSheet');toggleArchiveCurrent()" }) : '');
     UI.sheet.open('mobileSheet');
   };
 
@@ -6307,10 +6281,11 @@
     }
     const kbH = Math.max(window.innerHeight - vvh - vvt, mobileBaseHeight - vvh);
     const kbOpen = kbH > 105;
+    const effVvt = kbOpen ? vvt : 0;
     document.documentElement.style.setProperty('--vvh', vvh + 'px');
-    document.documentElement.style.setProperty('--vvt', vvt + 'px');
+    document.documentElement.style.setProperty('--vvt', effVvt + 'px');
     document.body.classList.toggle('kb-open', kbOpen);
-    if (!webMode && cur && window.scrollY !== 0) {
+    if (window.scrollY !== 0) {
       window.scrollTo(0, 0);
     }
 

@@ -97,3 +97,16 @@ AI 完成回复、页面刷新或守护进程重启后，计划进度卡片**不
 3. **精准弱网评估与发送区分**：
    - `api()` 仅对本机轻量 `GET` 控制面接口（剔除 `/quota`、`/mounts/all`、`/send`、`/fs/`、`/transcript/` 及 `/api/n/*` 远端转发）采样 `rttEma`；本地响应 `<350ms` 立即清零 `weakNetUntil`。
    - `window.send()` 对话发送超时放宽至 `45000ms`（覆盖冷启动 ACP 会话握手）；遇到 `AbortError` 不重复提交且不写入离线队列，仅在 `navigator.onLine === false` 或 `/api/admin/status` 探活确实不可达时才写入 `BridgeIDB` `outbox` 并提示断网排队。
+
+---
+
+## 9. 单一入口收敛、首行新建会话与移动端零顶部空白契约
+
+1. **单一入口与零重复收敛**：
+   - 底部输入舱 `.composer-bar` 独占运行模式（`#compModeBtn`）、快捷工具与持久目标（`#attBtn` -> `#attMenu`）以及模型/思考深度切换（`#hdrModelBtn` 紧邻 `#sendBtn` 左侧，桌面向上展开 `.comp-model-pop`）；
+   - 会话右上角仅保留 `#moreBtn`（撤销独立 `#wsBtn`），其 `#chatMorePop` 与移动端 `#mobileSheet` **仅承接工作区（Git/文件/产物）、分屏、刷新及置顶/归档**，严禁再塞入模型、模式、目标或全局事件入口；
+   - 侧栏列表首行 `.side-new-chat-row` 作为各 Agent 面板固定唯一「新建会话」行入口；归档切换统一收敛至侧栏 `… -> 查看已归档会话`（移除 `.empty-icon-bar` 与 `.side-arch-foot`）。
+2. **移动端零顶部空白与单行顶栏**：
+   - 页面 `<meta name="viewport">` 不启用 `viewport-fit=cover`，全站顶栏不使用 `env(safe-area-inset-top)`，防止系统状态栏下方重复预留顶部空白；
+   - [`syncMobileViewport()`](../static/app/main.js) 在非键盘弹出态将 `--vvt` 钳位为 `0px` 并重置 `window.scrollTo(0, 0)`，同步更新 `#metaThemeColor` 匹配当前移动端视图（列表 `--bg-sidebar` / 对话与网页 `--bg-app`）；
+   - 单节点模式下 `#agentTabsBar` 与 `.side-top-acts` 在 `.side-top` 同行布局，仅存在多节点时 `.sidebar.has-node-sel` 自动切换为两行。

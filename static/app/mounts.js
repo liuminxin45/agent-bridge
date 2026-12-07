@@ -195,29 +195,21 @@
   function renderNodeFilter() {
     const box = document.getElementById('webNodeFilter');
     if (!box) return;
-    const populatedNodes = nodesData.filter((n) => n.online && n.supported && Array.isArray(n.mounts) && n.mounts.length > 0);
-    if (filterNode === 'all' && populatedNodes.length < 2) {
+    if (filterNode === 'all') {
       box.style.display = 'none';
       box.innerHTML = '';
       return;
     }
+    const n = findNodeObj(filterNode);
+    const stDot = (n && n.online) ? (n.supported !== false ? 'ok' : 'warn') : 'bad';
+    const label = (n && n.name) || filterNode;
     box.style.display = 'flex';
-    const pills = [
-      `<button type="button" class="web-filter-chip${filterNode === 'all' ? ' active' : ''}" onclick="BridgeMounts.setFilter('all')">全部节点</button>`,
-    ];
-    nodesData.forEach((n) => {
-      const hasMounts = Array.isArray(n.mounts) && n.mounts.length > 0;
-      if (filterNode !== n.id && !hasMounts) return;
-      const stDot = n.online ? (n.supported ? 'ok' : 'warn') : 'bad';
-      const tip = !n.online ? '节点离线' : (!n.supported ? '节点版本较旧，尚未支持应用' : '在线');
-      pills.push(
-        `<button type="button" class="web-filter-chip${filterNode === n.id ? ' active' : ''}" title="${esc(tip)}" onclick="BridgeMounts.setFilter('${esc(n.id)}')">` +
-        ui().statusDot(stDot) +
-        `<span>${esc(n.name || n.id)}</span>` +
-        `</button>`
-      );
-    });
-    box.innerHTML = pills.join('');
+    box.innerHTML =
+      `<button type="button" class="web-filter-chip active" title="清除节点筛选" onclick="BridgeMounts.setFilter('all')">` +
+      ui().statusDot(stDot) +
+      `<span>${esc(label)}</span>` +
+      ui().icon('close', { size: 11, strokeWidth: 2.3 }) +
+      `</button>`;
   }
 
   function renderGrid() {

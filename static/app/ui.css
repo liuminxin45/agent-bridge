@@ -2231,7 +2231,7 @@ html[data-theme="dark"] .sk-line {
    ========================================================================== */
 .toast {
   position: fixed;
-  top: calc(16px + env(safe-area-inset-top, 0px));
+  top: 16px;
   left: 50%;
   transform: translateX(-50%) translateY(-10px);
   background: #202124;

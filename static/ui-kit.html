@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta id="metaThemeColor" name="theme-color" content="#131314">
   <title>Agent Bridge UI Kit &amp; Design System</title>
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
@@ -24,8 +24,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=6.1">
-  <link rel="stylesheet" href="/static/app/theme.css?v=6.1">
+  <link rel="stylesheet" href="/static/app/ui.css?v=6.2">
+  <link rel="stylesheet" href="/static/app/theme.css?v=6.2">
   <style>
     html, body {
       height: auto;
@@ -36,7 +36,7 @@
       position: sticky;
       top: 0;
       z-index: 30;
-      padding: calc(12px + env(safe-area-inset-top, 0px)) 24px 16px;
+      padding: 12px 24px 16px;
       background: linear-gradient(180deg, var(--hdr-fade-top) 0%, var(--hdr-fade-mid) 72%, transparent 100%);
       backdrop-filter: blur(10px);
       -webkit-backdrop-filter: blur(10px);
@@ -527,8 +527,8 @@
 
   <div id="toast" class="toast"></div>
 
-  <script src="/static/app/ui.js?v=6.1"></script>
-  <script src="/static/app/cards.js?v=6.1"></script>
+  <script src="/static/app/ui.js?v=6.2"></script>
+  <script src="/static/app/cards.js?v=6.2"></script>
   <script>
     (function () {
       'use strict';
@@ -660,20 +660,14 @@
           UI.segmented({ items: [{ label: 'low' }, { label: 'medium', active: true }, { label: 'high' }] });
 
         document.getElementById('ukMenuChatMore').innerHTML =
-          UI.menuSection('执行模式', '全权限') +
-          UI.segmented({
-            items: [
-              { icon: 'exec', label: '执行', active: true },
-              { icon: 'plan', label: 'Plan' },
-            ],
-          }) +
+          `<div class="more-meta-box"><div class="more-meta-proj">${UI.icon('folder', { size: 13 })}<span>agent-bridge</span></div></div>` +
+          UI.menuSection('工作区') +
+          `<div class="ws-quick-grid"><button type="button" class="ws-quick-btn active">Git</button><button type="button" class="ws-quick-btn">文件</button><button type="button" class="ws-quick-btn">产物</button></div>` +
           UI.menuDivider() +
-          UI.menuItem({ variant: 'more', icon: 'sliders', label: '切换模型与深度', sub: 'Gemini 2.5 Pro' }) +
           UI.menuItem({ variant: 'more', icon: 'split', label: '开启分屏对照', className: 'uk-demo-hover' }) +
+          UI.menuItem({ variant: 'more', icon: 'refresh', label: '刷新当前对话' }) +
           UI.menuItem({ variant: 'more', icon: 'pin', label: '置顶此会话' }) +
-          UI.menuItem({ variant: 'more', icon: 'bell', label: '事件与 Webhook' }) +
-          UI.menuDivider() +
-          UI.menuItem({ variant: 'more', icon: 'trash', danger: true, label: '删除会话' });
+          UI.menuItem({ variant: 'more', icon: 'archive', label: '归档此会话' });
 
         document.getElementById('ukMenuMode').innerHTML =
           UI.menuItem({ icon: 'exec', label: '执行', active: true, checkSlot: true }) +
@@ -766,6 +760,7 @@
 
       // Nav Tree, Queue & Empty/Skeleton
       document.getElementById('ukTreeHost').innerHTML =
+        `<button type="button" class="side-new-chat-row">${UI.icon('newChat', { size: 16, strokeWidth: 1.85 })}<span>新建会话</span></button>` +
         `<div class="group open"><div class="group-header"><span class="group-icon">${UI.icon('folderOpen', { size: 15, strokeWidth: 1.75 })}</span><span class="group-title">agent-bridge（running &gt; unread 互斥）</span></div>` +
         `<div class="group-body">` +
         `<div class="session-item active running"><div class="s-main"><span class="s-run-dot" title="执行中（不显示未读蓝点）"></span><span class="s-title">UI 设计系统与组件库落地</span></div><div class="s-tail"><span class="s-time">刚刚</span></div></div>` +
