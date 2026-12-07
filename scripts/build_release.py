@@ -16,6 +16,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 RUNTIME_ROOT_FILES = (
     "VERSION",
+    "README.md",
     "agy_bridge.py",
     "bridge_supervisor.py",
     "index.html",
