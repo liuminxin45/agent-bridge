@@ -33,6 +33,7 @@ import glob
 import html
 import json
 import os
+import pathlib
 import queue
 import re
 import shutil
@@ -2391,16 +2392,113 @@ def _agy_inspect_turn_tail(cid):
     return {"complete": True, "last_type": "EMPTY", "last_ts": 0}
 
 
-def _agy_recent_acp_error(stderr_lines=None, since_ms=0):
+_AGY_GLOG_TS_RE = re.compile(r"^[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?\s")
+_AGY_BENIGN_ACP_LOG_SUBSTRS = (
+    "you are not logged into antigravity",
+    "failed to poll listexperiments",
+    "unable to start git event watcher",
+    "error recording trajectory segment analytics",
+    "failed to load cli settings",
+    "skipping empty or temp file",
+)
+
+
+def _agy_glog_line_ts_ms(line, ref_ms=0):
+    """Parse glog local timestamp prefix into epoch ms, or 0 if unmatched."""
+    m = _AGY_GLOG_TS_RE.match(str(line or ""))
+    if not m:
+        return 0
+    try:
+        ref_s = (int(ref_ms) / 1000.0) if ref_ms else time.time()
+        ref_dt = dt.datetime.fromtimestamp(ref_s)
+        month, day = int(m.group(1)), int(m.group(2))
+        hour, minute, second = int(m.group(3)), int(m.group(4)), int(m.group(5))
+        usec = int((m.group(6) or "0")[:6].ljust(6, "0"))
+        year = ref_dt.year
+        if month == 12 and ref_dt.month == 1:
+            year -= 1
+        elif month == 1 and ref_dt.month == 12:
+            year += 1
+        parsed = dt.datetime(year, month, day, hour, minute, second, usec)
+        return int(parsed.timestamp() * 1000)
+    except (ValueError, OSError, OverflowError):
+        return 0
+
+
+def _agy_looks_like_acp_error_text(text):
+    """Detect unambiguous short ACP executor/transport error banners streamed as text."""
+    s = str(text or "").strip()
+    if not s or len(s) > 1200:
+        return False
+    low = s.lower()
+    if "agent execution terminated due to error" in low:
+        return True
+    if "agent executor error:" in low or "generating and executing: transport error" in low:
+        return True
+    if re.search(
+        r"\b(not_found|resource_exhausted|internal|unavailable|deadline_exceeded|permission_denied)\s*\(code\s*\d{3}\)",
+        low,
+    ):
+        if len(s) < 400 or "requested entity was not found" in low or "http " in low:
+            return True
+    if low.startswith("error:") and any(
+        k in low
+        for k in ("transport error", "http 404", "http 500", "http 502", "http 503", "not_found", "resource_exhausted", "deadline_exceeded")
+    ):
+        return True
+    return False
+
+
+def _agy_err_needs_respawn(err_text):
+    """Return True when an ACP error indicates session/transport state should be respawned."""
+    low = str(err_text or "").lower()
+    return any(
+        k in low
+        for k in (
+            "404",
+            "not_found",
+            "requested entity was not found",
+            "transport error",
+            "context canceled",
+            "connection reset",
+            "broken pipe",
+            "unexpected eof",
+        )
+    )
+
+
+def _agy_recent_acp_error(stderr_lines=None, since_ms=0, pid=0):
     """Extract the most recent ACP transport/executor error from stderr or acp-server-*.log."""
+    since_ms = int(since_ms or 0)
+    err_markers = (
+        "agent executor error",
+        "generating and executing:",
+        "transport error",
+        "not_found (code 404)",
+        "resource_exhausted",
+        "deadline_exceeded",
+        "internal (code 500)",
+        "unavailable (code 503)",
+    )
     for ln in reversed(list(stderr_lines or ())):
         s = str(ln or "").strip()
+        if not s:
+            continue
         low = s.lower()
-        if s and any(k in low for k in ("agent executor error", "transport error", "errorreport.go")):
-            return s[:180]
-    cands = []
-    min_mtime = (max(0, int(since_ms) - 5000)) / 1000.0 if since_ms else 0.0
+        if any(b in low for b in _AGY_BENIGN_ACP_LOG_SUBSTRS):
+            continue
+        line_ts = _agy_glog_line_ts_ms(s, ref_ms=since_ms)
+        if since_ms > 0 and line_ts > 0 and line_ts < since_ms - 500:
+            continue
+        if any(k in low for k in err_markers) or ("errorreport.go" in low and s.startswith("E")):
+            msg = s.split("] ", 1)[1] if "] " in s else s
+            return msg.strip()[:220]
+
+    min_mtime = (max(0, since_ms - 2000)) / 1000.0 if since_ms else 0.0
     now_s = time.time()
+    pid_suffix = f"-{int(pid)}.log" if pid else ""
+    pid_cands = []
+    other_cands = []
     for base in (AGY, AGY_CLI_HOME):
         if not base:
             continue
@@ -2411,25 +2509,101 @@ def _agy_recent_acp_error(stderr_lines=None, since_ms=0):
                     continue
                 fp = os.path.join(log_dir, fn)
                 st = os.stat(fp)
-                if st.st_mtime >= min_mtime and (now_s - st.st_mtime) <= 30.0:
-                    cands.append((st.st_mtime, st.st_size, fp))
+                if st.st_mtime < min_mtime:
+                    continue
+                if pid_suffix and fn.endswith(pid_suffix):
+                    pid_cands.append((st.st_mtime, st.st_size, fp))
+                elif (now_s - st.st_mtime) <= 30.0:
+                    other_cands.append((st.st_mtime, st.st_size, fp))
         except OSError:
             continue
-    for _, sz, fp in sorted(cands, reverse=True)[:2]:
+    scan_cands = sorted(pid_cands, reverse=True)[:2] if pid_cands else sorted(other_cands, reverse=True)[:2]
+    for mtime, sz, fp in scan_cands:
         try:
-            read_bytes = min(int(sz), 16384)
+            read_bytes = min(int(sz), 32768)
             with open(fp, "rb") as f:
                 if sz > read_bytes:
                     f.seek(sz - read_bytes)
                 chunk = f.read().decode("utf-8", errors="replace")
+            ref_ms = since_ms or int(mtime * 1000)
             for ln in reversed(chunk.splitlines()):
+                line_ts = _agy_glog_line_ts_ms(ln, ref_ms=ref_ms)
+                if since_ms > 0 and line_ts > 0 and line_ts < since_ms - 500:
+                    break
                 low = ln.lower()
-                if "agent executor error:" in low or "errorreport.go" in low or "transport error" in low:
+                if any(b in low for b in _AGY_BENIGN_ACP_LOG_SUBSTRS):
+                    continue
+                if any(k in low for k in err_markers) or ("errorreport.go" in low and ln.startswith("E")):
                     msg = ln.split("] ", 1)[1] if "] " in ln else ln
-                    return msg.strip()[:180]
+                    return msg.strip()[:220]
         except OSError:
             continue
     return ""
+
+
+def _agy_inspect_db_tail_error(cid, since_ms=0):
+    """Inspect the latest step in conversations/<cid>.db (read-only) for silent ERROR_MESSAGE (step_type=17)."""
+    if not cid:
+        return ""
+    since_ms = int(since_ms or 0)
+    cands = []
+    for base in (AGY, AGY_CLI_HOME):
+        if not base:
+            continue
+        dbp = os.path.join(base, "conversations", f"{cid}.db")
+        try:
+            db_st = os.stat(dbp)
+        except OSError:
+            continue
+        eff_ms = int(db_st.st_mtime * 1000)
+        try:
+            wal_st = os.stat(dbp + "-wal")
+            eff_ms = max(eff_ms, int(wal_st.st_mtime * 1000))
+        except OSError:
+            pass
+        cands.append((eff_ms, dbp))
+    if not cands:
+        return ""
+    cands.sort(reverse=True)
+    eff_ms, dbp = cands[0]
+    if since_ms > 0 and eff_ms < since_ms - 500:
+        return ""
+    con = None
+    try:
+        uri = pathlib.Path(dbp).as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=0.4)
+        row = con.execute("SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx DESC LIMIT 1").fetchone()
+    except Exception:
+        return ""
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    if not row or int(row[1] or 0) != 17:
+        return ""
+    payload = row[3]
+    txt = bytes(payload).decode("utf-8", errors="ignore") if isinstance(payload, (bytes, bytearray)) else str(payload or "")
+    if not txt:
+        return "Agent execution terminated due to error."
+    m = re.search(
+        r"((?:NOT_FOUND|RESOURCE_EXHAUSTED|INTERNAL|UNAVAILABLE|DEADLINE_EXCEEDED|PERMISSION_DENIED|[A-Z_]+)\s*\(code\s*\d{3}\)[^\x00-\x1f]{0,180})",
+        txt,
+    )
+    if m:
+        return m.group(1).strip()[:220]
+    m2 = re.search(r'"message"\s*:\s*"([^"]+)"', txt)
+    if m2:
+        return m2.group(1).strip()[:220]
+    if "agent execution terminated due to error" in txt.lower():
+        return "Agent execution terminated due to error."
+    return ""
+
+
+def _agy_collect_acp_error(cid, stderr_lines=None, since_ms=0, pid=0):
+    """Collect recent ACP error from stderr/logs, falling back to session SQLite tail."""
+    return _agy_recent_acp_error(stderr_lines, since_ms=since_ms, pid=pid) or _agy_inspect_db_tail_error(cid, since_ms=since_ms)
 
 
 def _agy_transcript_tail_running(cid, max_age_s=ACTIVE_EXEC_WINDOW_S):
@@ -3227,7 +3401,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                                             durationMs=int(time.time() * 1000) - turn_started_ms)
                             break
                         tail = " | ".join(stderr_lines)
-                        acp_err = _agy_recent_acp_error(stderr_lines, since_ms=leg_started_ms)
+                        acp_err = _agy_collect_acp_error(cid, stderr_lines, since_ms=leg_started_ms, pid=(getattr(proc, "pid", 0) or 0))
                         err_base = acp_err or f"ACP 进程意外退出 (code={proc.returncode}): {tail or '无输出'}"
                         resumed, new_err = _try_auto_resume(err_base, need_respawn=True)
                         if resumed:
@@ -3318,7 +3492,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                                         durationMs=int(time.time() * 1000) - turn_started_ms)
                         break
                     tail = " | ".join(stderr_lines)
-                    acp_err = _agy_recent_acp_error(stderr_lines, since_ms=leg_started_ms)
+                    acp_err = _agy_collect_acp_error(cid, stderr_lines, since_ms=leg_started_ms, pid=(getattr(proc, "pid", 0) or 0))
                     err_base = acp_err or f"ACP 连接已关闭: {tail or '无输出'}"
                     resumed, new_err = _try_auto_resume(err_base, need_respawn=True)
                     if resumed:
@@ -3351,27 +3525,50 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                 premature = False
                 err_detail = ""
                 if not was_steer_cancel and not state.get("cancel_sent"):
-                    with _agy_stream_lock:
-                        st_now = dict(_agy_live_state.get(cid) or {})
-                    has_final_live_text = bool((st_now.get("text") or "").strip() and not st_now.get("msg_boundary"))
-                    pr_now = st_now.get("planReview")
-                    has_pending_review = bool(isinstance(pr_now, dict) and pr_now.get("plan") and not pr_now.get("approved"))
-                    has_pending_ix = bool(_ix_mgr().list_pending(session_id=cid, agent="agy"))
-                    tail_chk = _agy_inspect_turn_tail(cid)
-                    if not (tail_chk["complete"] or has_final_live_text or has_pending_review or has_pending_ix):
-                        time.sleep(0.25)
+                    proc_pid = (getattr(proc, "pid", 0) or 0) if proc else 0
+
+                    def _snap_completion():
                         with _agy_stream_lock:
-                            st_now = dict(_agy_live_state.get(cid) or {})
-                        has_final_live_text = bool((st_now.get("text") or "").strip() and not st_now.get("msg_boundary"))
-                        tail_chk = _agy_inspect_turn_tail(cid)
-                    if not (tail_chk["complete"] or has_final_live_text or has_pending_review or has_pending_ix):
-                        acp_err = _agy_recent_acp_error(stderr_lines, since_ms=leg_started_ms)
-                        err_detail = acp_err or f"模型流在工具步骤 ({tail_chk['last_type']}) 后意外中止"
-                        resumed, new_err = _try_auto_resume(err_detail, need_respawn=(proc.poll() is not None))
-                        if resumed:
-                            continue
-                        err_detail = new_err or err_detail
-                        premature = True
+                            st_snap = dict(_agy_live_state.get(cid) or {})
+                        ltxt = str(st_snap.get("text") or "").strip()
+                        lis_err = _agy_looks_like_acp_error_text(ltxt)
+                        has_live = bool(ltxt and not st_snap.get("msg_boundary") and not lis_err)
+                        pr_snap = st_snap.get("planReview")
+                        has_rev = bool(isinstance(pr_snap, dict) and pr_snap.get("plan") and not pr_snap.get("approved"))
+                        has_ix = bool(_ix_mgr().list_pending(session_id=cid, agent="agy"))
+                        t_chk = _agy_inspect_turn_tail(cid)
+                        t_fresh = bool(
+                            t_chk["complete"]
+                            and t_chk["last_type"] != "EMPTY"
+                            and (t_chk["last_ts"] == 0 or t_chk["last_ts"] >= leg_started_ms - 2000)
+                        )
+                        return ltxt, lis_err, has_live, has_rev, has_ix, t_chk, t_fresh
+
+                    live_txt, live_is_err, has_final_live_text, has_pending_review, has_pending_ix, tail_chk, tail_fresh_complete = _snap_completion()
+                    explicit_err = ""
+                    if not tail_fresh_complete and not has_pending_review and not has_pending_ix:
+                        explicit_err = _agy_collect_acp_error(cid, stderr_lines, since_ms=leg_started_ms, pid=proc_pid)
+                        if (not has_final_live_text) or live_is_err or explicit_err:
+                            time.sleep(0.25)
+                            live_txt, live_is_err, has_final_live_text, has_pending_review, has_pending_ix, tail_chk, tail_fresh_complete = _snap_completion()
+                            explicit_err = _agy_collect_acp_error(cid, stderr_lines, since_ms=leg_started_ms, pid=proc_pid) or explicit_err
+                    if not tail_fresh_complete and not has_pending_review and not has_pending_ix:
+                        explicit_err = explicit_err or (live_txt[:220] if live_is_err else "")
+                        if explicit_err or not has_final_live_text:
+                            if live_is_err:
+                                with _agy_stream_lock:
+                                    st_cl = _agy_live_state.get(cid)
+                                    if isinstance(st_cl, dict):
+                                        st_cl["text"] = ""
+                                        st_cl["msg_boundary"] = False
+                                _wal.update("agy", cid, text="")
+                            err_detail = explicit_err or f"模型流在工具步骤 ({tail_chk['last_type']}) 后意外中止"
+                            need_respawn = (proc.poll() is not None) or _agy_err_needs_respawn(err_detail)
+                            resumed, new_err = _try_auto_resume(err_detail, need_respawn=need_respawn)
+                            if resumed:
+                                continue
+                            err_detail = new_err or err_detail
+                            premature = True
 
                 if premature and not state.get("cancel_sent"):
                     reason = f"模型执行中途异常中断（{err_detail[:160]}），已保留当前进度"
