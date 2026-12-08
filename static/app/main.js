@@ -2500,11 +2500,35 @@
     return { text: remText, steps: remSteps, stepCount: remStepCount };
   }
 
+  const ATT_MANIFEST_BLOCK_RE = /(?:^|\r?\n)[ \t]*\[附件列表\][ \t]*\r?\n(?:-[ \t]+(?:\[(?:图片|文件)\][ \t]+)?[^\r\n]+?[ \t]+\([^)\r\n]+?,[ \t]*[0-9]+(?:\.[0-9]+)?[ \t]*(?:B|KB|MB)\)[ \t]*->[ \t]*`?[^\r\n`]+?`?[ \t]*(?:\r?\n|$))+/g;
+  const ATT_EXCERPT_BLOCK_RE = /(?:^|\r?\n)\[附件(?:文件内容|预览):[ \t][^\r\n]+\]\r?\n```[^\r\n]*\r?\n[\s\S]*?\r?\n```[ \t]*(?=\r?\n|$)/g;
+  const ATT_ONLY_PLACEHOLDERS = new Set([
+    '请查看以下附件并结合上下文处理。',
+    '请查看以下附件文件并处理。',
+    '（已发送附件）',
+    '（已添加附件）',
+  ]);
+
   function isSystemNoticeMsg(m) {
     if (!m) return false;
     if (m.role === 'system' || m.type === 'notice') return true;
     const t = String(m.text || '').trim();
     return /^\[Notice\]\s+/i.test(t) && (m.type === 'bridge' || t.includes('All your subagents and background tasks have been stopped'));
+  }
+
+  function isHiddenInternalNoticeMsg(m) {
+    if (!isSystemNoticeMsg(m)) return false;
+    return /all your subagents and background tasks have been stopped/i.test(String(m.text || ''));
+  }
+
+  function cleanUserDisplayText(text, hasAtts) {
+    let out = String(text || '');
+    if (out.includes('[附件列表]') || out.includes('[附件文件内容:') || out.includes('[附件预览:')) {
+      out = out.replace(ATT_MANIFEST_BLOCK_RE, '\n').replace(ATT_EXCERPT_BLOCK_RE, '\n');
+    }
+    out = out.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    if (hasAtts && ATT_ONLY_PLACEHOLDERS.has(out)) return '';
+    return out;
   }
 
   function formatNoticeText(text) {
@@ -2523,7 +2547,9 @@
     const stSum = lastSt ? `${lastSt.id || ''}:${String(lastSt.summary || '').slice(0, 32)}` : '';
     const attSig = (m.attachments || []).map((a) => (a && (a.id || a.url || a.rawPath || a.name)) || '').join(',');
     const isMsgLive = Boolean(m.role !== 'user' && m.status === 'inProgress' && isLiveExecutionActive() && msgData && msgData.length && msgData[msgData.length - 1] === m);
-    return `${m.role}|${kind}|${m.ts}|${(m.text || '').length}|${full.length}|${m.truncated ? 1 : 0}|${stepsN}|${stSum}|${isMsgLive ? 1 : 0}|${qSt}|${pSt}|${attSig}|${partSt}`;
+    const hasAtts = Boolean(m.attachments && m.attachments.length);
+    const dispLen = m.role === 'user' ? cleanUserDisplayText(m.text || '', hasAtts).length : (m.text || '').length;
+    return `${m.role}|${kind}|${m.ts}|${dispLen}|${full.length}|${m.truncated ? 1 : 0}|${stepsN}|${stSum}|${isMsgLive ? 1 : 0}|${qSt}|${pSt}|${attSig}|${partSt}`;
   }
 
   function msgPlanSig(m, allowPlanSteps = true) {
@@ -2675,6 +2701,9 @@
     const imgIco = (window.ABUI && UI.icon) ? UI.icon('image', { size: 12 }) : ICON_CLIP;
     const items = atts.map((a) => {
       if (!a) return '';
+      if (!(a.url || a.previewUrl || a.id)) {
+        return `<span class="msg-att-chip">${ICON_CLIP}<span>${esc(a.name || '附件')}</span><span style="opacity:.6;font-size:11px">${fmtBytes(a.size || 0)}</span></span>`;
+      }
       const rawUrl = nodePath(a.url || ('/api/attachments/' + encodeURIComponent(a.id || '')));
       const rawDl = a.downloadUrl
         ? nodePath(a.downloadUrl)
@@ -2694,14 +2723,17 @@
     return `<div class="msg-atts">${items}</div>`;
   }
 
-  function bubbleHtml(m) {
+  function bubbleHtml(m, overrideText) {
     const hasIdx = m.idx !== undefined && m.idx !== null;
     const full = (m.truncated && hasIdx) ? fullTextByKey.get(fullKey(cur, m.idx)) : null;
-    if (m.truncated && full == null) {
+    if (m.truncated && full == null && overrideText === undefined) {
       const btn = hasIdx
         ? `<button type="button" class="ab-btn expand-msg-btn" onclick="expandMsg(${Number(m.idx)}, this)">${ICON_CHEV_D_SM}<span>展开全文 · ${m.full_len || '?'} 字</span></button>`
         : `<span style="opacity:.6">（内容较长，刷新后可展开全文）</span>`;
       return md(m.text) + `<div class="load-older" style="margin-top:8px">${btn}</div>`;
+    }
+    if (overrideText !== undefined) {
+      return md((full != null ? cleanUserDisplayText(full, Boolean(m.attachments && m.attachments.length)) : overrideText) || '');
     }
     return md(full != null ? full : (m.text || ''));
   }
@@ -2761,18 +2793,20 @@
       if (ps) el.appendChild(ps);
     }
 
-    const rawText = (m.idx != null && fullTextByKey.get(fullKey(cur, m.idx))) || m.text || '';
-    if (rawText || (m.attachments && m.attachments.length)) {
+    const origRawText = (m.idx != null && fullTextByKey.get(fullKey(cur, m.idx))) || m.text || '';
+    const hasAtts = Boolean(m.attachments && m.attachments.length);
+    const rawText = isUser ? cleanUserDisplayText(origRawText, hasAtts) : origRawText;
+    if (rawText || hasAtts) {
       const bubble = document.createElement('div');
       bubble.className = 'bubble';
-      if (m.attachments && m.attachments.length) {
+      if (hasAtts) {
         const tmp = document.createElement('div');
         tmp.innerHTML = msgAttsHtml(m.attachments);
         if (tmp.firstChild) bubble.appendChild(tmp.firstChild);
       }
       if (rawText) {
         const inner = document.createElement('div');
-        inner.innerHTML = bubbleHtml(m);
+        inner.innerHTML = bubbleHtml(m, isUser ? rawText : undefined);
         while (inner.firstChild) bubble.appendChild(inner.firstChild);
       }
       el.appendChild(bubble);
@@ -2833,8 +2867,9 @@
   function renderMsgs() {
     const listEl = document.getElementById('msgList');
     if (!listEl) return;
-    const start = Math.max(0, msgData.length - msgCount);
-    const slice = msgData.slice(start);
+    const visibleData = msgData.filter((m) => m && !isHiddenInternalNoticeMsg(m));
+    const start = Math.max(0, visibleData.length - msgCount);
+    const slice = visibleData.slice(start);
     const pendSlice = pendingMsgs.filter((p) => p.cid === cur);
 
     if (!slice.length && !pendSlice.length) {
@@ -2869,11 +2904,11 @@
     const allowedPlanSet = new Set();
     const suppressLastTurnPlan = hasActiveLivePlanSteps();
     let lastUserInData = -1;
-    for (let i = msgData.length - 1; i >= 0; i--) {
-      if (msgData[i] && msgData[i].role === 'user') { lastUserInData = i; break; }
+    for (let i = visibleData.length - 1; i >= 0; i--) {
+      if (visibleData[i] && visibleData[i].role === 'user') { lastUserInData = i; break; }
     }
     let turnCandidate = null;
-    msgData.forEach((m, idx) => {
+    visibleData.forEach((m, idx) => {
       if (!m) return;
       if (m.role === 'user') {
         if (turnCandidate) allowedPlanSet.add(turnCandidate);
@@ -2914,7 +2949,10 @@
 
     pendSlice.forEach((p) => {
       const key = 'pend_' + p.mid;
-      const sig = `${p.done ? 1 : 0}|${p.queued ? 1 : 0}|${(p.text || '').length}|${(p.attachments || []).length}`;
+      const hasPendAtts = Boolean(p.attachments && p.attachments.length);
+      const pendDisplay = cleanUserDisplayText(p.text || '', hasPendAtts);
+      const pendCopyTxt = cleanUserDisplayText(p.rawText != null ? String(p.rawText) : String(p.text || ''), hasPendAtts);
+      const sig = `${p.done ? 1 : 0}|${p.queued ? 1 : 0}|${pendDisplay.length}|${(p.attachments || []).length}`;
       const prev = existingMap.get(key);
       if (prev && prev.dataset.msgSig === sig) {
         desiredNodes.push(prev);
@@ -2926,13 +2964,12 @@
         const stIcon = p.done
           ? `<span class="dd-opt-row" style="gap:3px;color:var(--ok)" title="已送达">${ICON_CHECK_SM}</span>`
           : (p.queued ? `<span class="dd-opt-row" style="gap:3px;color:var(--warn)" title="离线排队中，恢复网络后自动发送">${ICON_CLOCK_SM}</span>` : '<span class="s-run-dot" title="发送中"></span>');
-        const footHtml = UI.msgFooter({ ts: p.ts || Date.now(), showCopy: true, showQuote: true, statusHtml: stIcon });
-        el.innerHTML = `<div class="bubble" style="opacity:.72">${msgAttsHtml(p.attachments)}${md(p.text)}</div>${footHtml}`;
-        const pendTxt = p.rawText != null ? String(p.rawText) : String(p.text || '');
+        const footHtml = UI.msgFooter({ ts: p.ts || Date.now(), showCopy: !!pendCopyTxt, showQuote: !!pendCopyTxt, statusHtml: stIcon });
+        el.innerHTML = `<div class="bubble" style="opacity:.72">${msgAttsHtml(p.attachments)}${pendDisplay ? md(pendDisplay) : ''}</div>${footHtml}`;
         const cp = el.querySelector('[data-act="copy"]');
-        if (cp) cp.onclick = () => copyPlainText(pendTxt, '已复制');
+        if (cp) cp.onclick = () => copyPlainText(pendCopyTxt, '已复制');
         const qt = el.querySelector('[data-act="quote"]');
-        if (qt) qt.onclick = () => addComposerContextChip({ kind: 'quote', title: '引用消息', content: pendTxt });
+        if (qt) qt.onclick = () => addComposerContextChip({ kind: 'quote', title: '引用消息', content: pendCopyTxt });
         desiredNodes.push(el);
       }
     });
@@ -7846,13 +7883,16 @@
         box.dataset.splitId = splitTarget.id || '';
         box.dataset.splitWs = j.ws || '';
         const mdCtx = { nodeId: splitTarget.node, agent: splitTarget.tab, cid: splitTarget.id, ws: j.ws || '' };
-        box.innerHTML = (j.messages || []).map((m) => {
+        box.innerHTML = (j.messages || []).filter((m) => m && !isHiddenInternalNoticeMsg(m)).map((m) => {
           if (isSystemNoticeMsg(m)) {
             const cleanTxt = formatNoticeText(m.text);
             return `<div class="msg notice"><div class="notice-bar" title="${esc(cleanTxt)}" onclick="this.classList.toggle('expanded')">${ICON_INFO_SM}<span class="notice-txt">${esc(cleanTxt)}</span></div></div>`;
           }
+          const isU = m.role === 'user';
+          const hasA = Boolean(m.attachments && m.attachments.length);
+          const dispTxt = isU ? cleanUserDisplayText(m.text || '', hasA) : (m.text || '');
           const agoHtml = UI.msgFooter({ ts: m.ts || 0, showCopy: false, showQuote: false });
-          return `<div class="msg ${m.role === 'user' ? 'user' : 'model'}"><div class="bubble">${md(m.text || '', mdCtx)}</div>${agoHtml}</div>`;
+          return `<div class="msg ${isU ? 'user' : 'model'}"><div class="bubble">${hasA ? msgAttsHtml(m.attachments) : ''}${dispTxt ? md(dispTxt, mdCtx) : ''}</div>${agoHtml}</div>`;
         }).join('') || '<div class="side-empty">暂无记录</div>';
         decorateCodeBlocks(box);
         box.scrollTop = box.scrollHeight;

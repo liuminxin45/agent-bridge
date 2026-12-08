@@ -989,6 +989,7 @@ html[data-theme="dark"] .agent-tab.active .tab-logo { color: #ffffff; }
 .bubble th { background: var(--bg-surface-2); font-weight: 700; }
 
 .msg-atts { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 8px; }
+.msg-atts:last-child { margin-bottom: 0; }
 .msg-att-media {
   display: inline-flex;
   flex-direction: column;

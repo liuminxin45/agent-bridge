@@ -1751,18 +1751,24 @@ def session_recover(agent, sid, action, prompt=""):
         else:
             import wb_api
             msgs = (wb_api.transcript(sid, 20) or {}).get("messages") or []
-        last_u = next((m.get("text") for m in reversed(msgs) if m.get("role") == "user" and (m.get("text") or "").strip()), "")
-        if not last_u:
+        last_u_msg = next(
+            (m for m in reversed(msgs) if isinstance(m, dict) and m.get("role") == "user" and ((m.get("text") or "").strip() or m.get("attachments"))),
+            None,
+        )
+        if not last_u_msg:
             raise ValueError("未找到上一条可重发的用户消息")
-        send_text = last_u
+        send_text = str(last_u_msg.get("text") or "").strip()
+        retry_atts = [a.get("id") for a in (last_u_msg.get("attachments") or []) if isinstance(a, dict) and a.get("id")]
+    else:
+        retry_atts = []
 
     if agent == "agy":
-        res = agy_send(sid, send_text)
+        res = agy_send(sid, send_text, attachments=retry_atts or None)
     elif agent == "codex":
-        res = codex_send(sid, send_text)
+        res = codex_send(sid, send_text, attachments=retry_atts or None)
     elif agent == "workbuddy":
         import wb_api
-        res = wb_api.send(sid, send_text, mid="rec_" + uuid.uuid4().hex[:10])
+        res = wb_api.send(sid, send_text, mid="rec_" + uuid.uuid4().hex[:10], attachments=retry_atts or None)
     else:
         raise ValueError("未知 Agent 类型")
     ok = bool(res.get("ok", True))
@@ -4650,6 +4656,7 @@ def _agy_single_session_meta(cid):
         db_ext_run = (("RUNNING" in st) or bool(nfi)) and ((int(time.time() * 1000) - prog_ts) <= ACTIVE_EXEC_WINDOW_S * 1000)
         ext_run = (not bridge_run) and (db_ext_run or (not inter_chk and _agy_transcript_tail_running(cid)))
         live_source = "bridge" if bridge_run else ("desktop" if ext_run else "")
+        inter_info = None
         if bridge_run or ext_run:
             live = "running"
         elif killed:
@@ -4845,6 +4852,7 @@ def _collect_uncached(visible_only=True, archived_only=False):
         db_ext_run = (("RUNNING" in st) or bool(nfi)) and ((int(time.time() * 1000) - prog_ts) <= ACTIVE_EXEC_WINDOW_S * 1000)
         ext_run = (not bridge_run) and (db_ext_run or (not inter_chk and tail_ext_run))
         live_source = "bridge" if bridge_run else ("desktop" if ext_run else "")
+        inter_info = None
         if bridge_run or ext_run:
             live = "running"
         elif killed:
@@ -4953,10 +4961,27 @@ def _collect_uncached(visible_only=True, archived_only=False):
     return running + draft_rows + others
 
 
-def _is_bridge_msg(content):
-    """agentapi send-message 的消息：sender=system 或 sender=<会话id>（无 /task-N，排除子 agent 通知）。"""
+def _is_bridge_msg(content, cid=""):
+    """agentapi send-message 或父级系统消息：sender=system 或 sender=<当前会话id>（排除 /task-N 与子代理回信）。"""
     m = re.search(r"sender=(\S+)", content)
-    return bool(m) and "/task-" not in m.group(1) and "[Message]" in content
+    if not m or "[Message]" not in content:
+        return False
+    sender = m.group(1)
+    if "/task-" in sender:
+        return False
+    if sender == "system":
+        return True
+    if cid:
+        return sender == cid
+    return not re.fullmatch(r"[0-9a-fA-F-]{32,36}", sender)
+
+
+def _is_hidden_internal_notice(content):
+    """过滤 Antigravity 内部生命周期重启/子代理终止提示，避免界面堆叠英文胶囊。"""
+    s = str(content or "").strip()
+    if not re.match(r"^\[Notice\]\s*", s, re.I):
+        return False
+    return "all your subagents and background tasks have been stopped" in s.lower()
 
 
 def _with_idx(out):
@@ -5265,7 +5290,7 @@ def read_transcript_bundle(cid, limit=100, full=False):
                     if o.get("model"):
                         last_model = o.get("model")
 
-                    is_bridge = (typ == "SYSTEM_MESSAGE" and _is_bridge_msg(content))
+                    is_bridge = (typ == "SYSTEM_MESSAGE" and _is_bridge_msg(content, cid=cid))
                     is_user = typ == "USER_INPUT" and src == "USER_EXPLICIT"
                     is_final = typ == "PLANNER_RESPONSE" and bool(content)
 
@@ -5351,6 +5376,8 @@ def read_transcript_bundle(cid, limit=100, full=False):
                         if not content or content.startswith("[plan review]"):
                             continue
                         if re.match(r"^\[Notice\]\s*", content, re.I):
+                            if _is_hidden_internal_notice(content):
+                                continue
                             if out and out[-1].get("type") == "notice" and out[-1].get("text") == content:
                                 continue
                             out.append({
@@ -6158,6 +6185,33 @@ def _codex_item_to_step(it_type, obj, ts_ms, fallback_id=""):
     return None
 
 
+_CODEX_INJECTED_TAG_RE = re.compile(
+    r"^<(environment_context|INSTRUCTIONS|permissions instructions|collaboration_mode|turn_aborted|user_instructions)\b[\s\S]*?</(?:environment_context|INSTRUCTIONS|permissions instructions|collaboration_mode|turn_aborted|user_instructions)>\s*$",
+    re.I,
+)
+
+
+def _is_codex_injected_user_text(text):
+    """识别 Codex 注入的系统/指令伪 user 文本块，避免污染对话历史。"""
+    t = str(text or "").strip()
+    if not t:
+        return False
+    if t.startswith("<") and ">" in t[:200] and t.endswith(">"):
+        return True
+    if t.startswith("# AGENTS.md instructions for ") and "<INSTRUCTIONS>" in t:
+        return True
+    return bool(_CODEX_INJECTED_TAG_RE.match(t))
+
+
+def _clean_codex_user_text(text, has_atts=False):
+    """当用户消息附带图片时移除 Codex 自动拼接的 `<image name=[Image #N]>` 占位行。"""
+    t = str(text or "").strip()
+    if not has_atts or not t:
+        return t
+    t = re.sub(r"(?:^|\r?\n)<image\s+name=\[Image #\d+\]>\s*(?=\r?\n|$)", "\n", t)
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
+
+
 def _items_from_sqlite(h, tid, limit, full=False):
     codex_mode = str(_codex_prefs_get(tid).get("mode") or "default").strip()
     out = []
@@ -6215,8 +6269,9 @@ def _items_from_sqlite(h, tid, limit, full=False):
                     if loc_att:
                         _append_unique_atts(msg_atts, [loc_att])
             text = "\n".join(parts).strip()
+            text = _clean_codex_user_text(text, has_atts=bool(msg_atts))
             # 过滤系统注入的上下文消息
-            if (not text and not msg_atts) or (text.startswith("<") and ">" in text[:200] and text.endswith(">")):
+            if (not text and not msg_atts) or _is_codex_injected_user_text(text):
                 continue
             if pending_gen_atts:
                 _flush_pending_gen_atts(out, last_user_pos, pending_gen_atts, pending_steps, pending_step_count, last_gen_ts)
@@ -6365,12 +6420,19 @@ def _items_from_rollout(path, limit, full=False, tid_hint=""):
                 if c.get("type") in ("input_text", "output_text", "text"):
                     parts.append(c.get("text", ""))
             text = "\n".join(parts).strip()
-            if not text or (text.startswith("<") and ">" in text[:200] and text.endswith(">")):
+            is_u = (p["role"] == "user")
+            msg_atts = []
+            for c in p.get("content", []):
+                if is_u and isinstance(c, dict) and c.get("type") in ("localImage", "local_image") and c.get("path"):
+                    loc_att = _codex_local_image_attachment(tid_hint, c.get("path"))
+                    if loc_att:
+                        _append_unique_atts(msg_atts, [loc_att])
+            if is_u:
+                text = _clean_codex_user_text(text, has_atts=bool(msg_atts))
+            if (not text and not msg_atts) or (is_u and _is_codex_injected_user_text(text)):
                 continue
             if len(text) > cap:
                 text = text[:cap] + "\n\n…（内容过长已截断）"
-            is_u = (p["role"] == "user")
-            msg_atts = []
             if is_u:
                 if pending_gen_atts:
                     _flush_pending_gen_atts(out, last_user_pos, pending_gen_atts, pending_steps, pending_step_count, last_gen_ts)
@@ -8466,7 +8528,7 @@ def agy_goal(cid):
                     txt = re.sub(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT)>.*?</\1>", "", txt, flags=re.S).strip()
                     if txt.startswith("/goal"):
                         goal = {"objective": txt[5:].strip(), "status": "active", "updatedAt": _iso_ms(o.get("created_at"))}
-                elif typ == "SYSTEM_MESSAGE" and _is_bridge_msg(content) and "/goal" in content \
+                elif typ == "SYSTEM_MESSAGE" and _is_bridge_msg(content, cid=cid) and "/goal" in content \
                         :
                     m = re.search(r"content=([\s\S]*?)\s*</SYSTEM_MESSAGE>", content)
                     t = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", m.group(1) if m else "", flags=re.S).strip()

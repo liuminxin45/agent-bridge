@@ -16,7 +16,7 @@ import re
 import threading
 import time
 import uuid
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, "data")
@@ -474,49 +474,171 @@ def build_text_with_attachments(text, attachment_ids):
     return "\n\n".join(p for p in parts if p), metas
 
 
-def attach_sidecar_to_msgs(cid, msgs):
-    """把本地记录的附件元数据匹配回对应 user 消息，供前端气泡渲染图片与文件标签。"""
-    recs = get_msg_attachments(cid)
-    if not recs or not msgs:
-        return msgs
-    used = set()
-    user_msgs = [m for m in msgs if m.get("role") == "user"]
-    for m in user_msgs:
-        ts = int(m.get("ts") or 0)
-        txt = re.sub(r"\s+", " ", str(m.get("text") or "")).strip()
-        best_i, best_score = -1, 1e18
-        for i, rec in enumerate(recs):
-            if i in used:
+_ATT_MANIFEST_BLOCK_RE = re.compile(
+    r"(?:^|\r?\n)[ \t]*\[附件列表\][ \t]*\r?\n"
+    r"((?:-[ \t]+(?:\[(?:图片|文件)\][ \t]+)?[^\r\n]+?[ \t]+\([^)\r\n]+?,[ \t]*[0-9]+(?:\.[0-9]+)?[ \t]*(?:B|KB|MB)\)[ \t]*->[ \t]*`?[^\r\n`]+?`?[ \t]*(?:\r?\n|$))+)"
+)
+_ATT_MANIFEST_LINE_RE = re.compile(
+    r"^-[ \t]+(?:\[(?:图片|文件)\][ \t]+)?([^\r\n]+?)[ \t]+\(([^)\r\n]+?),[ \t]*([0-9]+(?:\.[0-9]+)?[ \t]*(?:B|KB|MB))\)[ \t]*->[ \t]*`?([^\r\n`]+?)`?[ \t]*$"
+)
+_ATT_EXCERPT_BLOCK_RE = re.compile(
+    r"(?:^|\r?\n)\[附件(?:文件内容|预览):[ \t][^\r\n]+\]\r?\n```[^\r\n]*\r?\n[\s\S]*?\r?\n```[ \t]*(?=\r?\n|$)"
+)
+_ATT_ONLY_PLACEHOLDERS = {
+    "请查看以下附件并结合上下文处理。",
+    "请查看以下附件文件并处理。",
+}
+
+
+def _parse_size_str(size_str):
+    m = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB)\s*$", str(size_str or ""), re.I)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    if unit == "KB":
+        return int(round(val * 1024))
+    if unit == "MB":
+        return int(round(val * 1024 * 1024))
+    return int(round(val))
+
+
+def strip_prompt_attachment_scaffolding(text, existing_atts=None):
+    """Strip AI-only `[附件列表]` & excerpt blocks from user message display text, recovering missing chips."""
+    raw = str(text or "")
+    if not raw or ("[附件列表]" not in raw and "[附件文件内容:" not in raw and "[附件预览:" not in raw and raw.strip() not in _ATT_ONLY_PLACEHOLDERS):
+        return raw, []
+
+    existing_ids = set()
+    existing_sigs = set()
+    for a in (existing_atts or []):
+        if not isinstance(a, dict):
+            continue
+        if a.get("id"):
+            existing_ids.add(str(a["id"]))
+        if a.get("name"):
+            existing_sigs.add((str(a.get("name") or ""), str(a.get("mime") or "").lower()))
+
+    recovered = []
+    rec_seen = set()
+
+    def _on_manifest_block(match):
+        block_lines = match.group(1).splitlines()
+        for ln in block_lines:
+            ml = _ATT_MANIFEST_LINE_RE.match(ln.strip())
+            if not ml:
                 continue
-            pref = rec.get("text_prefix") or ""
-            if pref and pref not in txt and txt[:40] not in pref:
-                continue
-            diff = abs(ts - int(rec.get("ts") or 0)) if ts else 0
-            if ts and diff > 180000:
-                continue
-            if diff < best_score:
-                best_score = diff
-                best_i = i
-        if best_i >= 0:
-            used.add(best_i)
-            existing = list(m.get("attachments") or [])
-            sidecar_atts = recs[best_i].get("attachments") or []
-            if not existing:
-                m["attachments"] = list(sidecar_atts)
-            else:
-                seen_k = {
-                    (a.get("id") or a.get("url") or a.get("rawPath"))
-                    for a in existing if isinstance(a, dict)
+            name = ml.group(1).strip()
+            mime = _detect_mime(name, ml.group(2).strip())
+            size_b = _parse_size_str(ml.group(3))
+            raw_path = ml.group(4).strip()
+            m_aid = re.search(r"(?<![A-Za-z0-9_])(att_[a-f0-9]{16})(?=[_./\\]|$)", raw_path)
+            aid = m_aid.group(1) if m_aid else ""
+
+            att_obj = None
+            if aid:
+                if aid in existing_ids or aid in rec_seen:
+                    continue
+                meta, _ = get_attachment(aid)
+                if meta:
+                    att_obj = _compact_meta(meta)
+            if att_obj is None:
+                sig = (name, mime.lower())
+                if (aid and aid in existing_ids) or sig in existing_sigs:
+                    continue
+                att_obj = {
+                    "name": name,
+                    "mime": mime,
+                    "size": size_b,
+                    "is_image": mime in IMAGE_MIMES,
+                    "rawPath": raw_path,
                 }
-                for a in sidecar_atts:
-                    if not isinstance(a, dict):
-                        continue
-                    k = a.get("id") or a.get("url") or a.get("rawPath")
-                    if k and k in seen_k:
-                        continue
-                    if k:
-                        seen_k.add(k)
-                    existing.append(a)
-                m["attachments"] = existing
+                if aid:
+                    att_obj["id"] = aid
+                if os.path.isfile(raw_path):
+                    att_obj["url"] = "/api/local-file?path=" + quote(raw_path, safe="") + "&mode=raw"
+
+            dedup_k = att_obj.get("id") or att_obj.get("url") or att_obj.get("rawPath") or f"{name}|{size_b}"
+            if dedup_k not in rec_seen:
+                rec_seen.add(dedup_k)
+                recovered.append(att_obj)
+        return "\n"
+
+    cleaned = _ATT_MANIFEST_BLOCK_RE.sub(_on_manifest_block, raw)
+    cleaned = _ATT_EXCERPT_BLOCK_RE.sub("\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+    if (existing_atts or recovered) and cleaned in _ATT_ONLY_PLACEHOLDERS:
+        cleaned = ""
+    return cleaned, recovered
+
+
+def attach_sidecar_to_msgs(cid, msgs):
+    """把本地记录的附件元数据匹配回对应 user 消息，并清理面向 AI 的附件清单文本以还原整洁用户气泡。"""
+    if not msgs:
+        return msgs
+    recs = get_msg_attachments(cid)
+    user_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") == "user"]
+    if recs:
+        used = set()
+        for m in user_msgs:
+            ts = int(m.get("ts") or 0)
+            txt = re.sub(r"\s+", " ", str(m.get("text") or "")).strip()
+            best_i, best_score = -1, 1e18
+            for i, rec in enumerate(recs):
+                if i in used:
+                    continue
+                pref = rec.get("text_prefix") or ""
+                if pref and pref not in txt and txt[:40] not in pref:
+                    continue
+                diff = abs(ts - int(rec.get("ts") or 0)) if ts else 0
+                if ts and diff > 180000:
+                    continue
+                if diff < best_score:
+                    best_score = diff
+                    best_i = i
+            if best_i >= 0:
+                used.add(best_i)
+                existing = list(m.get("attachments") or [])
+                sidecar_atts = recs[best_i].get("attachments") or []
+                if not existing:
+                    m["attachments"] = list(sidecar_atts)
+                else:
+                    seen_k = {
+                        (a.get("id") or a.get("url") or a.get("rawPath"))
+                        for a in existing if isinstance(a, dict)
+                    }
+                    for a in sidecar_atts:
+                        if not isinstance(a, dict):
+                            continue
+                        k = a.get("id") or a.get("url") or a.get("rawPath")
+                        if k and k in seen_k:
+                            continue
+                        if k:
+                            seen_k.add(k)
+                        existing.append(a)
+                    m["attachments"] = existing
+
+    for m in user_msgs:
+        clean_t, rec_atts = strip_prompt_attachment_scaffolding(
+            m.get("text") or "",
+            existing_atts=m.get("attachments"),
+        )
+        m["text"] = clean_t
+        if rec_atts:
+            existing = list(m.get("attachments") or [])
+            seen_k = {
+                (a.get("id") or a.get("url") or a.get("rawPath") or f"{a.get('name', '')}|{a.get('size', 0)}")
+                for a in existing if isinstance(a, dict)
+            }
+            for a in rec_atts:
+                if not isinstance(a, dict):
+                    continue
+                k = a.get("id") or a.get("url") or a.get("rawPath") or f"{a.get('name', '')}|{a.get('size', 0)}"
+                if k in seen_k:
+                    continue
+                seen_k.add(k)
+                existing.append(a)
+            m["attachments"] = existing
     return msgs
 
