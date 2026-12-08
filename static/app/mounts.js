@@ -832,20 +832,55 @@
       if (hintEl) hintEl.style.display = 'none';
       return;
     }
+    const hintMsg = tab.directHintText || '直连加载较慢或目标禁止内嵌渲染';
     if (!hintEl) {
       hintEl = document.createElement('div');
       hintEl.id = 'webDirectHint';
       hintEl.className = 'web-direct-hint';
       hintEl.innerHTML =
-        `<div class="web-direct-hint-txt">直连加载较慢或目标禁止内嵌渲染</div>` +
+        `<div class="web-direct-hint-txt">${esc(hintMsg)}</div>` +
         `<div class="web-direct-hint-acts">` +
         `<button type="button" class="wm-test-act" onclick="BridgeMounts.toggleActiveMode('proxy')">切反代重试</button>` +
         `<button type="button" class="wm-test-act" onclick="BridgeMounts.openExternal()">新标签打开</button>` +
         `<button type="button" class="qt-icon-btn" title="关闭提示" aria-label="关闭提示" onclick="BridgeMounts.dismissDirectHint()">${ui().icon('close', { size: 12 })}</button>` +
         `</div>`;
       host.appendChild(hintEl);
+    } else {
+      const txtEl = hintEl.querySelector('.web-direct-hint-txt');
+      if (txtEl && txtEl.textContent !== hintMsg) txtEl.textContent = hintMsg;
     }
     hintEl.style.display = 'flex';
+  }
+
+  async function probeSlowDirectTab(tab) {
+    if (!tab || tab.loaded || tab.probingDirect || !tab.mount || !tab.mount.url) return;
+    tab.probingDirect = true;
+    try {
+      const r = await fetch(`${nodeApiPrefix(tab.nodeId)}/mounts/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: tab.mount.url,
+          directUrl: tab.src || '',
+          embedOrigin: window.location.origin,
+          useSystemProxy: tab.mount.useSystemProxy !== false,
+          insecureTls: tab.mount.insecureTls !== false,
+        }),
+      });
+      const j = await r.json();
+      if (!j || tab.loaded || !tab.showDirectHint) return;
+      if (j.frameBlocked) {
+        tab.directHintText = `目标禁止直连嵌入（${j.frameBlockReason || '防嵌套策略'}），可切反代重试`;
+      } else if (j.directReachable === false) {
+        tab.directHintText = j.directError || '目标仅监听本机回环或端口不可达，无法直连';
+      } else if (j.ok && !j.reachable) {
+        tab.directHintText = `目标不可达：${j.error || '连接失败'}`;
+      }
+      if (tab.key === activeTabKey) renderDirectHint();
+    } catch (e) {}
+    finally {
+      tab.probingDirect = false;
+    }
   }
 
   function startTabSlowTimer(tab) {
@@ -854,12 +889,14 @@
     tab.slowTimer = setTimeout(() => {
       tab.slowTimer = null;
       if (tab.loaded || tab.effectiveMode !== 'direct') return;
+      if (!tab.directHintText) tab.directHintText = '直连加载较慢或目标禁止内嵌渲染';
       tab.showDirectHint = true;
       if (tab.key === activeTabKey) {
         const curtain = ensureFrameCurtain(document.getElementById('webFrameHost'));
         if (curtain) curtain.classList.add('hidden');
       }
       renderDirectHint();
+      probeSlowDirectTab(tab);
     }, 4500);
   }
 
@@ -971,6 +1008,8 @@
         isCrossOrigin: plan.isCrossOrigin,
         loaded: false,
         showDirectHint: false,
+        directHintText: '',
+        probingDirect: false,
         slowTimer: null,
         liveTitle: m.name || m.id,
         livePath: src,
@@ -1143,6 +1182,8 @@
     tab.isCrossOrigin = plan.isCrossOrigin;
     tab.loaded = false;
     tab.showDirectHint = false;
+    tab.directHintText = '';
+    tab.probingDirect = false;
     tab.livePath = plan.src;
     tab.liveTitle = saved.name || saved.id;
     if (tab.key === activeTabKey) {
@@ -1259,11 +1300,14 @@
     if (resEl) { resEl.className = 'wm-test-res'; resEl.textContent = '正在从目标节点发起连通性测试…'; }
 
     try {
+      const directUrl = resolveDirectTargetUrl(nid, { url });
       const j = await fetch(`${nodeApiPrefix(nid)}/mounts/test`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           url,
+          directUrl,
+          embedOrigin: window.location.origin,
           useSystemProxy: sysChk ? sysChk.checked : true,
           insecureTls: tlsChk ? tlsChk.checked : true,
         }),
@@ -1273,12 +1317,13 @@
         const pxDesc = j.viaProxy && j.viaProxy !== 'direct' ? ` · 代理 ${j.viaProxy}` : ' · 直连';
         const titleDesc = j.title ? ` · 《${j.title}》` : '';
         if (resEl) {
-          if (j.frameBlocked) {
+          if (j.frameBlocked || j.directReachable === false) {
             resEl.className = 'wm-test-res warn';
             const recHtml = (modalOpenMode === 'direct')
               ? `<button type="button" class="wm-test-act" onclick="BridgeMounts.setModalMode('proxy')">切到兼容反代</button>`
               : '';
-            resEl.innerHTML = `<span>${esc(`可达 · HTTP ${j.status} · ${j.ms} ms${titleDesc} · ${j.recommendReason || '目标禁止 iframe 直连嵌入'}`)}</span>${recHtml}`;
+            const reason = j.recommendReason || (j.frameBlocked ? '目标禁止 iframe 直连嵌入' : j.directError) || '当前直连不可用';
+            resEl.innerHTML = `<span>${esc(`本机可达 · HTTP ${j.status} · ${j.ms} ms${titleDesc} · ${reason}`)}</span>${recHtml}`;
           } else {
             resEl.className = 'wm-test-res ok';
             resEl.textContent = `可达 · HTTP ${j.status} · ${j.ms} ms${pxDesc}${titleDesc}`;
@@ -1390,9 +1435,12 @@
     if (cmd === 'reload') {
       tab.loaded = false;
       tab.showDirectHint = false;
+      tab.directHintText = '';
+      tab.probingDirect = false;
       renderDirectHint();
       const curtain = ensureFrameCurtain(document.getElementById('webFrameHost'));
       if (curtain) curtain.classList.remove('hidden');
+      if (tab.effectiveMode === 'direct') startTabSlowTimer(tab);
       if (tab.isCrossOrigin) {
         tab.iframe.src = 'about:blank';
         setTimeout(() => { if (tab.iframe) tab.iframe.src = tab.src; }, 30);

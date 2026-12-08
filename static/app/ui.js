@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '7.0';
+  const VERSION = '7.1';
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({

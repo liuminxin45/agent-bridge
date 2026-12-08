@@ -1512,14 +1512,18 @@ html[data-theme="dark"] .wm-test-act:hover { color: #041e49; }
 .web-direct-hint {
   position: absolute;
   left: 50%;
-  bottom: 14px;
+  bottom: max(14px, env(safe-area-inset-bottom, 0px));
   transform: translateX(-50%);
   z-index: 6;
-  max-width: min(460px, calc(100% - 24px));
+  width: min(500px, calc(100% - 24px));
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 8px 10px 8px 12px;
+  justify-content: space-between;
+  gap: 8px 10px;
+  padding: 10px 12px;
   border-radius: 14px;
   background: var(--bg-elevated);
   border: 1px solid var(--line);
@@ -1528,15 +1532,18 @@ html[data-theme="dark"] .wm-test-act:hover { color: #041e49; }
   font-size: var(--text-sm);
 }
 .web-direct-hint-txt {
-  flex: 1;
+  flex: 1 1 200px;
   min-width: 0;
-  line-height: 1.35;
+  line-height: 1.4;
+  word-break: break-word;
 }
 .web-direct-hint-acts {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   flex-shrink: 0;
+  margin-left: auto;
 }
 .wm-adv {
   margin-top: 4px;

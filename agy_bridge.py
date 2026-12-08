@@ -10201,10 +10201,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/api/mounts/test":
             try:
+                embed_origin = str(data.get("embedOrigin") or self.headers.get("Origin") or "").strip()
+                if not embed_origin and self.headers.get("Host"):
+                    embed_origin = f"http://{self.headers.get('Host').strip()}"
                 res = probe_mount_url(
                     data.get("url", ""),
                     use_system_proxy=data.get("useSystemProxy", True),
                     insecure_tls=data.get("insecureTls", True),
+                    direct_url=data.get("directUrl", ""),
+                    embed_origin=embed_origin,
                 )
                 self._json(res)
             except Exception as e:

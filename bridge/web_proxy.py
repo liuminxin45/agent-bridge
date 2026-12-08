@@ -1485,23 +1485,175 @@ def _decode_body(raw_bytes, content_encoding):
 
 # ---------- Connectivity Probe ----------
 
-def _detect_frame_block(xfo, csp):
-    """Detect X-Frame-Options or CSP frame-ancestors headers blocking cross-origin iframe embedding."""
-    xfo_low = str(xfo or "").strip().lower()
-    if "deny" in xfo_low or "sameorigin" in xfo_low:
-        return True, f"X-Frame-Options: {str(xfo).strip()}"
+def _origin_base(raw_url):
+    try:
+        u = urlsplit(str(raw_url or "").strip())
+        if not u.scheme or not u.netloc:
+            return ""
+        host = (u.hostname or "").lower()
+        port = u.port or (443 if u.scheme.lower() == "https" else 80)
+        h_disp = f"[{host}]" if ":" in host else host
+        is_default = (u.scheme.lower() == "https" and port == 443) or (u.scheme.lower() == "http" and port == 80)
+        return f"{u.scheme.lower()}://{h_disp}" + ("" if is_default else f":{port}")
+    except Exception:
+        return ""
+
+
+def _origin_matches_csp_source(embed_origin, token, target_origin=""):
+    """Check whether embed_origin is permitted by a single CSP frame-ancestors source token."""
+    tok = str(token or "").strip().lower()
+    if not tok or tok == "'none'":
+        return False
+    if tok == "*":
+        return True
+    e_norm = _origin_base(embed_origin)
+    t_norm = _origin_base(target_origin)
+    if tok == "'self'":
+        return bool(e_norm and t_norm and e_norm == t_norm)
+    if tok.endswith(":") and "://" not in tok:
+        return bool(embed_origin and urlsplit(embed_origin).scheme.lower() == tok[:-1])
+    if not embed_origin:
+        return False
+    try:
+        eu = urlsplit(embed_origin)
+    except Exception:
+        return False
+    e_scheme = (eu.scheme or "").lower()
+    e_host = (eu.hostname or "").lower()
+    e_port = eu.port or (443 if e_scheme == "https" else 80 if e_scheme == "http" else None)
+
+    pat = tok
+    if "://" in pat:
+        p_scheme, rest = pat.split("://", 1)
+        if p_scheme != e_scheme:
+            return False
+    else:
+        rest = pat
+    rest = rest.split("/", 1)[0]
+    p_port = None
+    if rest.startswith("["):
+        end_b = rest.find("]")
+        if end_b == -1:
+            return False
+        p_host = rest[1:end_b]
+        after = rest[end_b + 1 :]
+        if after.startswith(":"):
+            p_port = after[1:]
+    else:
+        if ":" in rest:
+            p_host, p_port = rest.rsplit(":", 1)
+        else:
+            p_host = rest
+
+    if p_host.startswith("*."):
+        suffix = p_host[1:]
+        if not (e_host.endswith(suffix) and len(e_host) > len(suffix)):
+            return False
+    elif p_host != "*" and p_host != e_host:
+        return False
+
+    if p_port is None:
+        return True
+    if p_port == "*":
+        return True
+    try:
+        return e_port == int(p_port)
+    except ValueError:
+        return False
+
+
+def _detect_frame_block(xfo, csp, embed_origin="", target_origin=""):
+    """Detect whether X-Frame-Options or CSP frame-ancestors blocks embedding from embed_origin.
+
+    Per W3C CSP Level 2/3, when CSP ``frame-ancestors`` is present it supersedes ``X-Frame-Options``.
+    """
     csp_raw = str(csp or "")
     m = re.search(r"(?:^|;)\s*frame-ancestors\s+([^;]+)", csp_raw, re.I)
     if m:
         val = m.group(1).strip()
-        tokens = [t.strip().lower() for t in val.split() if t.strip()]
-        if "*" not in tokens:
-            return True, f"CSP frame-ancestors {val[:60]}"
+        tokens = [t.strip() for t in val.split() if t.strip()]
+        if any(_origin_matches_csp_source(embed_origin, tok, target_origin) for tok in tokens):
+            return False, ""
+        return True, f"CSP frame-ancestors {val[:60]}"
+
+    xfo_raw = str(xfo or "").strip()
+    xfo_low = xfo_raw.lower()
+    if "deny" in xfo_low:
+        return True, f"X-Frame-Options: {xfo_raw}"
+    if "sameorigin" in xfo_low:
+        e_norm = _origin_base(embed_origin)
+        t_norm = _origin_base(target_origin)
+        if e_norm and t_norm and e_norm == t_norm:
+            return False, ""
+        return True, f"X-Frame-Options: {xfo_raw}"
     return False, ""
 
 
-def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=10):
-    """Test reachability of a target URL using the exact proxy & TLS rules."""
+def _http_probe_once(start_url, use_system_proxy=True, insecure_tls=True, timeout=10):
+    """Execute HTTP GET (following up to 4 redirects) and return raw probe metrics & headers."""
+    cur_url = start_url
+    via_proxy = None
+    last_status = 0
+    raw_head = b""
+    ct = ""
+    ce = ""
+    xfo = ""
+    csp = ""
+    for _ in range(4):
+        u = urlsplit(cur_url)
+        scheme = (u.scheme or "http").lower()
+        netloc = u.netloc
+        path_qs = (u.path or "/") + ("?" + u.query if u.query else "")
+        px = resolve_proxy_for_url(cur_url, use_system_proxy=use_system_proxy)
+        hdrs = {
+            "Host": netloc,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AgentBridge/3.4",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "keep-alive",
+        }
+        pool, conn, resp, eff_px = _upstream_open(
+            scheme, netloc, path_qs, "GET", hdrs, None, px, insecure_tls, timeout
+        )
+        via_proxy = eff_px
+        reusable = False
+        try:
+            last_status = int(resp.status)
+            ct = resp.getheader("Content-Type") or ""
+            ce = resp.getheader("Content-Encoding") or ""
+            xfo = resp.getheader("X-Frame-Options") or ""
+            csp = resp.getheader("Content-Security-Policy") or ""
+            loc = resp.getheader("Location")
+            chunks = []
+            total = 0
+            while total < 65536:
+                c = resp.read1(16384)
+                if not c:
+                    reusable = (resp.getheader("Connection") or "").lower() != "close" and not resp.will_close
+                    break
+                chunks.append(c)
+                total += len(c)
+            raw_head = b"".join(chunks)
+        finally:
+            _finish_pool_conn(pool, conn, resp, reusable)
+        if last_status in (301, 302, 303, 307, 308) and loc:
+            cur_url = urljoin(cur_url, loc)
+            continue
+        break
+    return {
+        "finalUrl": cur_url,
+        "status": last_status,
+        "viaProxy": via_proxy,
+        "rawHead": raw_head,
+        "ct": ct,
+        "ce": ce,
+        "xfo": xfo,
+        "csp": csp,
+    }
+
+
+def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=10, direct_url="", embed_origin=""):
+    """Test reachability, direct-connect viability, and iframe embed policy of a target URL."""
     t0 = time.monotonic()
     try:
         cur_url = normalize_mount_url(raw_url)
@@ -1510,59 +1662,20 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
             "ok": False, "reachable": False, "status": 0, "ms": 0, "title": "",
             "viaProxy": "", "finalUrl": "", "error": str(e),
             "frameBlocked": False, "frameBlockReason": "", "isLoopback": False,
+            "directReachable": False, "directError": "",
             "recommendedMode": "direct", "recommendReason": "",
         }
 
-    via_proxy = None
-    last_status = 0
-    raw_head = b""
-    ct = ""
-    ce = ""
-    xfo = ""
-    csp = ""
     try:
-        for _ in range(4):
-            u = urlsplit(cur_url)
-            scheme = (u.scheme or "http").lower()
-            netloc = u.netloc
-            path_qs = (u.path or "/") + ("?" + u.query if u.query else "")
-            px = resolve_proxy_for_url(cur_url, use_system_proxy=use_system_proxy)
-            hdrs = {
-                "Host": netloc,
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AgentBridge/3.4",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Encoding": "gzip, deflate",
-                "Connection": "keep-alive",
-            }
-            pool, conn, resp, eff_px = _upstream_open(
-                scheme, netloc, path_qs, "GET", hdrs, None, px, insecure_tls, timeout
-            )
-            via_proxy = eff_px
-            reusable = False
-            try:
-                last_status = int(resp.status)
-                ct = resp.getheader("Content-Type") or ""
-                ce = resp.getheader("Content-Encoding") or ""
-                xfo = resp.getheader("X-Frame-Options") or ""
-                csp = resp.getheader("Content-Security-Policy") or ""
-                loc = resp.getheader("Location")
-                # Read up to 64 KB for title extraction and connection reuse
-                chunks = []
-                total = 0
-                while total < 65536:
-                    c = resp.read1(16384)
-                    if not c:
-                        reusable = (resp.getheader("Connection") or "").lower() != "close" and not resp.will_close
-                        break
-                    chunks.append(c)
-                    total += len(c)
-                raw_head = b"".join(chunks)
-            finally:
-                _finish_pool_conn(pool, conn, resp, reusable)
-            if last_status in (301, 302, 303, 307, 308) and loc:
-                cur_url = urljoin(cur_url, loc)
-                continue
-            break
+        res = _http_probe_once(cur_url, use_system_proxy=use_system_proxy, insecure_tls=insecure_tls, timeout=timeout)
+        final_url = res["finalUrl"]
+        last_status = res["status"]
+        via_proxy = res["viaProxy"]
+        raw_head = res["rawHead"]
+        ct = res["ct"]
+        ce = res["ce"]
+        xfo = res["xfo"]
+        csp = res["csp"]
 
         title = ""
         if "html" in ct.lower() or not ct:
@@ -1576,10 +1689,65 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
             if mt:
                 title = re.sub(r"\s+", " ", mt.group(1)).strip()[:120]
 
-        frame_blocked, frame_reason = _detect_frame_block(xfo, csp)
         is_loopback = _is_loopback_host(urlsplit(cur_url).hostname or "")
-        rec_mode = "proxy" if frame_blocked else "direct"
-        rec_reason = f"目标设置了防嵌套头 ({frame_reason})，建议使用兼容反代" if frame_blocked else ""
+        direct_reachable = True
+        direct_error = ""
+        eff_xfo = xfo
+        eff_csp = csp
+        policy_url = final_url
+
+        if direct_url:
+            try:
+                norm_direct = normalize_mount_url(direct_url)
+            except Exception:
+                norm_direct = ""
+            if norm_direct and norm_direct != cur_url:
+                du = urlsplit(norm_direct)
+                dh = (du.hostname or "").strip("[]")
+                dp = du.port or (443 if (du.scheme or "").lower() == "https" else 80)
+                if dh and not _is_loopback_host(dh):
+                    tcp_ok = False
+                    try:
+                        with socket.create_connection((dh, int(dp)), timeout=1.5):
+                            tcp_ok = True
+                    except Exception:
+                        tcp_ok = False
+                    if not tcp_ok:
+                        direct_reachable = False
+                        direct_error = (
+                            "目标仅监听本机回环 (127.0.0.1)，无法从当前地址直连"
+                            if is_loopback else f"直连地址不可达 ({dh}:{dp})"
+                        )
+                    else:
+                        try:
+                            dres = _http_probe_once(
+                                norm_direct,
+                                use_system_proxy=False,
+                                insecure_tls=insecure_tls,
+                                timeout=min(timeout, 5),
+                            )
+                            if dres["status"] == 403 and last_status < 400:
+                                direct_reachable = False
+                                direct_error = "目标服务拒绝当前直连主机头 (HTTP 403)"
+                            else:
+                                eff_xfo = dres["xfo"]
+                                eff_csp = dres["csp"]
+                                policy_url = dres["finalUrl"]
+                        except Exception as de:
+                            direct_reachable = False
+                            direct_error = f"直连探测失败: {_format_upstream_err((du.scheme or 'http').lower(), de)}"
+
+        target_origin = _origin_base(policy_url)
+        frame_blocked, frame_reason = _detect_frame_block(
+            eff_xfo, eff_csp, embed_origin=embed_origin, target_origin=target_origin
+        )
+        rec_mode = "proxy" if (frame_blocked or not direct_reachable) else "direct"
+        if frame_blocked:
+            rec_reason = f"目标设置了防嵌套头 ({frame_reason})，建议使用兼容反代"
+        elif not direct_reachable:
+            rec_reason = direct_error
+        else:
+            rec_reason = ""
         ms = max(1, int((time.monotonic() - t0) * 1000))
         return {
             "ok": True,
@@ -1588,11 +1756,13 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
             "ms": ms,
             "title": title,
             "viaProxy": via_proxy or "direct",
-            "finalUrl": cur_url,
+            "finalUrl": final_url,
             "error": "",
             "frameBlocked": frame_blocked,
             "frameBlockReason": frame_reason,
             "isLoopback": is_loopback,
+            "directReachable": direct_reachable,
+            "directError": direct_error,
             "recommendedMode": rec_mode,
             "recommendReason": rec_reason,
         }
@@ -1602,15 +1772,17 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
         return {
             "ok": True,
             "reachable": False,
-            "status": last_status,
+            "status": 0,
             "ms": ms,
             "title": "",
-            "viaProxy": via_proxy or "direct",
+            "viaProxy": "direct",
             "finalUrl": cur_url,
             "error": _format_upstream_err(err_scheme, e),
             "frameBlocked": False,
             "frameBlockReason": "",
             "isLoopback": _is_loopback_host(urlsplit(cur_url).hostname or ""),
+            "directReachable": False,
+            "directError": "",
             "recommendedMode": "direct",
             "recommendReason": "",
         }
