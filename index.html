@@ -34,8 +34,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=7.1">
-  <link rel="stylesheet" href="/static/app/theme.css?v=7.1">
+  <link rel="stylesheet" href="/static/app/ui.css?v=7.2">
+  <link rel="stylesheet" href="/static/app/theme.css?v=7.2">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -51,7 +51,7 @@
         <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
           <span class="tab-logo">
             <svg id="qring-agy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/antigravity.svg?v=7.1" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/antigravity.svg?v=7.2" alt="" draggable="false">
             <span id="dot-agy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Antigravity</span>
@@ -59,7 +59,7 @@
         <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
           <span class="tab-logo">
             <svg id="qring-codex" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/codex.png?v=7.1" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/codex.png?v=7.2" alt="" draggable="false">
             <span id="dot-codex" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Codex</span>
@@ -67,7 +67,7 @@
         <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
           <span class="tab-logo">
             <svg id="qring-workbuddy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=7.1" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=7.2" alt="" draggable="false">
             <span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">WorkBuddy</span>
@@ -324,11 +324,11 @@
 <!-- ================= Drop Overlay ================= -->
 <div id="dropOverlay" class="drop-overlay">松开以添加图片或文件作为当前对话附件</div>
 
-<!-- ================= Events & Webhook Modal ================= -->
+<!-- ================= Notification & Webhook Modal ================= -->
 <div id="eventsModal" class="ab-modal" onclick="if(event.target===this)closeEventsModal()">
   <div class="ab-dialog wide">
     <div class="ab-dialog-head">
-      <span>事件与 Webhook</span>
+      <span>通知中心</span>
       <div class="ab-dialog-head-acts">
         <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeEventsModal()">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -483,9 +483,9 @@
             <input id="wmGroup" type="text" placeholder="可选">
           </div>
           <div id="wmProxyOnlyOpts" class="wm-proxy-opts">
-            <label class="wm-chk"><input id="wmSysProxy" type="checkbox" checked><span>使用节点系统代理</span></label>
-            <label class="wm-chk"><input id="wmProxyExt" type="checkbox" checked><span>代理外链静态资源</span></label>
-            <label class="wm-chk"><input id="wmInsecureTls" type="checkbox" checked><span>忽略 HTTPS 证书错误</span></label>
+            <label class="ab-chk"><input id="wmSysProxy" type="checkbox" checked><span class="ab-chk-box" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span><span class="ab-chk-label">使用节点系统代理</span></label>
+            <label class="ab-chk"><input id="wmProxyExt" type="checkbox" checked><span class="ab-chk-box" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span><span class="ab-chk-label">代理外链静态资源</span></label>
+            <label class="ab-chk"><input id="wmInsecureTls" type="checkbox" checked><span class="ab-chk-box" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span><span class="ab-chk-label">忽略 HTTPS 证书错误</span></label>
             <div class="ab-field" style="margin-top:4px;margin-bottom:0">
               <label for="wmId">路径 ID</label>
               <input id="wmId" type="text" placeholder="留空自动生成">
@@ -557,14 +557,15 @@
 </div>
 
 <div id="toast" class="toast"></div>
+<div id="abNotifStack" class="ab-notif-stack" aria-live="polite"></div>
 
 <script src="/static/marked.min.js" defer></script>
-<script src="/static/app/idb.js?v=7.1" defer></script>
-<script src="/static/app/ui.js?v=7.1" defer></script>
-<script src="/static/app/cards.js?v=7.1" defer></script>
-<script src="/static/app/webhooks.js?v=7.1" defer></script>
-<script src="/static/app/mounts.js?v=7.1" defer></script>
-<script src="/static/app/updater.js?v=7.1" defer></script>
-<script src="/static/app/main.js?v=7.1" defer></script>
+<script src="/static/app/idb.js?v=7.2" defer></script>
+<script src="/static/app/ui.js?v=7.2" defer></script>
+<script src="/static/app/cards.js?v=7.2" defer></script>
+<script src="/static/app/webhooks.js?v=7.2" defer></script>
+<script src="/static/app/mounts.js?v=7.2" defer></script>
+<script src="/static/app/updater.js?v=7.2" defer></script>
+<script src="/static/app/main.js?v=7.2" defer></script>
 </body>
 </html>

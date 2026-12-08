@@ -24,8 +24,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=7.1">
-  <link rel="stylesheet" href="/static/app/theme.css?v=7.1">
+  <link rel="stylesheet" href="/static/app/ui.css?v=7.2">
+  <link rel="stylesheet" href="/static/app/theme.css?v=7.2">
   <style>
     html, body {
       height: auto;
@@ -411,13 +411,12 @@
           </div>
         </div>
         <div class="uk-panel">
-          <div class="uk-panel-title"><span>开关行与统一 &lt;details&gt; 折叠箭头</span><code>ABUI.switchRow / details &gt; summary</code></div>
+          <div class="uk-panel-title"><span>M3 复选框、开关与 &lt;details&gt; 折叠箭头</span><code>ABUI.checkbox / ABUI.switchRow</code></div>
           <div id="ukSwitchHost"></div>
+          <div id="ukCheckboxHost" style="display:flex;flex-direction:column;gap:8px"></div>
           <details class="wm-adv" open>
             <summary>高级转发选项（SVG 矢量 disclosure 箭头）</summary>
-            <div class="wm-adv-body">
-              <label class="wm-chk"><input type="checkbox" checked><span>继承该节点系统代理（本地环回自动直连）</span></label>
-            </div>
+            <div class="wm-adv-body" id="ukAdvChkHost"></div>
           </details>
         </div>
       </div>
@@ -535,8 +534,8 @@
 
   <div id="toast" class="toast"></div>
 
-  <script src="/static/app/ui.js?v=7.1"></script>
-  <script src="/static/app/cards.js?v=7.1"></script>
+  <script src="/static/app/ui.js?v=7.2"></script>
+  <script src="/static/app/cards.js?v=7.2"></script>
   <script>
     (function () {
       'use strict';
@@ -652,7 +651,7 @@
           UI.menuDivider('side') +
           UI.menuItem({ icon: 'refresh', label: '手动刷新', className: 'uk-demo-hover', checkIcon: false }) +
           UI.menuItem({ icon: 'archive', label: '查看已归档会话', active: true, checkSlot: true }) +
-          UI.menuItem({ icon: 'bell', label: '事件与 Webhook', checkIcon: false }) +
+          UI.menuItem({ icon: 'bell', label: '通知与 Webhook', checkIcon: false }) +
           UI.menuItem({ icon: 'download', label: '版本与自动更新', checkIcon: false, trailingHtml: '<span class="sm-upd-badge" title="发现可用更新"></span>' }) +
           UI.menuItem({ icon: UI.theme.get() === 'dark' ? 'sun' : 'moon', label: UI.theme.get() === 'dark' ? '切换为浅色主题' : '切换为深色主题', checkIcon: false });
 
@@ -684,14 +683,14 @@
         document.getElementById('ukMenuCmd').innerHTML = UI.listStack(
           UI.menuItem({ variant: 'pop', icon: 'newChat', label: '新建会话', sub: 'Action', className: 'uk-demo-hover' }) +
           UI.menuItem({ variant: 'pop', icon: 'grid', label: '应用', sub: 'Action' }) +
-          UI.menuItem({ variant: 'pop', icon: 'bell', label: '事件流与 Webhook', sub: 'Action' })
+          UI.menuItem({ variant: 'pop', icon: 'bell', label: '通知中心与 Webhook', sub: 'Action' })
         );
       }
       renderMenus();
 
       // Segmented & Badges
       document.getElementById('ukSegs').innerHTML =
-        UI.segmented({ variant: 'ev', items: [{ label: '事件流', active: true }, { label: 'Webhook' }, { label: '协议' }] }) +
+        UI.segmented({ variant: 'ev', items: [{ label: '通知', active: true }, { label: 'Webhook' }, { label: '事件流' }] }) +
         UI.segmented({ variant: 'ws', items: [{ label: 'Git', active: true }, { label: '文件' }, { label: '产物' }] }) +
         `<div class="uk-row">` +
         `<button type="button" class="web-filter-chip active">全部节点</button>` +
@@ -718,13 +717,20 @@
         ).join('') +
         `</div>`;
 
-      // Forms switch
+      // Forms switch & M3 Checkboxes
       document.getElementById('ukSwitchHost').innerHTML = UI.switchRow({
         id: 'ukAutoDemo',
         title: '自动检查并热更新（避让活跃任务）',
         desc: '使用 ABUI.switchRow 统一生成开关布局与状态样式',
         checked: true,
       });
+      document.getElementById('ukCheckboxHost').innerHTML =
+        `<div class="ab-chk-grid">` +
+        UI.checkbox({ card: true, label: '回合完成', desc: 'AI 完成生成后提醒', checked: true }) +
+        UI.checkbox({ card: true, label: '交互 / Plan 审批', desc: '提问与计划审批卡待确认', checked: false }) +
+        `</div>`;
+      document.getElementById('ukAdvChkHost').innerHTML =
+        UI.checkbox({ label: '继承该节点系统代理（本地环回自动直连）', checked: true });
 
       // Cards
       let ukPlanDone = 2;
@@ -807,7 +813,7 @@
 
       document.getElementById('ukOverlayTriggers').innerHTML =
         UI.button({ label: '打开 Modal 示例', variant: 'tonal', onclick: "ABUI.modal.open('ukModal')" }) +
-        UI.button({ label: '打开 Lightbox 工具栏示例', onclick: "ABUI.lightbox.open('/static/brands/antigravity.svg?v=7.1', { name: 'antigravity.svg', rawPath: 'static/brands/antigravity.svg', downloadUrl: '/static/brands/antigravity.svg?v=7.1', onCopy: () => ABUI.toast('已复制路径') })" }) +
+        UI.button({ label: '打开 Lightbox 工具栏示例', onclick: "ABUI.lightbox.open('/static/brands/antigravity.svg?v=7.2', { name: 'antigravity.svg', rawPath: 'static/brands/antigravity.svg', downloadUrl: '/static/brands/antigravity.svg?v=7.2', onCopy: () => ABUI.toast('已复制路径') })" }) +
         UI.button({ label: '打开 Bottom Sheet 示例', onclick: "ABUI.sheet.open('ukSheet')" }) +
         UI.button({ label: '触发 Toast 通知', onclick: "ABUI.toast('ABUI.toast() 统一轻提示示例')" }) +
         `<button type="button" class="icon-btn" title="将鼠标悬停于此处查看 Google M3 Plain Tooltip">${UI.icon('info', { size: 15 })}</button>`;

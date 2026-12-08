@@ -1,4 +1,4 @@
-const CACHE_NAME = 'agent-bridge-shell-v7.1';
+const CACHE_NAME = 'agent-bridge-shell-v7.2';
 const PRECACHE_URLS = [
   '/',
   '/static/manifest.json',
@@ -6,18 +6,18 @@ const PRECACHE_URLS = [
   '/static/marked.min.js',
   '/static/fonts/PlusJakartaSans-latin.woff2',
   '/static/fonts/JetBrainsMono-latin.woff2',
-  '/static/brands/antigravity.svg?v=7.1',
-  '/static/brands/codex.png?v=7.1',
-  '/static/brands/workbuddy.svg?v=7.1',
-  '/static/app/ui.css?v=7.1',
-  '/static/app/theme.css?v=7.1',
-  '/static/app/idb.js?v=7.1',
-  '/static/app/ui.js?v=7.1',
-  '/static/app/cards.js?v=7.1',
-  '/static/app/webhooks.js?v=7.1',
-  '/static/app/mounts.js?v=7.1',
-  '/static/app/updater.js?v=7.1',
-  '/static/app/main.js?v=7.1',
+  '/static/brands/antigravity.svg?v=7.2',
+  '/static/brands/codex.png?v=7.2',
+  '/static/brands/workbuddy.svg?v=7.2',
+  '/static/app/ui.css?v=7.2',
+  '/static/app/theme.css?v=7.2',
+  '/static/app/idb.js?v=7.2',
+  '/static/app/ui.js?v=7.2',
+  '/static/app/cards.js?v=7.2',
+  '/static/app/webhooks.js?v=7.2',
+  '/static/app/mounts.js?v=7.2',
+  '/static/app/updater.js?v=7.2',
+  '/static/app/main.js?v=7.2',
 ];
 
 self.addEventListener('install', (event) => {
@@ -89,4 +89,22 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname === '/' || url.pathname === '/index.html' || url.pathname.startsWith('/static/')) {
     event.respondWith(networkWithCacheFallback(req, 450));
   }
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const d = (event.notification && event.notification.data) || {};
+  const hash = (d.agent && d.sessionId) ? `#${d.agent}/${encodeURIComponent(d.sessionId)}` : '/';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
+      for (const client of clientsList) {
+        if ('focus' in client) {
+          client.focus();
+          if (hash !== '/' && client.navigate) client.navigate(hash).catch(() => {});
+          return;
+        }
+      }
+      if (self.clients.openWindow) return self.clients.openWindow(hash);
+    })
+  );
 });

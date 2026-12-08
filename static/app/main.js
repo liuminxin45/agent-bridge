@@ -1515,7 +1515,7 @@
       checkSlot: true,
       onclick: 'closePopMenus();toggleArchivedFilter()',
     });
-    html += UI.menuItem({ iconHtml: ICON_BELL, label: '事件与 Webhook', checkIcon: false, onclick: 'closePopMenus();openEventsModal()' });
+    html += UI.menuItem({ iconHtml: ICON_BELL, label: '通知与 Webhook', checkIcon: false, onclick: 'closePopMenus();openEventsModal()' });
     html += UI.menuItem({
       iconHtml: ICON_DL,
       label: '版本与自动更新',
@@ -7282,7 +7282,7 @@
       { icon: ICON_GRID, label: '应用', sub: 'Action', fn: () => { closeModal('cmdPalette'); openWebMounts(); } },
       { icon: ICON_REFRESH, label: '检查更新与版本管理', sub: 'Action', fn: () => { closeModal('cmdPalette'); openUpdateModal(); } },
       { icon: ICON_NEW_CHAT, label: '新建会话', sub: 'Action', fn: () => { closeModal('cmdPalette'); openNewChatModal(); } },
-      { icon: ICON_BELL, label: '事件流与 Webhook 回调中心', sub: 'Action', fn: () => { closeModal('cmdPalette'); openEventsModal(); } },
+      { icon: ICON_BELL, label: '通知中心与 Webhook', sub: 'Action', fn: () => { closeModal('cmdPalette'); openEventsModal(); } },
       { icon: ICON_FOLDER, label: '打开工作区变更 / 产物', sub: 'Action', fn: () => { closeModal('cmdPalette'); toggleWsDrawer(true); } },
       { icon: ICON_ARCHIVE, label: showArchived ? '返回常规会话列表' : '查看已归档会话', sub: 'Action', fn: () => { closeModal('cmdPalette'); toggleArchivedFilter(); } },
       { icon: ICON_MOON, label: '切换浅色 / 深色主题', sub: 'Action', fn: () => { closeModal('cmdPalette'); toggleTheme(); } },

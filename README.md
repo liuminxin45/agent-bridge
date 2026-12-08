@@ -34,7 +34,7 @@
 - 完整重写 HTML / CSS / 重定向与 `Set-Cookie`，注入轻量 `PROXY_SHIM_JS` 运行时兼容层适配 SPA 路由，支持原始 **WebSocket 双向全双工透传**、大文件流式 `Range` 直通与无顶栏沉浸式应用视图。
 
 ### 5. CloudEvents 1.0 事件总线与签名 Webhook
-- 内置 `EventBus`（`bridge/events.py`）覆盖 **22 类标准事件**（会话创建/置顶/归档、回合开始/完成/失败/中断、交互提问/Plan 审批、节点质量变化、服务重启与自动更新全周期），支持 SSE 实时订阅与游标回放。
+- 内置 `EventBus`（`bridge/events.py`）覆盖 **21 类标准事件**（会话创建/置顶/归档、回合开始/完成/失败/中断、交互提问/Plan 审批、节点质量变化、服务重启与自动更新全周期），支持 SSE 实时订阅与游标回放；完整接口与验签契约见 [`docs/WEBHOOK_PROTOCOL.md`](docs/WEBHOOK_PROTOCOL.md)。
 - 提供可配置 Webhook 投递，原生支持 `cloudevents`、`feishu`（飞书）、`slack`、`bark`、`ntfy` 五种负载格式与 HMAC 签名校验及密钥脱敏。
 
 ### 6. 零中断守护与自动热更新
@@ -89,7 +89,8 @@ agent-bridge/
 │   └── sw.js & manifest.json   # PWA 离线外壳与静态版本缓存管理
 ├── docs/
 │   ├── UI_DESIGN_SPEC.md       # Google M3/Antigravity 设计系统、Tokens 与组件规范
-│   └── INTERACTION_SPEC.md     # 零闪烁协调、60fps 流式、队列与计划持久化工程规范
+│   ├── INTERACTION_SPEC.md     # 零闪烁协调、60fps 流式、队列与计划持久化工程规范
+│   └── WEBHOOK_PROTOCOL.md     # CloudEvents 1.0 事件总线、SSE 与 Webhook 验签协议文档
 ├── scripts/build_release.py    # 语法预检与确定性 Release Zip / 清单打包脚本
 ├── deploy.ps1                  # 安全同步至 D:\Services\AgentBridge 并触发优雅排空重启
 ├── release.ps1                 # GitHub Release 版本管理与制品验收脚本

@@ -104,21 +104,21 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 - **JS API**：`ABUI.menuItem({ variant: 'opt' | 'more' | 'pop', icon, iconHtml, label, sub, active, danger, checkSlot, trailingHtml, onclick })`、`ABUI.menuSection(title, meta, variant)`、`ABUI.menuDivider(variant)`、`ABUI.menuList(html)`、`ABUI.listStack(html)`、`ABUI.popover.toggle(...)`。支持 `danger: true` 统一样式（`--danger` 文字与 `--danger-bg` 悬浮背景）。
 
 ### 4.3 Segmented Controls & Filter Chips
-- CSS：`.mp-seg` / `.mp-seg-btn`（模型思考深度与模式切换）、`.ev-tabs` / `.ev-tab`（事件/Webhook 分栏）、`.ws-tabs` / `.ws-tab`（工作区 Git/文件/产物）、`.web-filter-chip`（节点筛选胶囊）。
+- CSS：`.mp-seg` / `.mp-seg-btn`（模型思考深度与模式切换）、`.ev-tabs` / `.ev-tab`（通知中心 `通知` | `Webhook` | `事件流` 分栏，原内嵌协议 Tab 已迁移至 [`WEBHOOK_PROTOCOL.md`](WEBHOOK_PROTOCOL.md)）、`.ws-tabs` / `.ws-tab`（工作区 Git/文件/产物）、`.web-filter-chip`（节点筛选胶囊）。
 - JS API：`ABUI.segmented({ variant: 'mp' | 'ev' | 'ws', items })`。
 
 ### 4.4 Badges, Status Dots & Weekly Quota Ring
 - CSS：`.tag`（`.run`/`.ok`/`.warn`/`.kill`/`.bad`/`.plan`/`.sub`）、`.upd-pill`、`.ev-type-pill`、`.health-dot`（`.ok`/`.warn`/`.bad`）、`.udot`、`.tab-status`、`.tab-quota-ring`（仅展示周额度单环与时间步进刻度，Gemini 仅统计 Gemini 模型额度）。
 - JS API：`ABUI.badge({ text, variant, pill })`、`ABUI.statusDot(status, title)`、`ABUI.quotaRingInnerSvg({ usedPct, pacePct })`。
 
-### 4.5 Forms, Select, Switch Row & Disclosure
-- CSS：`.ab-field`、`.ctl-select`（无边框浅底配 SVG 下拉箭头）、`.web-search-wrap`、`.upd-switch-row` / `.upd-toggle` / `.upd-slider`、`details > summary`（`mask-image` SVG 折叠箭头）。
-- JS API：`ABUI.switchRow({ id, title, desc, checked, onchange })`。
+### 4.5 Forms, Select, Checkboxes, Switch Row & Disclosure
+- CSS：`.ab-field`、`.ctl-select`（无边框浅底配 SVG 下拉箭头）、`.web-search-wrap`、**Google Material Design 3 复选框** `.ab-chk` / `.ab-chk-box` / `.ab-chk-card` / `.ab-chk-grid`（禁止裸用未样式化原生 `<input type="checkbox">`）、`.upd-switch-row` / `.upd-toggle`（含 `.upd-toggle.sm` 紧凑行内开关） / `.upd-slider`、`details > summary`（`mask-image` SVG 折叠箭头）。
+- JS API：`ABUI.checkbox({ id, label, desc, checked, card, disabled, onchange })`、`ABUI.switchRow({ id, title, desc, checked, onchange })`。
 
 ### 4.6 Cards & Progress
 - 5 大对话交互卡（`cards.js`）：`.ab-err-card`、`.ab-recover-card`（含用户手动暂停生成的冷静中性分支 `.ab-recover-card.is-paused`，配「继续生成」主钮与存在剩余排队时的「恢复队列」次级按钮，消息页脚对应显示柔和 `<span class="tag sub">已暂停</span>`）、`.ab-steps-card`（`.ab-progress-track` / `.ab-progress-fill`）、`.ab-q-card`（`.ab-opt-chip`）、`.ab-plan-card`。
 - **计划进度卡片规范**：右上角徽章仅展示 `done/total`（如 `2/5`），严禁出现 `(XX%)`；回合完成或服务重启后必须常驻保留（**禁止默认自动折叠**）；更新步骤必须优先调用 **`BridgeCards.updatePlanStepsCard(cardEl, planSteps, opt)`** 原地刷新，使进度条平稳动画前进。
-- 领域卡片：`.web-card`（`mounts.js`，横向紧凑三段布局：左侧应用图标 + 中间 `.web-card-body` 名称/状态点/地址 + 右侧悬浮显示单颗 `…` `.web-card-more` 弹出 `#webCardMorePop`，禁止铺开多枚操作按钮及冗余路径/代理文案）、`.ev-card`（`webhooks.js`）、`.upd-node-card`（`updater.js`）、`.ag-card`（零 Agent 启动引导）。
+- 领域卡片：`.web-card`（`mounts.js`，横向紧凑三段布局：左侧应用图标 + 中间 `.web-card-body` 名称/状态点/地址 + 右侧悬浮显示单颗 `…` `.web-card-more` 弹出 `#webCardMorePop`，禁止铺开多枚操作按钮及冗余路径/代理文案）、`.ev-card` / `.ev-notif-banner`（`webhooks.js`：通知中心「通知 / Webhook / 事件流」三页，自适应 WebToApp/HTTP 与浏览器权限并提供应用内浮层通知 `#abNotifStack` + 提示音 + Webhook 编辑/开关/投递记录及零闪烁事件流前置插入）、`.upd-node-card`（`updater.js`）、`.ag-card`（零 Agent 启动引导）。
 - JS API：`ABUI.progressBar(pct)`、`BridgeCards.renderPlanStepsCard(planSteps, opt)`、`BridgeCards.updatePlanStepsCard(cardEl, planSteps, opt)`。
 
 ### 4.7 Navigation Tree, List Stack, Empty States & Skeletons
@@ -157,7 +157,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 ## 6. 工程落地与发版检查清单
 
 1. **组件复用原则**：新增或修改 UI 时，优先扩展并调用 [`static/app/ui.css`](../static/app/ui.css) 与 [`static/app/ui.js`](../static/app/ui.js) 中的 `ABUI.*`，**严禁** 在业务 JS 中散落手写重复 SVG 字符串或绕过 `--menu-item-gap` 使用 `display: block` 菜单容器；新增通用组件须同步补充至 [`static/ui-kit.html`](../static/ui-kit.html) 与本文档。交互层渲染约束须同时遵守 [`INTERACTION_SPEC.md`](INTERACTION_SPEC.md)。
-2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`6.7`**）：
+2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`7.2`**）：
    - [`index.html`](../index.html)（`ui.css`、`theme.css`、品牌图标及 `idb/ui/cards/webhooks/mounts/updater/main.js`）
    - [`static/sw.js`](../static/sw.js)（`CACHE_NAME = 'agent-bridge-shell-vX.Y'` 与 `PRECACHE_URLS`）
    - [`static/app/ui.js`](../static/app/ui.js)（`VERSION = 'X.Y'`）

@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '7.1';
+  const VERSION = '7.2';
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
@@ -306,6 +306,33 @@
       `</label>`
     );
   }
+
+  function checkbox(opts) {
+    const o = opts || {};
+    const isCard = !!o.card;
+    const cls = ['ab-chk', isCard ? 'ab-chk-card' : '', o.checked ? 'is-checked' : '', o.disabled ? 'is-disabled' : '', o.className || ''].filter(Boolean).join(' ');
+    const inpParts = ['type="checkbox"'];
+    if (o.id) inpParts.push(`id="${esc(o.id)}"`);
+    if (o.name) inpParts.push(`name="${esc(o.name)}"`);
+    if (o.value != null) inpParts.push(`value="${esc(o.value)}"`);
+    if (o.checked) inpParts.push('checked');
+    if (o.disabled) inpParts.push('disabled');
+    if (o.onchange) inpParts.push(`onchange="${esc(o.onchange)}"`);
+    if (o.attrs) inpParts.push(o.attrs);
+    const checkSvg = icon('check', { size: 12, strokeWidth: 2.8 });
+    const textHtml = o.desc
+      ? `<span class="ab-chk-text"><span class="ab-chk-label">${esc(o.label || '')}</span><span class="ab-chk-desc">${esc(o.desc)}</span></span>`
+      : `<span class="ab-chk-label">${esc(o.label || '')}</span>`;
+    return `<label class="${esc(cls)}"><input ${inpParts.join(' ')}><span class="ab-chk-box" aria-hidden="true">${checkSvg}</span>${textHtml}</label>`;
+  }
+
+  document.addEventListener('change', (ev) => {
+    const inp = ev.target;
+    if (inp && inp.type === 'checkbox') {
+      const card = inp.closest('.ab-chk-card');
+      if (card) card.classList.toggle('is-checked', !!inp.checked);
+    }
+  });
 
   function progressBar(pct) {
     const clamped = Math.max(0, Math.min(100, Math.round(Number(pct || 0))));
@@ -764,6 +791,7 @@
     statusDot,
     emptyState,
     switchRow,
+    checkbox,
     progressBar,
     quotaRingInnerSvg,
     skeletonList,
