@@ -1457,9 +1457,87 @@ html[data-theme="dark"] .agent-tab.active .tab-logo { color: #ffffff; }
   font-size: var(--text-sm);
   min-height: 16px;
   color: var(--ink-muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 .wm-test-res.ok { color: var(--ok); }
+.wm-test-res.warn { color: var(--warn); }
 .wm-test-res.bad { color: var(--danger); }
+.wm-test-act {
+  border: none;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wm-test-act:hover {
+  background: var(--accent);
+  color: #fff;
+}
+html[data-theme="dark"] .wm-test-act:hover { color: #041e49; }
+.wm-mode-seg { margin: 0; }
+.wm-mode-hint {
+  margin-top: 5px;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+.wm-mode-hint.warn { color: var(--warn); }
+.wm-proxy-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.web-mode-badge {
+  margin-left: auto;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+.web-mode-badge.direct {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+.web-direct-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 6;
+  max-width: min(460px, calc(100% - 24px));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-md);
+  color: var(--ink);
+  font-size: var(--text-sm);
+}
+.web-direct-hint-txt {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+.web-direct-hint-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 .wm-adv {
   margin-top: 4px;
   border: 1px solid var(--line-subtle);

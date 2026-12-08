@@ -169,3 +169,15 @@ AI 完成回复、页面刷新、重开软件重进会话或守护进程重启�
 3. **「真实状态 + 5 分钟活跃窗口」扫光反馈闭环**：
    - 统一 `ACTIVE_EXEC_WINDOW_S = 300`（`ACTIVE_SHIMMER_WINDOW_MS = 300000`）：Antigravity 检查 `transcript.jsonl` 与 `transcript_full.jsonl` 最新修改时间及尾部是否存在未完工具调用（优先校验 `tool_calls` 而非被中期 `content` 误判 idle），Codex 检查 rollout 尾部是否出现 `task_complete` / `turn_aborted` / `error`（结束即 0 秒灭灯，运行中命令行/深思最长维持 5 分钟窗口），WorkBuddy 同步过滤超 5 分钟僵尸 `inProgress` 状态。
    - 运行中且距最近思考、输出或指令执行活动 `<= 5 分钟` 时，思考/执行条带平滑保持 `.steps-wrap.is-live`（0 步阶段挂载 `.is-placeholder` 原地占位），`reconcileStepsWrap` 原地协调文案与样式避免 `innerHTML` 重建打断扫光节奏；会话结束或静默超过 5 分钟即自动移除 `.is-live`。
+
+---
+
+## 13. 局域网 / Tailscale 直连优先应用挂载与混合内容自适应契约（`v7.0`）
+
+1. **全量默认直连、零平台中转（[`bridge/web_proxy.py`](../bridge/web_proxy.py)、[`static/app/mounts.js`](../static/app/mounts.js)）**：
+   - `WebMountStore` 新增 `openMode`（`'direct' | 'proxy'`），存量旧数据与新挂载应用默认均为 `'direct'`；直连模式下卡片 Favicon 与 `<iframe>` 直接请求目标 Origin，**完全不经由 `agy_bridge.py` 代理转发**，彻底消除与 `:8765` 的 HTTP/1.1 6 并发连接槽争抢及 HTML/CSS 重写开销。
+   - 若挂载目标使用环回地址（`127.0.0.1` / `localhost` / `::1`），前端 `resolveDirectTargetUrl()` 自动将主机名替换为当前访问主机名（本机）或所属节点 `node.url` 主机名（远端），并完整保留原始端口（如 `:8443`、`:3000`）。
+2. **`:8443` HTTPS 混合内容自动守护与兼容反代优化**：
+   - 不硬编码端口：远端反代直连直接使用 `${node.url}/p/<mountId>/...`（同时兼容 `http://...:8765` 与 `https://...:8443`）。
+   - `resolveEmbedPlan()` 在 `https://` 入口访问纯 `http://` 目标（或纯 `http://` 远端节点）时，自动安全退回同源 HTTPS 反代（`/p/<id>` 或 `/n/<nid>/p/<id>`）防止浏览器 Mixed Content 拦截；当目标与当前入口同为 `https://` 时直接零中转/去本机中继。
+   - 跨域直连模式下隐藏无效的前进/后退菜单项、修复跨域 SPA `#hash` 重载，并提供 `4.5s` 超时浮层 `.web-direct-hint` 与右上角 `…` 菜单一键「直连 ↔ 反代」热切换；`probe_mount_url` 自动识别 `X-Frame-Options` / `CSP frame-ancestors` 并在测试结果内提示一键切换反代；兼容反代通道对 `> 1MB` 上传请求体采用 `_LimitedBodyReader` 64KB 流式直发上游。

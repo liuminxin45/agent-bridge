@@ -34,8 +34,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=6.9">
-  <link rel="stylesheet" href="/static/app/theme.css?v=6.9">
+  <link rel="stylesheet" href="/static/app/ui.css?v=7.0">
+  <link rel="stylesheet" href="/static/app/theme.css?v=7.0">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -51,7 +51,7 @@
         <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
           <span class="tab-logo">
             <svg id="qring-agy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/antigravity.svg?v=6.9" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/antigravity.svg?v=7.0" alt="" draggable="false">
             <span id="dot-agy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Antigravity</span>
@@ -59,7 +59,7 @@
         <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
           <span class="tab-logo">
             <svg id="qring-codex" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/codex.png?v=6.9" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/codex.png?v=7.0" alt="" draggable="false">
             <span id="dot-codex" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Codex</span>
@@ -67,7 +67,7 @@
         <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
           <span class="tab-logo">
             <svg id="qring-workbuddy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=6.9" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=7.0" alt="" draggable="false">
             <span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">WorkBuddy</span>
@@ -456,7 +456,7 @@
       <div class="ab-field">
         <label for="wmUrl">地址</label>
         <div style="display:flex;gap:6px;align-items:center">
-          <input id="wmUrl" type="url" style="flex:1;min-width:0" placeholder="http://127.0.0.1:8080">
+          <input id="wmUrl" type="url" style="flex:1;min-width:0" placeholder="http://127.0.0.1:8080" oninput="BridgeMounts.refreshModalModeHint()">
           <button id="wmTestBtn" type="button" class="icon-btn" title="测试连通并提取标题" aria-label="测试连通" onclick="BridgeMounts.testModalUrl()">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
           </button>
@@ -467,6 +467,14 @@
         <label for="wmName">名称</label>
         <input id="wmName" type="text" placeholder="留空自动提取标题">
       </div>
+      <div class="ab-field">
+        <label>打开方式</label>
+        <div id="wmModeSeg" class="mp-seg wm-mode-seg" role="radiogroup" aria-label="打开方式">
+          <button type="button" class="mp-seg-btn active" data-mode="direct" onclick="BridgeMounts.setModalMode('direct')">直连渲染</button>
+          <button type="button" class="mp-seg-btn" data-mode="proxy" onclick="BridgeMounts.setModalMode('proxy')">兼容反代</button>
+        </div>
+        <div id="wmModeHint" class="wm-mode-hint"></div>
+      </div>
       <details id="wmAdvBox" class="wm-adv">
         <summary>更多选项</summary>
         <div class="wm-adv-body">
@@ -474,12 +482,14 @@
             <label for="wmGroup">分组</label>
             <input id="wmGroup" type="text" placeholder="可选">
           </div>
-          <label class="wm-chk"><input id="wmSysProxy" type="checkbox" checked><span>使用节点系统代理</span></label>
-          <label class="wm-chk"><input id="wmProxyExt" type="checkbox" checked><span>代理外链静态资源</span></label>
-          <label class="wm-chk"><input id="wmInsecureTls" type="checkbox" checked><span>忽略 HTTPS 证书错误</span></label>
-          <div class="ab-field" style="margin-top:4px;margin-bottom:0">
-            <label for="wmId">路径 ID</label>
-            <input id="wmId" type="text" placeholder="留空自动生成">
+          <div id="wmProxyOnlyOpts" class="wm-proxy-opts">
+            <label class="wm-chk"><input id="wmSysProxy" type="checkbox" checked><span>使用节点系统代理</span></label>
+            <label class="wm-chk"><input id="wmProxyExt" type="checkbox" checked><span>代理外链静态资源</span></label>
+            <label class="wm-chk"><input id="wmInsecureTls" type="checkbox" checked><span>忽略 HTTPS 证书错误</span></label>
+            <div class="ab-field" style="margin-top:4px;margin-bottom:0">
+              <label for="wmId">路径 ID</label>
+              <input id="wmId" type="text" placeholder="留空自动生成">
+            </div>
           </div>
         </div>
       </details>
@@ -549,12 +559,12 @@
 <div id="toast" class="toast"></div>
 
 <script src="/static/marked.min.js" defer></script>
-<script src="/static/app/idb.js?v=6.9" defer></script>
-<script src="/static/app/ui.js?v=6.9" defer></script>
-<script src="/static/app/cards.js?v=6.9" defer></script>
-<script src="/static/app/webhooks.js?v=6.9" defer></script>
-<script src="/static/app/mounts.js?v=6.9" defer></script>
-<script src="/static/app/updater.js?v=6.9" defer></script>
-<script src="/static/app/main.js?v=6.9" defer></script>
+<script src="/static/app/idb.js?v=7.0" defer></script>
+<script src="/static/app/ui.js?v=7.0" defer></script>
+<script src="/static/app/cards.js?v=7.0" defer></script>
+<script src="/static/app/webhooks.js?v=7.0" defer></script>
+<script src="/static/app/mounts.js?v=7.0" defer></script>
+<script src="/static/app/updater.js?v=7.0" defer></script>
+<script src="/static/app/main.js?v=7.0" defer></script>
 </body>
 </html>

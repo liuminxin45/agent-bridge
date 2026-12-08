@@ -174,6 +174,20 @@ def _norm_host_key(scheme, netloc):
     return s, f"{host}:{port}"
 
 
+def _normalize_open_mode(raw, default="direct"):
+    val = str(raw or "").strip().lower()
+    if val == "proxy":
+        return "proxy"
+    if val == "direct":
+        return "direct"
+    return "proxy" if default == "proxy" else "direct"
+
+
+def _is_loopback_host(host):
+    h = str(host or "").strip().lower().strip("[]")
+    return h in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or h.startswith("127.")
+
+
 def _slugify_mount_id(name, raw_url):
     u = urlsplit(raw_url)
     src = str(name or "").strip() or (u.hostname or "app")
@@ -219,6 +233,7 @@ class WebMountStore:
                     "name": str(it.get("name") or "").strip()[:80] or (urlsplit(url).hostname or mid),
                     "url": url,
                     "group": str(it.get("group") or "").strip()[:40],
+                    "openMode": _normalize_open_mode(it.get("openMode"), "direct"),
                     "useSystemProxy": bool(it.get("useSystemProxy", True)),
                     "proxyExternal": bool(it.get("proxyExternal", True)),
                     "insecureTls": bool(it.get("insecureTls", True)),
@@ -273,6 +288,7 @@ class WebMountStore:
                 "name": name,
                 "url": url,
                 "group": group,
+                "openMode": _normalize_open_mode(data.get("openMode"), "direct"),
                 "useSystemProxy": bool(data.get("useSystemProxy", True)),
                 "proxyExternal": bool(data.get("proxyExternal", True)),
                 "insecureTls": bool(data.get("insecureTls", True)),
@@ -300,6 +316,8 @@ class WebMountStore:
                     entry["name"] = nm
             if "group" in data:
                 entry["group"] = str(data.get("group") or "").strip()[:40]
+            if "openMode" in data:
+                entry["openMode"] = _normalize_open_mode(data.get("openMode"), entry.get("openMode", "direct"))
             if "useSystemProxy" in data:
                 entry["useSystemProxy"] = bool(data.get("useSystemProxy"))
             if "proxyExternal" in data:
@@ -822,7 +840,8 @@ def _upstream_open(scheme, netloc, path_qs, method, req_headers, body, proxy_url
                     raise
             raise exc
 
-    can_retry = method.upper() in ("GET", "HEAD", "OPTIONS") or body is None or len(body) == 0
+    is_stream = hasattr(body, "read")
+    can_retry = (not is_stream) and (method.upper() in ("GET", "HEAD", "OPTIONS") or body is None or len(body) == 0)
     try:
         pool, conn, resp = _try_once(proxy_url, can_retry)
         return pool, conn, resp, proxy_url
@@ -1466,19 +1485,41 @@ def _decode_body(raw_bytes, content_encoding):
 
 # ---------- Connectivity Probe ----------
 
+def _detect_frame_block(xfo, csp):
+    """Detect X-Frame-Options or CSP frame-ancestors headers blocking cross-origin iframe embedding."""
+    xfo_low = str(xfo or "").strip().lower()
+    if "deny" in xfo_low or "sameorigin" in xfo_low:
+        return True, f"X-Frame-Options: {str(xfo).strip()}"
+    csp_raw = str(csp or "")
+    m = re.search(r"(?:^|;)\s*frame-ancestors\s+([^;]+)", csp_raw, re.I)
+    if m:
+        val = m.group(1).strip()
+        tokens = [t.strip().lower() for t in val.split() if t.strip()]
+        if "*" not in tokens:
+            return True, f"CSP frame-ancestors {val[:60]}"
+    return False, ""
+
+
 def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=10):
     """Test reachability of a target URL using the exact proxy & TLS rules."""
     t0 = time.monotonic()
     try:
         cur_url = normalize_mount_url(raw_url)
     except Exception as e:
-        return {"ok": False, "reachable": False, "status": 0, "ms": 0, "title": "", "viaProxy": "", "finalUrl": "", "error": str(e)}
+        return {
+            "ok": False, "reachable": False, "status": 0, "ms": 0, "title": "",
+            "viaProxy": "", "finalUrl": "", "error": str(e),
+            "frameBlocked": False, "frameBlockReason": "", "isLoopback": False,
+            "recommendedMode": "direct", "recommendReason": "",
+        }
 
     via_proxy = None
     last_status = 0
     raw_head = b""
     ct = ""
     ce = ""
+    xfo = ""
+    csp = ""
     try:
         for _ in range(4):
             u = urlsplit(cur_url)
@@ -1502,6 +1543,8 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
                 last_status = int(resp.status)
                 ct = resp.getheader("Content-Type") or ""
                 ce = resp.getheader("Content-Encoding") or ""
+                xfo = resp.getheader("X-Frame-Options") or ""
+                csp = resp.getheader("Content-Security-Policy") or ""
                 loc = resp.getheader("Location")
                 # Read up to 64 KB for title extraction and connection reuse
                 chunks = []
@@ -1533,6 +1576,10 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
             if mt:
                 title = re.sub(r"\s+", " ", mt.group(1)).strip()[:120]
 
+        frame_blocked, frame_reason = _detect_frame_block(xfo, csp)
+        is_loopback = _is_loopback_host(urlsplit(cur_url).hostname or "")
+        rec_mode = "proxy" if frame_blocked else "direct"
+        rec_reason = f"目标设置了防嵌套头 ({frame_reason})，建议使用兼容反代" if frame_blocked else ""
         ms = max(1, int((time.monotonic() - t0) * 1000))
         return {
             "ok": True,
@@ -1543,6 +1590,11 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
             "viaProxy": via_proxy or "direct",
             "finalUrl": cur_url,
             "error": "",
+            "frameBlocked": frame_blocked,
+            "frameBlockReason": frame_reason,
+            "isLoopback": is_loopback,
+            "recommendedMode": rec_mode,
+            "recommendReason": rec_reason,
         }
     except Exception as e:
         ms = max(1, int((time.monotonic() - t0) * 1000))
@@ -1556,7 +1608,54 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
             "viaProxy": via_proxy or "direct",
             "finalUrl": cur_url,
             "error": _format_upstream_err(err_scheme, e),
+            "frameBlocked": False,
+            "frameBlockReason": "",
+            "isLoopback": _is_loopback_host(urlsplit(cur_url).hostname or ""),
+            "recommendedMode": "direct",
+            "recommendReason": "",
         }
+
+
+_STREAM_BODY_THRESHOLD = 1024 * 1024
+
+
+class _LimitedBodyReader:
+    """Bounded streaming reader for forwarding large HTTP bodies without RAM buffering."""
+
+    def __init__(self, rfile, total_len):
+        self._rfile = rfile
+        self._rem = max(0, int(total_len))
+
+    def read(self, size=65536):
+        if self._rem <= 0:
+            return b""
+        n = min(self._rem, 65536) if (size is None or size < 0) else min(self._rem, int(size))
+        if n <= 0:
+            return b""
+        chunk = self._rfile.read(n)
+        if not chunk:
+            self._rem = 0
+            return b""
+        self._rem -= len(chunk)
+        return chunk
+
+
+def _prepare_client_request_body(handler):
+    """Return (body_or_reader, content_length, is_stream)."""
+    te = (handler.headers.get("Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        data = _read_client_request_body(handler)
+        return data, (len(data) if data is not None else None), False
+    cl_raw = handler.headers.get("Content-Length")
+    if not cl_raw:
+        return None, None, False
+    cl = int(cl_raw)
+    if cl <= 0:
+        return b"", 0, False
+    if cl <= _STREAM_BODY_THRESHOLD:
+        data = handler.rfile.read(cl)
+        return data, len(data), False
+    return _LimitedBodyReader(handler.rfile, cl), cl, True
 
 
 # ---------- HTTP & WebSocket Proxy Execution ----------
@@ -1830,24 +1929,28 @@ def _handle_local_http_proxy(handler, method, mount, cur_scheme, cur_netloc, pat
     use_sys_proxy = bool(mount.get("useSystemProxy", True))
 
     try:
-        req_body = _read_client_request_body(handler)
+        req_body, req_len, is_stream = _prepare_client_request_body(handler)
     except Exception as e:
         _send_json_err(handler, 413, str(e))
         return
 
     req_hdrs = _build_upstream_req_headers(handler, cur_scheme, cur_netloc, prefix, cur_base_prefix, for_ws=False)
-    if req_body is not None:
-        req_hdrs["Content-Length"] = str(len(req_body))
+    if req_len is not None:
+        req_hdrs["Content-Length"] = str(req_len)
 
     target_url = f"{cur_scheme}://{cur_netloc}{path_qs}"
     px = resolve_proxy_for_url(target_url, use_system_proxy=use_sys_proxy)
     timeout = 60 if method in ("POST", "PUT", "PATCH", "DELETE") else 30
+    if is_stream:
+        timeout = max(timeout, 120)
 
     try:
         pool, conn, resp, _ = _upstream_open(
             cur_scheme, cur_netloc, path_qs, method, req_hdrs, req_body, px, insecure_tls, timeout
         )
     except Exception as e:
+        if is_stream:
+            handler.close_connection = True
         _send_json_err(handler, 502, f"目标网页转发失败 ({cur_scheme}://{cur_netloc}): {_format_upstream_err(cur_scheme, e)}")
         return
 
@@ -2093,7 +2196,7 @@ def _handle_remote_relay(handler, method, node, remote_subpath, query):
         return
 
     try:
-        req_body = _read_client_request_body(handler)
+        req_body, req_len, is_stream = _prepare_client_request_body(handler)
     except Exception as e:
         _send_json_err(handler, 413, str(e))
         return
@@ -2106,16 +2209,20 @@ def _handle_remote_relay(handler, method, node, remote_subpath, query):
         req_hdrs[k] = v
     req_hdrs["Host"] = r_netloc
     req_hdrs["X-AB-Proxy-Prefix"] = prefix_hdr
-    if req_body is not None:
-        req_hdrs["Content-Length"] = str(len(req_body))
+    if req_len is not None:
+        req_hdrs["Content-Length"] = str(req_len)
 
     timeout = 70 if method in ("POST", "PUT", "PATCH", "DELETE") else 35
+    if is_stream:
+        timeout = max(timeout, 120)
     try:
         # Bypass system proxy for Tailscale inter-node calls (proxy_url=None)
         pool, conn, resp, _ = _upstream_open(
             r_scheme, r_netloc, up_path, method, req_hdrs, req_body, None, True, timeout
         )
     except Exception as e:
+        if is_stream:
+            handler.close_connection = True
         _send_json_err(handler, 502, f"远端节点网页中继不可达 ({node.get('name', node['id'])}): {e}")
         return
 

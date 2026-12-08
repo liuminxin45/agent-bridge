@@ -22,6 +22,7 @@
   let activeTabKey = '';
   let viewMode = 'home'; // 'home' | 'viewer'
   let editingTarget = null; // { nodeId, mount } | null
+  let modalOpenMode = 'direct';
   let isFullscreen = false;
   let activeCardMenuBtn = null;
   const openTabs = new Map(); // `${nodeId}:${mountId}` -> tabObj
@@ -65,9 +66,164 @@
     return list.find((n) => n.id === nodeId) || null;
   }
 
-  function directNodeUrl(nodeId, mount, livePath) {
+  function isLoopbackHost(host) {
+    const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0' || h.startsWith('127.');
+  }
+
+  function getMountOpenMode(mount) {
+    return (mount && mount.openMode === 'proxy') ? 'proxy' : 'direct';
+  }
+
+  function resolveDirectTargetUrl(nodeId, mount, locObj) {
+    const raw = (mount && mount.url) || '';
+    if (!raw) return '';
+    const refLoc = locObj || window.location;
+    try {
+      const u = new URL(raw);
+      if (isLoopbackHost(u.hostname)) {
+        if (!nodeId || nodeId === 'local') {
+          if (refLoc && refLoc.hostname) u.hostname = refLoc.hostname;
+        } else {
+          const n = findNodeObj(nodeId);
+          if (n && n.url) {
+            const nu = new URL(n.url);
+            if (nu.hostname) u.hostname = nu.hostname;
+          }
+        }
+      }
+      return u.toString();
+    } catch (e) {
+      return raw;
+    }
+  }
+
+  function resolveRemoteProxyDirectUrl(nodeId, mount, livePath) {
+    if (!nodeId || nodeId === 'local' || !mount) return '';
     const n = findNodeObj(nodeId);
-    const origin = (n && n.url) ? n.url.replace(/\/+$/, '') : location.origin;
+    if (!n || !n.url) return '';
+    const origin = n.url.replace(/\/+$/, '');
+    let sub = '';
+    if (livePath && livePath.startsWith('/')) {
+      const relPrefix = `/n/${encodeURIComponent(nodeId)}/p/`;
+      const rawPrefix = `/n/${nodeId}/p/`;
+      if (livePath.startsWith(relPrefix)) sub = '/p/' + livePath.slice(relPrefix.length);
+      else if (livePath.startsWith(rawPrefix)) sub = '/p/' + livePath.slice(rawPrefix.length);
+      else if (livePath.startsWith('/p/')) sub = livePath;
+    }
+    if (!sub) {
+      const ep = splitEntryPath(mount.url);
+      sub = `/p/${encodeURIComponent(mount.id)}${ep.startsWith('/') ? ep : '/' + ep}`;
+    }
+    return origin + sub;
+  }
+
+  function isMixedContentBlocked(targetUrl, locObj) {
+    const refLoc = locObj || window.location;
+    if (!refLoc || String(refLoc.protocol || '').toLowerCase() !== 'https:') return false;
+    try {
+      const tu = new URL(targetUrl, refLoc.href || 'https://localhost');
+      return tu.protocol.toLowerCase() === 'http:';
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function isCrossOriginUrl(targetUrl, locObj) {
+    const refLoc = locObj || window.location;
+    try {
+      const tu = new URL(targetUrl, refLoc.href);
+      const refOrigin = refLoc.origin || (refLoc.protocol + '//' + refLoc.host);
+      return tu.origin !== refOrigin;
+    } catch (e) {
+      return true;
+    }
+  }
+
+  function resolveEmbedPlan(nodeId, mount, locObj) {
+    const refLoc = locObj || window.location;
+    const nid = nodeId || 'local';
+    const configuredMode = getMountOpenMode(mount);
+    const directUrl = resolveDirectTargetUrl(nid, mount, refLoc);
+    const remoteProxyUrl = (nid !== 'local') ? resolveRemoteProxyDirectUrl(nid, mount, '') : '';
+    const localProxyUrl = embedStartUrl(nid, mount);
+
+    if (configuredMode === 'direct' && directUrl) {
+      if (!isMixedContentBlocked(directUrl, refLoc)) {
+        return {
+          src: directUrl,
+          configuredMode,
+          effectiveMode: 'direct',
+          mixedFallback: false,
+          remoteDirectProxy: false,
+          isCrossOrigin: isCrossOriginUrl(directUrl, refLoc),
+        };
+      }
+      if (remoteProxyUrl && !isMixedContentBlocked(remoteProxyUrl, refLoc)) {
+        return {
+          src: remoteProxyUrl,
+          configuredMode,
+          effectiveMode: 'proxy',
+          mixedFallback: true,
+          remoteDirectProxy: true,
+          isCrossOrigin: isCrossOriginUrl(remoteProxyUrl, refLoc),
+        };
+      }
+      return {
+        src: localProxyUrl,
+        configuredMode,
+        effectiveMode: 'proxy',
+        mixedFallback: true,
+        remoteDirectProxy: false,
+        isCrossOrigin: false,
+      };
+    }
+
+    if (remoteProxyUrl && !isMixedContentBlocked(remoteProxyUrl, refLoc)) {
+      return {
+        src: remoteProxyUrl,
+        configuredMode,
+        effectiveMode: 'proxy',
+        mixedFallback: false,
+        remoteDirectProxy: true,
+        isCrossOrigin: isCrossOriginUrl(remoteProxyUrl, refLoc),
+      };
+    }
+    return {
+      src: localProxyUrl,
+      configuredMode,
+      effectiveMode: 'proxy',
+      mixedFallback: false,
+      remoteDirectProxy: false,
+      isCrossOrigin: false,
+    };
+  }
+
+  function mountFaviconUrl(nodeId, mount) {
+    const plan = resolveEmbedPlan(nodeId, mount);
+    if (plan.effectiveMode === 'direct') {
+      try {
+        return new URL(plan.src).origin + '/favicon.ico';
+      } catch (e) {}
+    }
+    if (plan.remoteDirectProxy) {
+      const r = resolveRemoteProxyDirectUrl(nodeId, mount, '');
+      if (r) {
+        try {
+          return new URL(r).origin + `/p/${encodeURIComponent(mount.id)}/favicon.ico`;
+        } catch (e) {}
+      }
+    }
+    return `${embedPrefix(nodeId, mount.id)}/favicon.ico`;
+  }
+
+  function directNodeUrl(nodeId, mount, livePath) {
+    if (getMountOpenMode(mount) === 'direct') {
+      return resolveDirectTargetUrl(nodeId, mount) || ((mount && mount.url) || '');
+    }
+    const remoteDirect = resolveRemoteProxyDirectUrl(nodeId, mount, livePath);
+    if (remoteDirect) return remoteDirect;
+    const origin = location.origin;
     let sub = '';
     if (livePath && livePath.startsWith('/')) {
       const relPrefix = `/n/${encodeURIComponent(nodeId)}/p/`;
@@ -277,14 +433,17 @@
       const cardsHtml = items.map(({ node, mount }) => {
         const key = tabKey(node.id, mount.id);
         const isLive = openTabs.has(key);
-        const fav = `${embedPrefix(node.id, mount.id)}/favicon.ico`;
+        const fav = mountFaviconUrl(node.id, mount);
         const letter = esc((mount.name || mount.id || '?').trim().charAt(0).toUpperCase());
         const [c1, c2] = monoColors(mount.id + mount.name);
         const nodeChip = multiNode
           ? `<span class="web-card-node">${esc(node.name || node.id)}</span>`
           : '';
         const flags = [];
-        if (!mount.proxyExternal) flags.push('仅站内');
+        if (getMountOpenMode(mount) === 'proxy') {
+          flags.push('反代');
+          if (!mount.proxyExternal) flags.push('仅站内');
+        }
         const subMeta = [hostSummary(mount.url), ...flags].filter(Boolean).join(' · ');
         const moreBtn = ui().iconButton({
           size: 'sm',
@@ -417,9 +576,13 @@
     const title = active.liveTitle || active.mount.name || active.mount.id;
     const headTitle = nodesData.length > 1 ? `${active.nodeName} · ${title}` : title;
     const directUrl = directNodeUrl(active.nodeId, active.mount, active.livePath);
+    const modeLabel = active.effectiveMode === 'direct'
+      ? '直连'
+      : (active.mixedFallback ? 'HTTPS 兼容反代' : (active.remoteDirectProxy ? '远端反代' : '反代'));
+    const modeCls = active.effectiveMode === 'direct' ? ' direct' : '';
     let html =
       `<div class="more-meta-box">` +
-      `<div class="more-meta-proj">${ui().icon('grid', { size: 13 })}<span>${esc(headTitle)}</span></div>` +
+      `<div class="more-meta-proj">${ui().icon('grid', { size: 13 })}<span>${esc(headTitle)}</span><span class="web-mode-badge${modeCls}">${esc(modeLabel)}</span></div>` +
       `<div class="more-meta-path-row">` +
       `<span class="more-meta-path" title="${esc(directUrl)}">${esc(directUrl)}</span>` +
       ui().iconButton({
@@ -438,7 +601,7 @@
       openTabs.forEach((t) => {
         const on = t.key === activeTabKey;
         const label = t.liveTitle || t.mount.name || t.mount.id;
-        const fav = `${embedPrefix(t.nodeId, t.mount.id)}/favicon.ico`;
+        const fav = mountFaviconUrl(t.nodeId, t.mount);
         const letter = esc((t.mount.name || t.mount.id || '?').trim().charAt(0).toUpperCase());
         const [c1, c2] = monoColors(t.mount.id + (t.mount.name || ''));
         const icoHtml =
@@ -476,17 +639,25 @@
       label: '新标签打开',
       onclick: 'BridgeMounts.closeMenus();BridgeMounts.openExternal()',
     });
+    if (!active.isCrossOrigin) {
+      html += ui().menuItem({
+        variant: 'more',
+        icon: 'chevLeft',
+        label: '网页后退',
+        onclick: "BridgeMounts.closeMenus();BridgeMounts.nav('back')",
+      });
+      html += ui().menuItem({
+        variant: 'more',
+        icon: 'chevRight',
+        label: '网页前进',
+        onclick: "BridgeMounts.closeMenus();BridgeMounts.nav('forward')",
+      });
+    }
     html += ui().menuItem({
       variant: 'more',
-      icon: 'chevLeft',
-      label: '网页后退',
-      onclick: "BridgeMounts.closeMenus();BridgeMounts.nav('back')",
-    });
-    html += ui().menuItem({
-      variant: 'more',
-      icon: 'chevRight',
-      label: '网页前进',
-      onclick: "BridgeMounts.closeMenus();BridgeMounts.nav('forward')",
+      icon: 'sliders',
+      label: getMountOpenMode(active.mount) === 'proxy' ? '切换为直连模式' : '切换为反代模式',
+      onclick: 'BridgeMounts.closeMenus();BridgeMounts.toggleActiveMode()',
     });
     html += ui().menuDivider();
     html += ui().menuItem({
@@ -645,6 +816,59 @@
     return c;
   }
 
+  function clearTabSlowTimer(tab) {
+    if (tab && tab.slowTimer) {
+      clearTimeout(tab.slowTimer);
+      tab.slowTimer = null;
+    }
+  }
+
+  function renderDirectHint() {
+    const host = document.getElementById('webFrameHost');
+    if (!host) return;
+    let hintEl = document.getElementById('webDirectHint');
+    const tab = (viewMode === 'viewer') ? openTabs.get(activeTabKey) : null;
+    if (!tab || !tab.showDirectHint || tab.effectiveMode !== 'direct') {
+      if (hintEl) hintEl.style.display = 'none';
+      return;
+    }
+    if (!hintEl) {
+      hintEl = document.createElement('div');
+      hintEl.id = 'webDirectHint';
+      hintEl.className = 'web-direct-hint';
+      hintEl.innerHTML =
+        `<div class="web-direct-hint-txt">直连加载较慢或目标禁止内嵌渲染</div>` +
+        `<div class="web-direct-hint-acts">` +
+        `<button type="button" class="wm-test-act" onclick="BridgeMounts.toggleActiveMode('proxy')">切反代重试</button>` +
+        `<button type="button" class="wm-test-act" onclick="BridgeMounts.openExternal()">新标签打开</button>` +
+        `<button type="button" class="qt-icon-btn" title="关闭提示" aria-label="关闭提示" onclick="BridgeMounts.dismissDirectHint()">${ui().icon('close', { size: 12 })}</button>` +
+        `</div>`;
+      host.appendChild(hintEl);
+    }
+    hintEl.style.display = 'flex';
+  }
+
+  function startTabSlowTimer(tab) {
+    clearTabSlowTimer(tab);
+    if (!tab || tab.effectiveMode !== 'direct') return;
+    tab.slowTimer = setTimeout(() => {
+      tab.slowTimer = null;
+      if (tab.loaded || tab.effectiveMode !== 'direct') return;
+      tab.showDirectHint = true;
+      if (tab.key === activeTabKey) {
+        const curtain = ensureFrameCurtain(document.getElementById('webFrameHost'));
+        if (curtain) curtain.classList.add('hidden');
+      }
+      renderDirectHint();
+    }, 4500);
+  }
+
+  function dismissDirectHint() {
+    const tab = openTabs.get(activeTabKey);
+    if (tab) tab.showDirectHint = false;
+    renderDirectHint();
+  }
+
   function activateTabInternal(key, pushHistory = true) {
     const tab = openTabs.get(key);
     if (!tab) return;
@@ -657,9 +881,10 @@
       if (t.iframe) t.iframe.classList.toggle('active', k === key);
     });
     const curtain = ensureFrameCurtain(document.getElementById('webFrameHost'));
-    if (curtain) curtain.classList.toggle('hidden', !!tab.loaded);
+    if (curtain) curtain.classList.toggle('hidden', !!tab.loaded || !!tab.showDirectHint);
 
     syncViews();
+    renderDirectHint();
     renderViewerBar();
     if (pushHistory && app().syncWebHash) {
       app().syncWebHash(tab.nodeId, tab.mount.id, true);
@@ -678,6 +903,7 @@
     });
     if (oldestKey) {
       const old = openTabs.get(oldestKey);
+      clearTabSlowTimer(old);
       if (old && old.iframe && old.iframe.parentNode) {
         old.iframe.parentNode.removeChild(old.iframe);
       }
@@ -724,7 +950,8 @@
       evictOldestTabIfNeeded();
       const host = document.getElementById('webFrameHost');
       if (!host) return;
-      const src = embedStartUrl(nid, m);
+      const plan = resolveEmbedPlan(nid, m);
+      const src = plan.src;
       const iframe = document.createElement('iframe');
       iframe.className = 'web-frame';
       iframe.src = src;
@@ -737,16 +964,26 @@
         mount: m,
         iframe,
         src,
+        configuredMode: plan.configuredMode,
+        effectiveMode: plan.effectiveMode,
+        mixedFallback: plan.mixedFallback,
+        remoteDirectProxy: plan.remoteDirectProxy,
+        isCrossOrigin: plan.isCrossOrigin,
         loaded: false,
+        showDirectHint: false,
+        slowTimer: null,
         liveTitle: m.name || m.id,
         livePath: src,
         lastUsed: Date.now(),
       };
       iframe.addEventListener('load', () => {
         tab.loaded = true;
+        tab.showDirectHint = false;
+        clearTabSlowTimer(tab);
         if (tab.key === activeTabKey) {
           const curtain = ensureFrameCurtain(host);
           if (curtain) curtain.classList.add('hidden');
+          renderDirectHint();
         }
         try {
           const loc = iframe.contentWindow.location;
@@ -760,6 +997,7 @@
       });
       host.appendChild(iframe);
       openTabs.set(key, tab);
+      if (plan.effectiveMode === 'direct') startTabSlowTimer(tab);
     } else {
       tab.mount = m;
     }
@@ -769,12 +1007,14 @@
   function closeTab(key) {
     const tab = openTabs.get(key);
     if (!tab) return;
+    clearTabSlowTimer(tab);
     if (tab.iframe && tab.iframe.parentNode) {
       tab.iframe.parentNode.removeChild(tab.iframe);
     }
     openTabs.delete(key);
     if (activeTabKey === key) {
       activeTabKey = '';
+      renderDirectHint();
       let nextTab = null;
       openTabs.forEach((t) => {
         if (!nextTab || t.lastUsed > nextTab.lastUsed) nextTab = t;
@@ -815,6 +1055,7 @@
     Array.from(openTabs.keys()).forEach((k) => {
       if (k !== keep) {
         const t = openTabs.get(k);
+        clearTabSlowTimer(t);
         if (t && t.iframe && t.iframe.parentNode) t.iframe.parentNode.removeChild(t.iframe);
         openTabs.delete(k);
       }
@@ -825,10 +1066,12 @@
 
   function closeAllTabs() {
     Array.from(openTabs.values()).forEach((t) => {
+      clearTabSlowTimer(t);
       if (t && t.iframe && t.iframe.parentNode) t.iframe.parentNode.removeChild(t.iframe);
     });
     openTabs.clear();
     activeTabKey = '';
+    renderDirectHint();
     if (viewMode === 'viewer') showHome(true);
     else renderGrid();
   }
@@ -841,6 +1084,98 @@
       openTab(nid, mountId, pushHistory);
     } else {
       showHome(pushHistory);
+    }
+  }
+
+  function refreshModalModeHint() {
+    const hint = document.getElementById('wmModeHint');
+    if (!hint) return;
+    const rawUrl = ((document.getElementById('wmUrl') && document.getElementById('wmUrl').value) || '').trim();
+    let warn = false;
+    let txt = '';
+    if (modalOpenMode === 'direct') {
+      if (rawUrl && isMixedContentBlocked(rawUrl)) {
+        warn = true;
+        txt = '当前为 HTTPS 入口，打开纯 HTTP 地址时将自动退回兼容反代以防混合内容拦截';
+      } else {
+        let loop = false;
+        try { if (rawUrl) loop = isLoopbackHost(new URL(rawUrl).hostname); } catch (e) {}
+        txt = loop
+          ? '环回地址在局域网 / Tailscale 访问时将自动替换为当前节点主机名，直连零中转'
+          : '直连渲染：浏览器直连目标地址，零平台中转、不占主站并发与连接池';
+      }
+    } else {
+      txt = '兼容反代：经由节点 /p/ 转发，可穿透 127.0.0.1 并剥离 X-Frame-Options 防嵌套限制';
+    }
+    hint.textContent = txt;
+    hint.className = warn ? 'wm-mode-hint warn' : 'wm-mode-hint';
+  }
+
+  function setModalMode(mode) {
+    modalOpenMode = (mode === 'proxy') ? 'proxy' : 'direct';
+    const seg = document.getElementById('wmModeSeg');
+    if (seg) {
+      seg.querySelectorAll('.mp-seg-btn').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.mode === modalOpenMode);
+      });
+    }
+    const proxyOpts = document.getElementById('wmProxyOnlyOpts');
+    if (proxyOpts) proxyOpts.style.display = (modalOpenMode === 'proxy') ? '' : 'none';
+    const advBox = document.getElementById('wmAdvBox');
+    if (advBox && modalOpenMode === 'proxy' && editingTarget && editingTarget.mount && (editingTarget.mount.useSystemProxy === false || editingTarget.mount.proxyExternal === false || editingTarget.mount.insecureTls === false)) {
+      advBox.open = true;
+    }
+    refreshModalModeHint();
+  }
+
+  function applyMountUpdateToTab(nid, saved) {
+    const key = tabKey(nid, saved.id);
+    const tab = openTabs.get(key);
+    if (!tab) return;
+    clearTabSlowTimer(tab);
+    tab.mount = saved;
+    const plan = resolveEmbedPlan(nid, saved);
+    tab.src = plan.src;
+    tab.configuredMode = plan.configuredMode;
+    tab.effectiveMode = plan.effectiveMode;
+    tab.mixedFallback = plan.mixedFallback;
+    tab.remoteDirectProxy = plan.remoteDirectProxy;
+    tab.isCrossOrigin = plan.isCrossOrigin;
+    tab.loaded = false;
+    tab.showDirectHint = false;
+    tab.livePath = plan.src;
+    tab.liveTitle = saved.name || saved.id;
+    if (tab.key === activeTabKey) {
+      const curtain = ensureFrameCurtain(document.getElementById('webFrameHost'));
+      if (curtain) curtain.classList.remove('hidden');
+      renderDirectHint();
+    }
+    if (plan.effectiveMode === 'direct') startTabSlowTimer(tab);
+    if (tab.iframe) tab.iframe.src = plan.src;
+    renderViewerBar();
+  }
+
+  async function toggleActiveMode(targetMode) {
+    const tab = openTabs.get(activeTabKey);
+    if (!tab) return;
+    const nextMode = (targetMode === 'direct' || targetMode === 'proxy')
+      ? targetMode
+      : (getMountOpenMode(tab.mount) === 'proxy' ? 'direct' : 'proxy');
+    try {
+      const j = await fetch(`${nodeApiPrefix(tab.nodeId)}/mounts/${encodeURIComponent(tab.mount.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ openMode: nextMode }),
+      }).then((r) => r.json());
+      if (!j || !j.ok || !j.mount) {
+        toast('切换模式失败：' + ((j && j.error) || '未知错误'));
+        return;
+      }
+      toast(nextMode === 'direct' ? '已切换为直连渲染' : '已切换为兼容反代');
+      await load(true);
+      applyMountUpdateToTab(tab.nodeId, j.mount);
+    } catch (e) {
+      toast('切换模式请求异常');
     }
   }
 
@@ -864,7 +1199,7 @@
     if (sel) {
       sel.innerHTML = nodes.map((n) => `<option value="${esc(n.id)}">${esc(n.name || n.id)}</option>`).join('');
     }
-    if (testRes) { testRes.textContent = ''; testRes.className = 'wm-test-res'; }
+    if (testRes) { testRes.innerHTML = ''; testRes.className = 'wm-test-res'; }
 
     const advBox = document.getElementById('wmAdvBox');
     if (mountId) {
@@ -872,6 +1207,7 @@
       const m = findMount(nid, mountId);
       if (!m) { toast('未找到该应用'); return; }
       editingTarget = { nodeId: nid, mount: m };
+      const curMode = getMountOpenMode(m);
       if (titleEl) titleEl.textContent = `编辑 · ${m.name || m.id}`;
       if (sel) { sel.value = nid; sel.disabled = true; }
       if (urlInp) urlInp.value = m.url || '';
@@ -881,7 +1217,8 @@
       if (sysChk) sysChk.checked = m.useSystemProxy !== false;
       if (extChk) extChk.checked = m.proxyExternal !== false;
       if (tlsChk) tlsChk.checked = m.insecureTls !== false;
-      if (advBox) advBox.open = Boolean(m.group || m.useSystemProxy === false || m.proxyExternal === false || m.insecureTls === false);
+      setModalMode(curMode);
+      if (advBox) advBox.open = Boolean(m.group || (curMode === 'proxy' && (m.useSystemProxy === false || m.proxyExternal === false || m.insecureTls === false)));
     } else {
       editingTarget = null;
       const defNode = (filterNode !== 'all' ? filterNode : (app().getCurNode ? app().getCurNode() : 'local')) || 'local';
@@ -897,6 +1234,7 @@
       if (sysChk) sysChk.checked = true;
       if (extChk) extChk.checked = true;
       if (tlsChk) tlsChk.checked = true;
+      setModalMode('direct');
       if (advBox) advBox.open = false;
     }
 
@@ -935,12 +1273,21 @@
         const pxDesc = j.viaProxy && j.viaProxy !== 'direct' ? ` · 代理 ${j.viaProxy}` : ' · 直连';
         const titleDesc = j.title ? ` · 《${j.title}》` : '';
         if (resEl) {
-          resEl.className = 'wm-test-res ok';
-          resEl.textContent = `可达 · HTTP ${j.status} · ${j.ms} ms${pxDesc}${titleDesc}`;
+          if (j.frameBlocked) {
+            resEl.className = 'wm-test-res warn';
+            const recHtml = (modalOpenMode === 'direct')
+              ? `<button type="button" class="wm-test-act" onclick="BridgeMounts.setModalMode('proxy')">切到兼容反代</button>`
+              : '';
+            resEl.innerHTML = `<span>${esc(`可达 · HTTP ${j.status} · ${j.ms} ms${titleDesc} · ${j.recommendReason || '目标禁止 iframe 直连嵌入'}`)}</span>${recHtml}`;
+          } else {
+            resEl.className = 'wm-test-res ok';
+            resEl.textContent = `可达 · HTTP ${j.status} · ${j.ms} ms${pxDesc}${titleDesc}`;
+          }
         }
         if (nameInp && !nameInp.value.trim() && j.title) {
           nameInp.value = j.title.slice(0, 60);
         }
+        refreshModalModeHint();
       } else {
         if (resEl) {
           resEl.className = 'wm-test-res bad';
@@ -976,6 +1323,7 @@
       url,
       name: ((nameInp && nameInp.value) || '').trim(),
       group: ((groupInp && groupInp.value) || '').trim(),
+      openMode: modalOpenMode,
       useSystemProxy: sysChk ? sysChk.checked : true,
       proxyExternal: extChk ? extChk.checked : true,
       insecureTls: tlsChk ? tlsChk.checked : true,
@@ -1006,16 +1354,7 @@
       const saved = j.mount;
       await load(true);
       if (editingTarget && saved) {
-        const key = tabKey(nid, saved.id);
-        const tab = openTabs.get(key);
-        if (tab) {
-          tab.mount = saved;
-          const nextSrc = embedStartUrl(nid, saved);
-          tab.src = nextSrc;
-          tab.liveTitle = saved.name || saved.id;
-          if (tab.iframe) tab.iframe.src = nextSrc;
-          renderViewerBar();
-        }
+        applyMountUpdateToTab(nid, saved);
       }
     } catch (e) {
       toast('保存请求异常');
@@ -1050,13 +1389,20 @@
     if (!tab || !tab.iframe) return;
     if (cmd === 'reload') {
       tab.loaded = false;
+      tab.showDirectHint = false;
+      renderDirectHint();
       const curtain = ensureFrameCurtain(document.getElementById('webFrameHost'));
       if (curtain) curtain.classList.remove('hidden');
+      if (tab.isCrossOrigin) {
+        tab.iframe.src = 'about:blank';
+        setTimeout(() => { if (tab.iframe) tab.iframe.src = tab.src; }, 30);
+        return;
+      }
       try {
         tab.iframe.contentWindow.location.reload();
         return;
       } catch (e) {
-        tab.iframe.src = tab.iframe.src;
+        tab.iframe.src = tab.src;
         return;
       }
     }
@@ -1224,8 +1570,12 @@
     showHome,
     resumeViewer,
     openModal: openModalFor,
+    setModalMode,
+    refreshModalModeHint,
     testModalUrl,
     saveModal,
+    toggleActiveMode,
+    dismissDirectHint,
     removeMount,
     nav,
     openExternal,
@@ -1243,6 +1593,7 @@
     getAllMountsForCmd,
     isFullscreen: () => isFullscreen,
     setFilter: (nid) => { filterNode = nid || 'all'; renderGrid(); },
+    _resolveEmbedPlanForTest: resolveEmbedPlan,
     openSearch,
     clearOrCloseSearch,
     onSearchBlur,
