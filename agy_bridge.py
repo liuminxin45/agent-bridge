@@ -5531,6 +5531,129 @@ def codex_projects():
         s.close()
 
 
+def _append_unique_atts(dst, incoming):
+    seen = {
+        (a.get("id") or a.get("url") or a.get("rawPath"))
+        for a in dst if isinstance(a, dict)
+    }
+    for a in (incoming or ()):
+        if not isinstance(a, dict):
+            continue
+        k = a.get("id") or a.get("url") or a.get("rawPath")
+        if k and k in seen:
+            continue
+        if k:
+            seen.add(k)
+        dst.append(a)
+
+
+def _codex_image_gen_attachment(tid, obj):
+    """将 Codex `imageGeneration` / `image_gen.generation` 条目转为标准图片附件元数据。"""
+    if not isinstance(obj, dict):
+        return None
+    status = str(obj.get("status") or "").strip().lower()
+    if status in ("failed", "error", "cancelled") and not obj.get("savedPath"):
+        return None
+    item_id = str(obj.get("id") or "").strip()
+    saved_path = _norm_path(obj.get("savedPath") or "")
+    if not saved_path and status not in ("completed", "done", "succeeded", ""):
+        return None
+    if saved_path and os.path.isfile(saved_path):
+        try:
+            import workspace_fs as wfs
+            mime = wfs.guess_rich_mime(saved_path)
+            sz = os.path.getsize(saved_path)
+        except Exception:
+            mime = "image/png"
+            sz = 0
+        q_path = quote(saved_path, safe="")
+        q_tid = quote(str(tid or ""), safe="")
+        raw_url = f"/api/local-file?path={q_path}&mode=raw&cid={q_tid}&agent=codex"
+        dl_url = f"/api/local-file?path={q_path}&mode=raw&download=1&cid={q_tid}&agent=codex"
+        return {
+            "id": item_id or ("gen_" + os.path.basename(saved_path)),
+            "name": os.path.basename(saved_path) or "preview.png",
+            "mime": mime,
+            "size": int(sz or 0),
+            "is_image": True,
+            "url": raw_url,
+            "downloadUrl": dl_url,
+            "rawPath": saved_path.replace("\\", "/"),
+            "generated": True,
+        }
+    if (obj.get("hasResult") or obj.get("result")) and tid and item_id:
+        q_tid = quote(str(tid), safe="")
+        q_id = quote(item_id, safe="")
+        raw_url = f"/api/codex/generated-image?tid={q_tid}&id={q_id}"
+        return {
+            "id": item_id,
+            "name": f"{item_id}.png",
+            "mime": "image/png",
+            "size": 0,
+            "is_image": True,
+            "url": raw_url,
+            "downloadUrl": raw_url + "&download=1",
+            "rawPath": "",
+            "generated": True,
+        }
+    return None
+
+
+def _codex_local_image_attachment(tid, raw_path):
+    """若 Codex userMessage `localImage` 位于安全根目录内，返回标准图片附件对象。"""
+    clean = _norm_path(raw_path or "")
+    if not clean or not os.path.isfile(clean):
+        return None
+    try:
+        import workspace_fs as wfs
+        ws_resolved, allowed, temp_roots, brain_roots = _collect_local_file_roots(cid=str(tid or ""))
+        meta = wfs.resolve_local_file(
+            clean, ws=ws_resolved, allowed_roots=allowed, temp_roots=temp_roots, brain_roots=brain_roots,
+        )
+        if meta.get("kind") != "image":
+            return None
+        abs_p = meta["abs_path"]
+        q_path = quote(abs_p, safe="")
+        q_tid = quote(str(tid or ""), safe="")
+        raw_url = f"/api/local-file?path={q_path}&mode=raw&cid={q_tid}&agent=codex"
+        return {
+            "id": "loc_" + os.path.basename(abs_p),
+            "name": meta["name"],
+            "mime": meta["mime"],
+            "size": int(meta["size"] or 0),
+            "is_image": True,
+            "url": raw_url,
+            "downloadUrl": raw_url + "&download=1",
+            "rawPath": abs_p.replace("\\", "/"),
+        }
+    except Exception:
+        return None
+
+
+def _flush_pending_gen_atts(out, last_user_pos, pending_gen_atts, pending_steps=None, pending_step_count=0, fallback_ts=0):
+    if not pending_gen_atts:
+        return
+    for idx_back in range(len(out) - 1, last_user_pos, -1):
+        if out[idx_back].get("role") == "model":
+            cur_atts = list(out[idx_back].get("attachments") or [])
+            _append_unique_atts(cur_atts, pending_gen_atts)
+            out[idx_back]["attachments"] = cur_atts
+            return
+    synth = {
+        "role": "model",
+        "type": "imageGeneration",
+        "time": dt.datetime.fromtimestamp(fallback_ts / 1000, TZH8).strftime("%H:%M") if fallback_ts else "",
+        "ts": fallback_ts,
+        "model": "",
+        "text": "",
+        "attachments": list(pending_gen_atts),
+    }
+    if pending_steps:
+        synth["steps"] = list(pending_steps)
+        synth["stepCount"] = int(pending_step_count or len(pending_steps))
+    out.append(synth)
+
+
 def _codex_item_to_step(it_type, obj, ts_ms, fallback_id=""):
     if not isinstance(obj, dict):
         return None
@@ -5556,6 +5679,10 @@ def _codex_item_to_step(it_type, obj, ts_ms, fallback_id=""):
     if it_type == "imageView":
         p = str(obj.get("path") or "")
         return {"id": item_id, "kind": "file", "name": "查看图片", "summary": (os.path.basename(p) or p)[:140], "ts": ts_ms}
+    if it_type == "imageGeneration" or (it_type == "Extension" and obj.get("kind") == "image_gen.generation"):
+        sp = str(obj.get("savedPath") or "")
+        rp = str(obj.get("revisedPrompt") or "").strip()
+        return {"id": item_id, "kind": "tool", "name": "生成图片", "summary": (os.path.basename(sp) or rp)[:140], "ts": ts_ms}
     if it_type == "contextCompaction":
         return {"id": item_id, "kind": "tool", "name": "压缩上下文", "summary": "", "ts": ts_ms}
     if it_type == "sleep":
@@ -5570,10 +5697,19 @@ def _items_from_sqlite(h, tid, limit, full=False):
     pending_steps = []
     pending_step_count = 0
     seen_step_ids = set()
+    pending_gen_atts = []
+    last_gen_ts = 0
+    last_user_pos = -1
     cap = 200000
     q = (
-        "select item_type,item_json,created_at_ms,rollout_ordinal from thread_items "
-        "where thread_id=? and item_type in ('userMessage','agentMessage','reasoning','commandExecution','fileChange','mcpToolCall','webSearch','subAgentActivity','collabAgentToolCall','imageView','contextCompaction','sleep','plan') "
+        "select item_type,"
+        "case when item_type='imageGeneration' then "
+        "json_object('id',json_extract(item_json,'$.id'),'status',json_extract(item_json,'$.status'),"
+        "'savedPath',json_extract(item_json,'$.savedPath'),'revisedPrompt',substr(coalesce(json_extract(item_json,'$.revisedPrompt'),''),1,200),"
+        "'failure',json_extract(item_json,'$.failure'),'hasResult',case when length(coalesce(json_extract(item_json,'$.result'),''))>16 then 1 else 0 end) "
+        "else item_json end as item_json,"
+        "created_at_ms,rollout_ordinal from thread_items "
+        "where thread_id=? and item_type in ('userMessage','agentMessage','reasoning','commandExecution','fileChange','mcpToolCall','webSearch','subAgentActivity','collabAgentToolCall','imageView','imageGeneration','contextCompaction','sleep','plan') "
         "order by rollout_ordinal,created_at_ms"
     )
     for r in h.execute(q, (tid,)):
@@ -5583,7 +5719,7 @@ def _items_from_sqlite(h, tid, limit, full=False):
             continue
         it = r["item_type"]
         ms = r["created_at_ms"] or 0
-        if it in ("reasoning", "commandExecution", "fileChange", "mcpToolCall", "webSearch", "subAgentActivity", "collabAgentToolCall", "imageView", "contextCompaction", "sleep"):
+        if it in ("reasoning", "commandExecution", "fileChange", "mcpToolCall", "webSearch", "subAgentActivity", "collabAgentToolCall", "imageView", "imageGeneration", "contextCompaction", "sleep"):
             step = _codex_item_to_step(it, o, ms, fallback_id=f"sq_{r['rollout_ordinal']}")
             if step:
                 sid_k = step.get("id") or ""
@@ -5594,18 +5730,33 @@ def _items_from_sqlite(h, tid, limit, full=False):
                     pending_step_count += 1
                     if len(pending_steps) > MAX_TURN_STEPS_KEEP:
                         pending_steps = pending_steps[-MAX_TURN_STEPS_KEEP:]
+            if it == "imageGeneration":
+                att_obj = _codex_image_gen_attachment(tid, o)
+                if att_obj:
+                    _append_unique_atts(pending_gen_atts, [att_obj])
+                    last_gen_ts = ms or last_gen_ts
             continue
 
+        msg_atts = []
         if it == "userMessage":
             parts = []
             for c in o.get("content", []):
                 if c.get("type") in ("text", "input_text"):
                     parts.append(c.get("text", ""))
+                elif c.get("type") == "localImage":
+                    loc_att = _codex_local_image_attachment(tid, c.get("path"))
+                    if loc_att:
+                        _append_unique_atts(msg_atts, [loc_att])
             text = "\n".join(parts).strip()
             # 过滤系统注入的上下文消息
-            if not text or (text.startswith("<") and ">" in text[:200] and text.endswith(">")):
+            if (not text and not msg_atts) or (text.startswith("<") and ">" in text[:200] and text.endswith(">")):
                 continue
+            if pending_gen_atts:
+                _flush_pending_gen_atts(out, last_user_pos, pending_gen_atts, pending_steps, pending_step_count, last_gen_ts)
+                pending_gen_atts = []
+                last_gen_ts = 0
             role = "user"
+            last_user_pos = len(out)
             pending_steps = []
             pending_step_count = 0
             seen_step_ids = set()
@@ -5614,6 +5765,10 @@ def _items_from_sqlite(h, tid, limit, full=False):
             if not text:
                 continue
             role = "model"
+            if pending_gen_atts:
+                msg_atts = list(pending_gen_atts)
+                pending_gen_atts = []
+                last_gen_ts = 0
         if len(text) > cap:
             text = text[:cap] + "\n\n…（内容过长已截断）"
         msg = {
@@ -5624,6 +5779,8 @@ def _items_from_sqlite(h, tid, limit, full=False):
             "model": "",
             "text": text,
         }
+        if msg_atts:
+            msg["attachments"] = msg_atts
         if role == "model":
             if it == "plan":
                 msg["planReview"] = {"plan": text, "ts": ms}
@@ -5638,6 +5795,11 @@ def _items_from_sqlite(h, tid, limit, full=False):
                 pending_step_count = 0
                 seen_step_ids = set()
         out.append(msg)
+    if pending_gen_atts:
+        _flush_pending_gen_atts(out, last_user_pos, pending_gen_atts, pending_steps, pending_step_count, last_gen_ts)
+        pending_steps = []
+        pending_step_count = 0
+        seen_step_ids = set()
     # 仅 Plan 模式且位于会话末尾的计划卡片才可作为 pending 审批卡，其余（含历史轮次）一律标为 resolved
     active_codex_ids = set()
     last_out_idx = len(out) - 1
@@ -5658,12 +5820,15 @@ def _items_from_sqlite(h, tid, limit, full=False):
     return _with_idx(out)[-limit:], list(pending_steps), int(pending_step_count or len(pending_steps))
 
 
-def _items_from_rollout(path, limit, full=False):
-    """旧会话兜底：从 rollout jsonl 解析 user/assistant 消息与执行步骤。"""
+def _items_from_rollout(path, limit, full=False, tid_hint=""):
+    """旧会话兜底：从 rollout jsonl 解析 user/assistant 消息、生成图片与执行步骤。"""
     out = []
     pending_steps = []
     pending_step_count = 0
     seen_ids = set()
+    pending_gen_atts = []
+    last_gen_ts = 0
+    last_user_pos = -1
     cap = 200000
     path = _norm_path(path)
     if not path or not os.path.exists(path):
@@ -5674,12 +5839,33 @@ def _items_from_rollout(path, limit, full=False):
                 o = json.loads(line)
             except Exception:
                 continue
-            if o.get("type") != "response_item":
-                continue
+            otype = o.get("type")
             p = o.get("payload", {})
-            pt = str(p.get("type") or "")
             ts = o.get("timestamp", "")
             ts_ms = _iso_ms(ts)
+            if otype == "event_msg" and isinstance(p, dict) and p.get("type") == "item_completed":
+                it_obj = p.get("item") or {}
+                it_tp = str(it_obj.get("type") or "")
+                if it_tp == "imageGeneration" or (it_tp == "Extension" and it_obj.get("kind") == "image_gen.generation"):
+                    step_ig = _codex_item_to_step(it_tp, it_obj, ts_ms, fallback_id=f"ro_ig_{line_i}")
+                    if step_ig:
+                        sid_k = step_ig.get("id") or ""
+                        if not sid_k or sid_k not in seen_ids:
+                            if sid_k:
+                                seen_ids.add(sid_k)
+                            pending_steps.append(step_ig)
+                            pending_step_count += 1
+                            if len(pending_steps) > MAX_TURN_STEPS_KEEP:
+                                pending_steps = pending_steps[-MAX_TURN_STEPS_KEEP:]
+                    eff_tid = str(p.get("thread_id") or tid_hint or "").strip()
+                    att_obj = _codex_image_gen_attachment(eff_tid, it_obj)
+                    if att_obj:
+                        _append_unique_atts(pending_gen_atts, [att_obj])
+                        last_gen_ts = ts_ms or last_gen_ts
+                continue
+            if otype != "response_item":
+                continue
+            pt = str(p.get("type") or "")
             if pt == "reasoning":
                 sm = " ".join(str(x.get("text") if isinstance(x, dict) else x) for x in (p.get("summary") or []) if x).replace("\n", " ").strip()
                 sid_k = str(p.get("id") or f"ro_th_{line_i}")
@@ -5717,10 +5903,20 @@ def _items_from_rollout(path, limit, full=False):
             if len(text) > cap:
                 text = text[:cap] + "\n\n…（内容过长已截断）"
             is_u = (p["role"] == "user")
+            msg_atts = []
             if is_u:
+                if pending_gen_atts:
+                    _flush_pending_gen_atts(out, last_user_pos, pending_gen_atts, pending_steps, pending_step_count, last_gen_ts)
+                    pending_gen_atts = []
+                    last_gen_ts = 0
+                last_user_pos = len(out)
                 pending_steps = []
                 pending_step_count = 0
                 seen_ids = set()
+            elif pending_gen_atts:
+                msg_atts = list(pending_gen_atts)
+                pending_gen_atts = []
+                last_gen_ts = 0
             msg = {
                 "role": "user" if is_u else "model",
                 "type": "message",
@@ -5729,6 +5925,8 @@ def _items_from_rollout(path, limit, full=False):
                 "model": "",
                 "text": text,
             }
+            if msg_atts:
+                msg["attachments"] = msg_atts
             if not is_u and pending_steps:
                 msg["steps"] = list(pending_steps)
                 msg["stepCount"] = int(pending_step_count or len(pending_steps))
@@ -5736,6 +5934,11 @@ def _items_from_rollout(path, limit, full=False):
                 pending_step_count = 0
                 seen_ids = set()
             out.append(msg)
+    if pending_gen_atts:
+        _flush_pending_gen_atts(out, last_user_pos, pending_gen_atts, pending_steps, pending_step_count, last_gen_ts)
+        pending_steps = []
+        pending_step_count = 0
+        seen_ids = set()
     return _with_idx(out)[-limit:], list(pending_steps), int(pending_step_count or len(pending_steps))
 
 
@@ -5965,6 +6168,43 @@ def _codex_record_notification_step(tid, method, params):
                         st["ts"] = now_ms
                     _wal.update("codex", tid, steps=steps_copy)
                     _codex_stream_emit(tid, {"type": "step", "step": updated_step, "stepCount": step_cnt, "ts": now_ms})
+            return
+        if it_type == "imageGeneration" or (it_type == "Extension" and it.get("kind") == "image_gen.generation"):
+            it_id = str(it.get("id") or "")
+            step_ig = _codex_item_to_step(it_type, it, now_ms, fallback_id=it_id or f"cx_ig_{now_ms}")
+            if step_ig:
+                with _codex_turns_lock:
+                    arr = _codex_live_steps.setdefault(tid, [])
+                    cnt = int(_codex_live_step_counts.get(tid) or len(arr))
+                    existing_st = next((x for x in arr if it_id and x.get("id") == it_id), None)
+                    if existing_st is not None:
+                        existing_st.update({k: v for k, v in step_ig.items() if v != ""})
+                        emitted_st = dict(existing_st)
+                    else:
+                        cnt += 1
+                        arr.append(step_ig)
+                        _codex_live_step_counts[tid] = cnt
+                        if len(arr) > MAX_TURN_STEPS_KEEP:
+                            _codex_live_steps[tid] = arr[-MAX_TURN_STEPS_KEEP:]
+                        emitted_st = dict(step_ig)
+                    steps_copy = list(_codex_live_steps[tid])
+                    step_cnt = max(int(_codex_live_step_counts.get(tid) or 0), len(steps_copy))
+                with _codex_stream_lock:
+                    st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "attachments": [], "ts": now_ms, "seq": 0})
+                    st["steps"] = steps_copy
+                    st["step_count"] = step_cnt
+                    st["ts"] = now_ms
+                _wal.update("codex", tid, steps=steps_copy)
+                _codex_stream_emit(tid, {"type": "step", "step": emitted_st, "stepCount": step_cnt, "ts": now_ms})
+            att_obj = _codex_image_gen_attachment(tid, it)
+            if att_obj:
+                with _codex_stream_lock:
+                    st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "attachments": [], "ts": now_ms, "seq": 0})
+                    atts_list = st.setdefault("attachments", [])
+                    _append_unique_atts(atts_list, [att_obj])
+                    st["ts"] = now_ms
+                    st["seq"] = int(st.get("seq") or 0) + 1
+                _codex_stream_emit(tid, {"type": "media", "attachment": att_obj, "ts": now_ms})
             return
         if it_type == "agentMessage":
             with _codex_stream_lock:
@@ -6628,7 +6868,7 @@ def codex_transcript(tid, limit=100, full=False):
             raise RuntimeError("会话不存在")
         all_items, live_steps, live_step_count = _items_from_sqlite(h, tid, 10 ** 6, full=full)
         if not all_items:
-            all_items, live_steps, live_step_count = _items_from_rollout(t["rollout_path"], 10 ** 6, full=full)
+            all_items, live_steps, live_step_count = _items_from_rollout(t["rollout_path"], 10 ** 6, full=full, tid_hint=tid)
         info = _codex_single_session_meta(tid, t, s, h)
         is_run = _codex_is_running(tid)
         live = "running" if is_run else info.get("live", "")
@@ -8694,6 +8934,7 @@ def _trusted_workspace_roots():
     _add(os.path.join(CODEX_HOME, "memories"))
     _add(os.path.join(CODEX_HOME, "tmp"))
     _add(os.path.join(CODEX_HOME, "artifacts"))
+    _add(os.path.join(CODEX_HOME, "generated_images"))
 
     try:
         for p in collect_projects():
@@ -9213,6 +9454,7 @@ class Handler(BaseHTTPRequestHandler):
                     "stepsFromTurnStart": True,
                     "planSteps": snap_plan,
                     "planReview": (snap or {}).get("planReview"),
+                    "attachments": list((snap or {}).get("attachments") or []),
                     "pendingInteractions": _ix_mgr().list_pending(session_id=sid, agent=agent),
                     **_queue_state_dict(agent, sid),
                 })
@@ -9422,6 +9664,7 @@ class Handler(BaseHTTPRequestHandler):
             rest.startswith("/api/attachments/")
             or (rest.startswith("/api/artifacts/") and "/" in rest[len("/api/artifacts/"):].strip("/"))
             or (rest == "/api/local-file" and (q.get("mode", [""])[0] == "raw" or q.get("download", ["0"])[0] in ("1", "true") or method == "HEAD"))
+            or rest == "/api/codex/generated-image"
         ):
             self._proxy_stream_remote(node["url"] + forward_key, method=method)
             return True
@@ -9552,6 +9795,70 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
             else:
                 self._json({"ok": False, "code": "FILE_NOT_FOUND", "error": "文件不存在或已被移动"}, 404)
+        except Exception as e:
+            if head_only:
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._err_json(e, code=500)
+
+    def _handle_codex_generated_image_api(self, q, head_only=False):
+        tid = _draft_resolve_id((q.get("tid", [""])[0] or "").strip())
+        item_id = (q.get("id", [""])[0] or "").strip()
+        dl_flag = q.get("download", ["0"])[0] in ("1", "true")
+        if not tid or not item_id:
+            if head_only:
+                self.send_response(400)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._json({"ok": False, "error": "缺少 tid 或 id"}, 400)
+            return
+        try:
+            _, h = codex_conn()
+            try:
+                row = h.execute(
+                    "select json_extract(item_json,'$.result') as res_b64, json_extract(item_json,'$.savedPath') as sp "
+                    "from thread_items where thread_id=? and item_id=? and item_type='imageGeneration' limit 1",
+                    (tid, item_id),
+                ).fetchone()
+            finally:
+                h.close()
+            if not row:
+                if head_only:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._json({"ok": False, "error": "生成图片不存在"}, 404)
+                return
+            sp = _norm_path(row["sp"] or "")
+            if sp and os.path.isfile(sp):
+                import workspace_fs as wfs
+                dl_name = os.path.basename(sp) if dl_flag else ""
+                self._serve_file(sp, wfs.guess_rich_mime(sp), "public, max-age=3600", download_name=dl_name, head_only=head_only)
+                return
+            b64_val = str(row["res_b64"] or "").strip()
+            if b64_val.startswith("data:") and "," in b64_val:
+                b64_val = b64_val.split(",", 1)[1]
+            if not b64_val:
+                if head_only:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._json({"ok": False, "error": "图片内容为空"}, 404)
+                return
+            raw_bytes = base64.b64decode(b64_val)
+            if raw_bytes.startswith(b"\xff\xd8\xff"):
+                mime, ext = "image/jpeg", ".jpg"
+            elif raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP":
+                mime, ext = "image/webp", ".webp"
+            else:
+                mime, ext = "image/png", ".png"
+            dl_name = f"{re.sub(r'[^A-Za-z0-9._-]+', '_', item_id)}{ext}" if dl_flag else ""
+            self._serve_bytes(raw_bytes, mime, "public, max-age=3600", download_name=dl_name, head_only=head_only)
         except Exception as e:
             if head_only:
                 self.send_response(500)
@@ -10012,6 +10319,9 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._err_json(e, agent="agy")
             return
+        if path == "/api/codex/generated-image":
+            self._handle_codex_generated_image_api(q, head_only=False)
+            return
         if path.startswith("/api/codex/transcript/"):
             cid = unquote(path[len("/api/codex/transcript/"):])
             try:
@@ -10060,6 +10370,9 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         if path == "/api/local-file":
             self._handle_local_file_api(q, head_only=True)
+            return
+        if path == "/api/codex/generated-image":
+            self._handle_codex_generated_image_api(q, head_only=True)
             return
         if path.startswith("/api/attachments/"):
             aid = unquote(path[len("/api/attachments/"):]).split("?")[0]
@@ -10536,20 +10849,85 @@ class Handler(BaseHTTPRequestHandler):
                         raise
                     _emit_queue_state(ag, sid, "queued_dispatched", item=pub_nxt)
                     self._json({"ok": True, "dispatched": True, "item": pub_nxt, "sendResult": s_res, **_queue_state_dict(ag, sid)})
+                elif action == "edit_start":
+                    item_id = str(data.get("itemId") or "").strip()
+                    if not item_id or not _turn_q().set_editing(ag, sid, item_id, True):
+                        self._err_json(ValueError("排队消息已发送或不存在"), agent=ag)
+                        return
+                    _emit_queue_state(ag, sid, "queue_updated")
+                    self._json({"ok": True, **_queue_state_dict(ag, sid)})
+                elif action == "edit_cancel":
+                    item_id = str(data.get("itemId") or "").strip()
+                    _turn_q().set_editing(ag, sid, item_id, False)
+                    if (not _is_agent_busy(ag, sid)) and _turn_q().list_items(ag, sid) and (not _turn_q().is_paused(ag, sid)):
+                        _turn_q().set_paused(ag, sid, True)
+                    _emit_queue_state(ag, sid, "queue_updated")
+                    self._json({"ok": True, **_queue_state_dict(ag, sid)})
                 elif action == "edit":
                     item_id = str(data.get("itemId") or "").strip()
                     content = str(data.get("content") or "").strip()
                     raw_text_val = data.get("rawText") if "rawText" in data else None
                     ctxs_val = data.get("contexts") if isinstance(data.get("contexts"), list) else None
-                    if not item_id or (not content and not (raw_text_val and str(raw_text_val).strip())):
-                        self._err_json(ValueError("缺少 itemId 或 content"), agent=ag)
+                    atts_val = None
+                    resolved_att_metas = None
+                    if "attachments" in data and isinstance(data.get("attachments"), list):
+                        import attachments as att_mod
+                        atts_val = [str(x or "").strip() for x in data.get("attachments") if str(x or "").strip()]
+                        client_meta_map = {
+                            str(m.get("id") or ""): m
+                            for m in (data.get("attMetas") or ())
+                            if isinstance(m, dict) and m.get("id")
+                        }
+                        resolved_att_metas = []
+                        for aid in atts_val:
+                            meta, _ = att_mod.get_attachment(aid)
+                            if meta:
+                                resolved_att_metas.append(att_mod._compact_meta(meta))
+                            elif aid in client_meta_map:
+                                resolved_att_metas.append(client_meta_map[aid])
+                    has_any_payload = bool(
+                        content
+                        or (raw_text_val and str(raw_text_val).strip())
+                        or (ctxs_val and len(ctxs_val) > 0)
+                        or (atts_val and len(atts_val) > 0)
+                    )
+                    if not item_id or not has_any_payload:
+                        self._err_json(ValueError("缺少 itemId 或排队内容"), agent=ag)
                         return
-                    upd, _ = _turn_q().update_item(ag, sid, item_id, text=content, raw_text=raw_text_val, contexts=ctxs_val)
+                    upd, _ = _turn_q().update_item(
+                        ag, sid, item_id,
+                        text=content or "（已添加附件）",
+                        raw_text=raw_text_val,
+                        contexts=ctxs_val,
+                        attachments=atts_val,
+                        att_metas=resolved_att_metas,
+                    )
                     if not upd:
-                        self._err_json(ValueError("排队消息不存在"), agent=ag)
+                        self._err_json(ValueError("排队消息已发送或不存在"), agent=ag)
                         return
+                    if (not _is_agent_busy(ag, sid)) and (not _turn_q().is_paused(ag, sid)):
+                        nxt, _ = _turn_q().pop_next_if_unpaused(ag, sid)
+                        if nxt:
+                            pub_nxt = _turn_q().to_public(nxt)
+                            try:
+                                s_res = _dispatch_queued_item(ag, sid, nxt, steer=False)
+                            except Exception:
+                                _turn_q().restore_front(ag, sid, nxt)
+                                _turn_q().set_paused(ag, sid, True)
+                                _emit_queue_state(ag, sid, "queue_updated")
+                                raise
+                            _emit_queue_state(ag, sid, "queued_dispatched", item=pub_nxt)
+                            self._json({
+                                "ok": True,
+                                "item": upd,
+                                "dispatched": True,
+                                "dispatchedItem": pub_nxt,
+                                "sendResult": s_res,
+                                **_queue_state_dict(ag, sid),
+                            })
+                            return
                     _emit_queue_state(ag, sid, "queue_updated")
-                    self._json({"ok": True, "item": upd, **_queue_state_dict(ag, sid)})
+                    self._json({"ok": True, "item": upd, "dispatched": False, **_queue_state_dict(ag, sid)})
                 elif action == "steer":
                     item_id = str(data.get("itemId") or "").strip()
                     extracted, _ = _turn_q().extract(ag, sid, item_id)

@@ -22,6 +22,7 @@ import select
 import socket
 import ssl
 import struct
+import subprocess
 import threading
 import time
 import urllib.request
@@ -1652,6 +1653,167 @@ def _http_probe_once(start_url, use_system_proxy=True, insecure_tls=True, timeou
     }
 
 
+def _is_local_host_ip(host_str):
+    """Return True if ``host_str`` is an IP assigned to this host (or loopback)."""
+    raw = str(host_str or "").strip().strip("[]")
+    if not raw:
+        return False
+    if _is_loopback_host(raw):
+        return True
+    try:
+        fam = socket.AF_INET6 if ":" in raw else socket.AF_INET
+        with socket.socket(fam, socket.SOCK_DGRAM) as s:
+            s.connect((raw, 9))
+            local_ip = str(s.getsockname()[0] or "").split("%", 1)[0]
+            return local_ip.lower() == raw.lower()
+    except Exception:
+        return False
+
+
+def _port_matches_spec(port, port_specs):
+    if not port_specs:
+        return True
+    p = int(port)
+    for spec in port_specs:
+        s = str(spec or "").strip()
+        if not s or s in ("*", "Any", "RPC", "RPC-EPMap"):
+            continue
+        if "-" in s:
+            a, _, b = s.partition("-")
+            try:
+                if int(a) <= p <= int(b):
+                    return True
+            except Exception:
+                pass
+        else:
+            try:
+                if int(s) == p:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def _diagnose_local_direct_port_windows(port, target_host=""):
+    """Read-only Windows check for loopback-only binding or Inbound Firewall Block rules (~120ms)."""
+    if os.name != "nt":
+        return {"ok": True}
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        import winreg
+
+        port_int = int(port)
+        out = subprocess.check_output(
+            ["netstat", "-ano", "-p", "TCP"],
+            text=True, errors="replace", timeout=3.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        listeners = []
+        suffix = f":{port_int}"
+        for ln in out.splitlines():
+            parts = ln.split()
+            if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+                laddr = parts[1]
+                if laddr.endswith(suffix):
+                    ip_part = laddr[:-len(suffix)].strip("[]")
+                    try:
+                        pid = int(parts[4])
+                    except Exception:
+                        pid = 0
+                    listeners.append((ip_part, pid))
+
+        if not listeners:
+            return {"ok": True}
+
+        target_norm = str(target_host or "").strip("[]").lower()
+        non_loop = [
+            (ip, pid) for ip, pid in listeners
+            if ip in ("0.0.0.0", "::", "*") or not _is_loopback_host(ip) or (target_norm and ip.lower() == target_norm)
+        ]
+        if not non_loop and target_norm and not _is_loopback_host(target_norm):
+            return {
+                "ok": False,
+                "reason": "loopback_only",
+                "detail": f"目标仅监听本机回环，局域网 / Tailscale 其他设备无法直连端口 {port_int}",
+            }
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        pid_to_exe = {}
+        for _, pid in (non_loop or listeners):
+            if pid <= 0 or pid in pid_to_exe:
+                continue
+            exe = ""
+            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if h:
+                try:
+                    buf = ctypes.create_unicode_buffer(1024)
+                    sz = wt.DWORD(1024)
+                    if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                        exe = os.path.normpath(buf.value)
+                finally:
+                    k32.CloseHandle(h)
+            pid_to_exe[pid] = exe
+
+        exe_map = {os.path.normcase(e): e for e in pid_to_exe.values() if e}
+        if not exe_map:
+            return {"ok": True}
+
+        reg_path = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path)
+        try:
+            idx = 0
+            while True:
+                try:
+                    _, val, _ = winreg.EnumValue(key, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if "Action=Block" not in val or "Dir=In" not in val or "Active=TRUE" not in val:
+                    continue
+                fields = str(val).split("|")
+                app_raw = ""
+                proto_val = ""
+                profiles = []
+                lports = []
+                for fld in fields:
+                    if fld.startswith("App="):
+                        app_raw = fld[4:]
+                    elif fld.startswith("Protocol="):
+                        proto_val = fld[9:]
+                    elif fld.startswith("Profile="):
+                        profiles.append(fld[8:].strip().lower())
+                    elif fld.startswith("LPort="):
+                        lports.append(fld[6:].strip())
+                if proto_val and proto_val not in ("6", "256"):
+                    continue
+                if profiles and not any(pr in profiles for pr in ("private", "public")):
+                    continue
+                if not _port_matches_spec(port_int, lports):
+                    continue
+                app_norm = os.path.normcase(os.path.normpath(os.path.expandvars(app_raw))) if app_raw else ""
+                if app_norm and app_norm in exe_map:
+                    real_exe = exe_map[app_norm]
+                    fix_cmd = (
+                        'Get-NetFirewallRule -Direction Inbound -Action Block | '
+                        f'Where-Object {{ ($_ | Get-NetFirewallApplicationFilter).Program -ieq "{real_exe}" }} | '
+                        'Set-NetFirewallRule -Action Allow'
+                    )
+                    return {
+                        "ok": False,
+                        "reason": "firewall_blocked",
+                        "exe": real_exe,
+                        "detail": f"Windows 防火墙阻止了 {os.path.basename(real_exe)} 的入站连接，其他设备无法直连端口 {port_int}",
+                        "fixCmd": fix_cmd,
+                    }
+        finally:
+            winreg.CloseKey(key)
+        return {"ok": True}
+    except Exception:
+        return {"ok": True}
+
+
 def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=10, direct_url="", embed_origin=""):
     """Test reachability, direct-connect viability, and iframe embed policy of a target URL."""
     t0 = time.monotonic()
@@ -1663,6 +1825,7 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
             "viaProxy": "", "finalUrl": "", "error": str(e),
             "frameBlocked": False, "frameBlockReason": "", "isLoopback": False,
             "directReachable": False, "directError": "",
+            "firewallBlocked": False, "firewallExe": "", "firewallFixCmd": "",
             "recommendedMode": "direct", "recommendReason": "",
         }
 
@@ -1689,12 +1852,20 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
             if mt:
                 title = re.sub(r"\s+", " ", mt.group(1)).strip()[:120]
 
-        is_loopback = _is_loopback_host(urlsplit(cur_url).hostname or "")
+        cu = urlsplit(cur_url)
+        ch = (cu.hostname or "").strip("[]")
+        cp = cu.port or (443 if (cu.scheme or "").lower() == "https" else 80)
+        is_loopback = _is_loopback_host(ch)
         direct_reachable = True
         direct_error = ""
+        firewall_blocked = False
+        firewall_exe = ""
+        firewall_fix_cmd = ""
         eff_xfo = xfo
         eff_csp = csp
         policy_url = final_url
+        diag_host = "" if is_loopback else ch
+        diag_port = cp
 
         if direct_url:
             try:
@@ -1705,6 +1876,7 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
                 du = urlsplit(norm_direct)
                 dh = (du.hostname or "").strip("[]")
                 dp = du.port or (443 if (du.scheme or "").lower() == "https" else 80)
+                diag_host, diag_port = dh, dp
                 if dh and not _is_loopback_host(dh):
                     tcp_ok = False
                     try:
@@ -1737,6 +1909,15 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
                             direct_reachable = False
                             direct_error = f"直连探测失败: {_format_upstream_err((du.scheme or 'http').lower(), de)}"
 
+        if direct_reachable and diag_host and not _is_loopback_host(diag_host) and (is_loopback or _is_local_host_ip(diag_host)):
+            diag = _diagnose_local_direct_port_windows(int(diag_port), diag_host)
+            if not diag.get("ok"):
+                direct_reachable = False
+                direct_error = diag.get("detail") or "目标端口当前无法被远端直连"
+                firewall_blocked = (diag.get("reason") == "firewall_blocked")
+                firewall_exe = diag.get("exe", "")
+                firewall_fix_cmd = diag.get("fixCmd", "")
+
         target_origin = _origin_base(policy_url)
         frame_blocked, frame_reason = _detect_frame_block(
             eff_xfo, eff_csp, embed_origin=embed_origin, target_origin=target_origin
@@ -1763,6 +1944,9 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
             "isLoopback": is_loopback,
             "directReachable": direct_reachable,
             "directError": direct_error,
+            "firewallBlocked": firewall_blocked,
+            "firewallExe": firewall_exe,
+            "firewallFixCmd": firewall_fix_cmd,
             "recommendedMode": rec_mode,
             "recommendReason": rec_reason,
         }
@@ -1783,6 +1967,9 @@ def probe_mount_url(raw_url, use_system_proxy=True, insecure_tls=True, timeout=1
             "isLoopback": _is_loopback_host(urlsplit(cur_url).hostname or ""),
             "directReachable": False,
             "directError": "",
+            "firewallBlocked": False,
+            "firewallExe": "",
+            "firewallFixCmd": "",
             "recommendedMode": "direct",
             "recommendReason": "",
         }

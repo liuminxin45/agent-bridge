@@ -399,6 +399,24 @@ def attach_sidecar_to_msgs(cid, msgs):
                 best_i = i
         if best_i >= 0:
             used.add(best_i)
-            m["attachments"] = recs[best_i].get("attachments") or []
+            existing = list(m.get("attachments") or [])
+            sidecar_atts = recs[best_i].get("attachments") or []
+            if not existing:
+                m["attachments"] = list(sidecar_atts)
+            else:
+                seen_k = {
+                    (a.get("id") or a.get("url") or a.get("rawPath"))
+                    for a in existing if isinstance(a, dict)
+                }
+                for a in sidecar_atts:
+                    if not isinstance(a, dict):
+                        continue
+                    k = a.get("id") or a.get("url") or a.get("rawPath")
+                    if k and k in seen_k:
+                        continue
+                    if k:
+                        seen_k.add(k)
+                    existing.append(a)
+                m["attachments"] = existing
     return msgs
 

@@ -16,6 +16,7 @@ class TurnQueueManager:
         self._lock = threading.RLock()
         self._queues = {}  # (agent, sid) -> list[dict]
         self._paused = set()  # set of (agent, sid)
+        self._editing = {}  # (agent, sid) -> set[item_id] (in-memory only)
         self._persist_path = str(persist_path or "").strip()
         if self._persist_path:
             with self._lock:
@@ -114,7 +115,7 @@ class TurnQueueManager:
         return out
 
     @classmethod
-    def to_public(cls, item):
+    def to_public(cls, item, editing_ids=None):
         if not isinstance(item, dict):
             return None
         atts = list(item.get("attachments") or [])
@@ -123,8 +124,9 @@ class TurnQueueManager:
         raw_val = str(item.get("rawText") if item.get("rawText") is not None else text_val)
         ctxs = copy.deepcopy(list(item.get("contexts") or []))
         created_ms = int(item.get("createdAt") or 0)
+        iid = str(item.get("id") or "")
         return {
-            "id": str(item.get("id") or ""),
+            "id": iid,
             "mid": str(item.get("mid") or ""),
             "text": text_val,
             "rawText": raw_val,
@@ -132,14 +134,49 @@ class TurnQueueManager:
             "attachments": atts,
             "attMetas": metas,
             "attCount": max(len(atts), len(metas)),
+            "editing": bool(editing_ids and iid in editing_ids),
             "createdAt": created_ms,
             "updatedAt": int(item.get("updatedAt") or created_ms),
         }
 
+    def _public_list_locked(self, k):
+        ed = self._editing.get(k) or ()
+        return [self.to_public(it, ed) for it in (self._queues.get(k) or ())]
+
+    def _clear_editing_id_locked(self, k, item_id):
+        s = self._editing.get(k)
+        if not s:
+            return
+        s.discard(str(item_id or "").strip())
+        if not s:
+            self._editing.pop(k, None)
+
+    def set_editing(self, agent, sid, item_id, editing=True):
+        """标记/解除某条排队项的编辑锁定；锁定的队首项在编辑期间不会自动出队。"""
+        k = self._key(agent, sid)
+        target = str(item_id or "").strip()
+        if not target:
+            return False
+        with self._lock:
+            q = self._queues.get(k) or []
+            if editing:
+                if not any(it.get("id") == target for it in q):
+                    return False
+                self._editing.setdefault(k, set()).add(target)
+                return True
+            self._clear_editing_id_locked(k, target)
+            return True
+
+    def is_item_editing(self, agent, sid, item_id):
+        k = self._key(agent, sid)
+        target = str(item_id or "").strip()
+        with self._lock:
+            return target in (self._editing.get(k) or ())
+
     def list_items(self, agent, sid):
         k = self._key(agent, sid)
         with self._lock:
-            return [self.to_public(it) for it in (self._queues.get(k) or ())]
+            return self._public_list_locked(k)
 
     def is_paused(self, agent, sid):
         k = self._key(agent, sid)
@@ -201,21 +238,32 @@ class TurnQueueManager:
             q = self._queues.get(k)
             if not q:
                 self._paused.discard(k)
+                self._editing.pop(k, None)
                 return None, []
             item = copy.deepcopy(q.pop(0))
+            self._clear_editing_id_locked(k, item.get("id"))
             if not q:
                 self._queues.pop(k, None)
                 self._paused.discard(k)
+                self._editing.pop(k, None)
                 self._save_locked()
                 return item, []
             self._save_locked()
-            return item, [self.to_public(it) for it in q]
+            return item, self._public_list_locked(k)
 
     def pop_next_if_unpaused(self, agent, sid):
         k = self._key(agent, sid)
         with self._lock:
             if k in self._paused:
-                return None, [self.to_public(it) for it in (self._queues.get(k) or ())]
+                return None, self._public_list_locked(k)
+            q = self._queues.get(k)
+            if not q:
+                self._paused.discard(k)
+                self._editing.pop(k, None)
+                return None, []
+            ed = self._editing.get(k)
+            if ed and q[0].get("id") in ed:
+                return None, self._public_list_locked(k)
             return self.pop_next(agent, sid)
 
     def restore_front(self, agent, sid, raw_item):
@@ -252,14 +300,16 @@ class TurnQueueManager:
             for idx, it in enumerate(q):
                 if it.get("id") == target:
                     removed = copy.deepcopy(q.pop(idx))
+                    self._clear_editing_id_locked(k, target)
                     if not q:
                         self._queues.pop(k, None)
                         self._paused.discard(k)
+                        self._editing.pop(k, None)
                         self._save_locked()
                         return removed, []
                     self._save_locked()
-                    return removed, [self.to_public(x) for x in q]
-            return None, [self.to_public(x) for x in q]
+                    return removed, self._public_list_locked(k)
+            return None, self._public_list_locked(k)
 
     def reorder(self, agent, sid, ordered_ids):
         k = self._key(agent, sid)
@@ -287,6 +337,7 @@ class TurnQueueManager:
         k = self._key(agent, sid)
         target = str(item_id or "").strip()
         with self._lock:
+            self._clear_editing_id_locked(k, target)
             q = self._queues.get(k) or []
             for it in q:
                 if it.get("id") == target:
@@ -304,8 +355,8 @@ class TurnQueueManager:
                         it["attMetas"] = self._sanitize_att_metas(att_metas)
                     it["updatedAt"] = int(time.time() * 1000)
                     self._save_locked()
-                    return self.to_public(it), [self.to_public(x) for x in q]
-            return None, [self.to_public(x) for x in q]
+                    return self.to_public(it, self._editing.get(k)), self._public_list_locked(k)
+            return None, self._public_list_locked(k)
 
     def update_text(self, agent, sid, item_id, text):
         return self.update_item(agent, sid, item_id, text=text)
@@ -316,6 +367,7 @@ class TurnQueueManager:
             changed = (k in self._queues) or (k in self._paused)
             self._queues.pop(k, None)
             self._paused.discard(k)
+            self._editing.pop(k, None)
             if changed:
                 self._save_locked()
         return []
@@ -328,6 +380,7 @@ class TurnQueueManager:
         with self._lock:
             old_q = self._queues.pop(k_old, None)
             was_paused = k_old in self._paused
+            old_editing = self._editing.pop(k_old, None)
             self._paused.discard(k_old)
             if not old_q:
                 if was_paused:
@@ -340,6 +393,8 @@ class TurnQueueManager:
                     dst.append(it)
             if was_paused:
                 self._paused.add(k_new)
+            if old_editing:
+                self._editing.setdefault(k_new, set()).update(old_editing)
             self._save_locked()
 
 

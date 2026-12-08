@@ -25,6 +25,7 @@
   let modalOpenMode = 'direct';
   let isFullscreen = false;
   let activeCardMenuBtn = null;
+  let lastTestFixCmd = '';
   const openTabs = new Map(); // `${nodeId}:${mountId}` -> tabObj
 
   function app() { return window.BridgeApp || {}; }
@@ -833,6 +834,7 @@
       return;
     }
     const hintMsg = tab.directHintText || '直连加载较慢或目标禁止内嵌渲染';
+    const hasFixCmd = Boolean(tab.directFixCmd);
     if (!hintEl) {
       hintEl = document.createElement('div');
       hintEl.id = 'webDirectHint';
@@ -841,6 +843,7 @@
         `<div class="web-direct-hint-txt">${esc(hintMsg)}</div>` +
         `<div class="web-direct-hint-acts">` +
         `<button type="button" class="wm-test-act" onclick="BridgeMounts.toggleActiveMode('proxy')">切反代重试</button>` +
+        `<button type="button" id="webDirectFixBtn" class="wm-test-act" style="display:none" onclick="BridgeMounts.copyDirectFixCmd()">复制放行命令</button>` +
         `<button type="button" class="wm-test-act" onclick="BridgeMounts.openExternal()">新标签打开</button>` +
         `<button type="button" class="qt-icon-btn" title="关闭提示" aria-label="关闭提示" onclick="BridgeMounts.dismissDirectHint()">${ui().icon('close', { size: 12 })}</button>` +
         `</div>`;
@@ -849,6 +852,8 @@
       const txtEl = hintEl.querySelector('.web-direct-hint-txt');
       if (txtEl && txtEl.textContent !== hintMsg) txtEl.textContent = hintMsg;
     }
+    const fixBtn = hintEl.querySelector('#webDirectFixBtn');
+    if (fixBtn) fixBtn.style.display = hasFixCmd ? '' : 'none';
     hintEl.style.display = 'flex';
   }
 
@@ -869,6 +874,7 @@
       });
       const j = await r.json();
       if (!j || tab.loaded || !tab.showDirectHint) return;
+      tab.directFixCmd = j.firewallFixCmd || '';
       if (j.frameBlocked) {
         tab.directHintText = `目标禁止直连嵌入（${j.frameBlockReason || '防嵌套策略'}），可切反代重试`;
       } else if (j.directReachable === false) {
@@ -1009,6 +1015,7 @@
         loaded: false,
         showDirectHint: false,
         directHintText: '',
+        directFixCmd: '',
         probingDirect: false,
         slowTimer: null,
         liveTitle: m.name || m.id,
@@ -1183,6 +1190,7 @@
     tab.loaded = false;
     tab.showDirectHint = false;
     tab.directHintText = '';
+    tab.directFixCmd = '';
     tab.probingDirect = false;
     tab.livePath = plan.src;
     tab.liveTitle = saved.name || saved.id;
@@ -1314,6 +1322,7 @@
       }).then((r) => r.json());
 
       if (j && j.reachable) {
+        lastTestFixCmd = j.firewallFixCmd || '';
         const pxDesc = j.viaProxy && j.viaProxy !== 'direct' ? ` · 代理 ${j.viaProxy}` : ' · 直连';
         const titleDesc = j.title ? ` · 《${j.title}》` : '';
         if (resEl) {
@@ -1322,8 +1331,11 @@
             const recHtml = (modalOpenMode === 'direct')
               ? `<button type="button" class="wm-test-act" onclick="BridgeMounts.setModalMode('proxy')">切到兼容反代</button>`
               : '';
+            const fixHtml = (j.firewallBlocked && lastTestFixCmd)
+              ? `<button type="button" class="wm-test-act" onclick="BridgeMounts.copyModalFixCmd()">复制放行命令</button>`
+              : '';
             const reason = j.recommendReason || (j.frameBlocked ? '目标禁止 iframe 直连嵌入' : j.directError) || '当前直连不可用';
-            resEl.innerHTML = `<span>${esc(`本机可达 · HTTP ${j.status} · ${j.ms} ms${titleDesc} · ${reason}`)}</span>${recHtml}`;
+            resEl.innerHTML = `<span>${esc(`本机可达 · HTTP ${j.status} · ${j.ms} ms${titleDesc} · ${reason}`)}</span>${recHtml}${fixHtml}`;
           } else {
             resEl.className = 'wm-test-res ok';
             resEl.textContent = `可达 · HTTP ${j.status} · ${j.ms} ms${pxDesc}${titleDesc}`;
@@ -1436,6 +1448,7 @@
       tab.loaded = false;
       tab.showDirectHint = false;
       tab.directHintText = '';
+      tab.directFixCmd = '';
       tab.probingDirect = false;
       renderDirectHint();
       const curtain = ensureFrameCurtain(document.getElementById('webFrameHost'));
@@ -1476,6 +1489,17 @@
     if (!tab) return;
     const url = directNodeUrl(tab.nodeId, tab.mount, tab.livePath);
     if (app().copyPlainText) app().copyPlainText(url, '直连地址已复制');
+  }
+
+  function copyDirectFixCmd() {
+    const tab = openTabs.get(activeTabKey);
+    if (!tab || !tab.directFixCmd) return;
+    if (app().copyPlainText) app().copyPlainText(tab.directFixCmd, '防火墙放行命令已复制（需管理员 PowerShell 执行）');
+  }
+
+  function copyModalFixCmd() {
+    if (!lastTestFixCmd) return;
+    if (app().copyPlainText) app().copyPlainText(lastTestFixCmd, '防火墙放行命令已复制（需管理员 PowerShell 执行）');
   }
 
   function openCardExternal(nodeId, mountId) {
@@ -1624,6 +1648,8 @@
     saveModal,
     toggleActiveMode,
     dismissDirectHint,
+    copyDirectFixCmd,
+    copyModalFixCmd,
     removeMount,
     nav,
     openExternal,

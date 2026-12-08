@@ -147,12 +147,13 @@ AI 完成回复、页面刷新、重开软件重进会话或守护进程重启�
    - **单一槽位 `#sendBtn`（发送与停止绝不并存，未发送前绝不预先出现「引导」按钮）**：
      - **运行中 + 空输入**：`#sendBtn` 维持圆形停止形态（`.is-stop`），点击立即执行暂停中断。
      - **运行中 + 已输入文本/附件/上下文**：`#sendBtn` 原地切换为向上发送箭头（「加入待发送队列（Enter）」）；按 `Enter` 提交后立即以乐观占位写入输入舱上方多条队列托盘 `#queuedTurnsTray`，清空输入框并将 `#sendBtn` 切回停止形态（`■`），支持连续排队多条消息（`#1`、`#2`、`#3`…）且不向 `#msgList` 闪烁插入临时气泡。
-   - **快捷键与托盘操作**：桌面端按 `Enter` 发送或加入队列、`Shift+Enter` 换行；输入舱为空时按 `Alt+ArrowUp` 可将最后一条待发送消息快速撤回（`recall`）至输入舱继续编辑；每条已入队消息行右侧提供「引导」（`.qt-steer-btn`）、「编辑」（原地切换多行 `<textarea id="qtEditInp">`）与「取消」（移除该条排队）动作。
+   - **快捷键与 Codex 式队列编辑**：桌面端按 `Enter` 发送或加入队列、`Shift+Enter` 换行；输入舱为空时按 `Alt+ArrowUp` 可将最后一条待发送消息快速撤回（`recall`）至输入舱继续编辑；每条已入队消息行右侧提供「引导」（`.qt-steer-btn`）、「编辑」（调用 `/api/queue` `edit_start` 锁定该条，暂存当前草稿并将该排队条目正文、附件与上下文芯片放回主输入舱 `#inp`，支持 `/` 斜杠技能与附件增删；按发送或 `Enter` 调用 `edit` 放回原位且序号顺序不变；按 `Esc` 或「取消编辑」调用 `edit_cancel` 恢复原草稿）与「取消」（移除该条排队）动作。
+   - **附件上传进度、取消与会话严格隔离**：选定附件后立即在 `#attPreview` 渲染 `.att-item.is-uploading` 芯片、图片本地 `blob:` 预览与 `XMLHttpRequest` 实时上传进度条，支持逐个中断取消与失败重试；上传任务严格绑定发起时的 `(nodeId, tab, cid)` 会话键，慢速上传期间切换到其他会话时已完成文件自动写入原会话 `localStorage` 草稿，绝不串入当前正在浏览的会话；Codex 转录与实时 SSE 同步识别 `imageGeneration` / `image_gen.generation` / 本地图片步骤，合并 Sidecar 附件并在消息内渲染可点击放大预览图与超链接。
 2. **非破坏性打断与温和恢复闭环（`stopConv` / `session_recover` / [`static/app/cards.js`](../static/app/cards.js)）**：
    - `window.stopConv()` **绝不清空 `#inp` 草稿、`pendingAtts` 与 `pendingContexts`**；当 SSE 存在已输出流式文本时先 `flush` 至视口并用 `sseHandOffPending` 等待 `/api/transcript` 原地合流，消除收尾闪烁；消息脚注显示柔和 **`<span class="tag sub">已暂停</span>`** 徽章。
    - 会话停止后自动暂停非空队列（`curQueuePaused = true`），并在底部渲染冷静可延续的 **`.ab-recover-card.is-paused`（「已暂停生成」）**，主按钮固定为 **「继续生成」**（触发 `action: 'continue'` 续写），存在剩余队列时同排提供 Tonal **「恢复队列」**（`action: 'resume_queue'`）以及重试、忽略图标按钮。
 3. **无损队列持久化、零失真编辑与并发容错（[`bridge/turn_queue.py`](../bridge/turn_queue.py)、[`agy_bridge.py`](../agy_bridge.py)）**：
-   - 队列条目完整保存 `rawText`、`contexts` 与 `attMetas`（附件元数据），队列托盘在 `.qt-body` 中展示 2 行自适应正文与 `@文件`/附件微徽章（`.qt-meta-pill`），原地编辑通过焦点锁保护防止后台 `queue_updated` 打断键入；可通过 `Alt+ArrowUp` 调用 `POST /api/queue` `action: 'recall'` 无损还原原始正文、上下文芯片与附件。
+   - 队列条目完整保存 `rawText`、`contexts`、`attachments` 与 `attMetas`（附件元数据），队列托盘在 `.qt-body` 中展示 2 行自适应正文与 `@文件`/附件微徽章（`.qt-meta-pill`）；Codex 式回箱编辑在后端 `TurnQueueManager` 维护 `_editing` 暂挂锁（防止当前条到达队首时在编辑中误触发自动派遣），并配合前端 `queueMutVer` 版本号与 `syncHotTranscriptQueue` 防止后台轮询还原过期文案；亦可通过 `Alt+ArrowUp` 调用 `POST /api/queue` `action: 'recall'` 无损还原原始正文、上下文芯片与附件。
    - `TurnQueueManager` 提供原子 `restore_front()`、`set_paused()` 与 `transfer_session()`（支持草稿 ID 晋升真实会话 ID 后无缝继承排队与暂停态）；`/api/queue` 执行 `steer` 或派遣下一步若遇 RPC/子进程失败，强制回滚至队首确保零丢指令。
    - **Codex 早期停止护栏与连续回合 SSE 无缝交接**：当 Codex 会话尚未收到 `turn/started`（`turn_id == ""`）即收到停止指令时，`codex_stop` 返回 `method: "bridge-deferred"` 并标记 `interrupt_on_turn_started = True` + 5 秒进程看门狗兜底，严禁另起进程触发 `thread-writer-locks` 冲突；服务端连续消化队列下一条指令时发送 `{"type": "turn_handoff"}` 保持同一条 SSE 连接不中断。
 
@@ -180,4 +181,4 @@ AI 完成回复、页面刷新、重开软件重进会话或守护进程重启�
 2. **`:8443` HTTPS 混合内容自动守护与兼容反代优化**：
    - 不硬编码端口：远端反代直连直接使用 `${node.url}/p/<mountId>/...`（同时兼容 `http://...:8765` 与 `https://...:8443`）。
    - `resolveEmbedPlan()` 在 `https://` 入口访问纯 `http://` 目标（或纯 `http://` 远端节点）时，自动安全退回同源 HTTPS 反代（`/p/<id>` 或 `/n/<nid>/p/<id>`）防止浏览器 Mixed Content 拦截；当目标与当前入口同为 `https://` 时直接零中转/去本机中继。
-   - 跨域直连模式下隐藏无效的前进/后退菜单项、修复跨域 SPA `#hash` 重载，并提供 `4.5s` 超时浮层 `.web-direct-hint` 与右上角 `…` 菜单一键「直连 ↔ 反代」热切换；`probe_mount_url` 自动识别 `X-Frame-Options` / `CSP frame-ancestors` 并在测试结果内提示一键切换反代；兼容反代通道对 `> 1MB` 上传请求体采用 `_LimitedBodyReader` 64KB 流式直发上游。
+   - 跨域直连模式下隐藏无效的前进/后退菜单项、修复跨域 SPA `#hash` 重载，并提供 `4.5s` 超时浮层 `.web-direct-hint` 与右上角 `…` 菜单一键「直连 ↔ 反代」热切换；`probe_mount_url` 自动识别 `X-Frame-Options` / `CSP frame-ancestors` 及 Windows 本机端口监听进程的 Defender 防火墙入站 `Block` 规则（返回 `firewallBlocked`、`firewallExe`、`firewallFixCmd`），在连通测试弹窗与直连超时浮层中提供「复制放行命令」并保留反代回退路径；兼容反代通道对 `> 1MB` 上传请求体采用 `_LimitedBodyReader` 64KB 流式直发上游。

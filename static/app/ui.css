@@ -3047,6 +3047,22 @@ html[data-theme="dark"] .scroll-bottom-btn.has-new { color: #041e49; }
   opacity: 0.55;
   pointer-events: none;
 }
+.qt-item.is-editing {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+.qt-editing-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+html[data-theme="dark"] .qt-editing-pill { color: #041e49; }
 .qt-body {
   flex: 1;
   min-width: 0;
