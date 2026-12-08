@@ -145,11 +145,11 @@ def _record_turn_plan(agent, sid, plan_steps, explanation="", ts_ms=0, turn_ts=0
             pass
 
 
-def _lookup_turn_plan(agent, sid, min_ts=0, max_ts=0):
+def _lookup_turn_plan(agent, sid, min_ts=0, max_ts=0, strict_min=False):
     if not agent or not sid:
         return [], ""
     key = f"{agent}:{sid}"
-    lo = (int(min_ts) - 5000) if min_ts else 0
+    lo = int(min_ts) if (min_ts and strict_min) else ((int(min_ts) - 5000) if min_ts else 0)
     hi = int(max_ts) if max_ts else 0
     with _TURN_PLANS_LOCK:
         store = _load_turn_plans_locked()
@@ -4960,22 +4960,32 @@ def read_transcript_bundle(cid, limit=100, full=False):
         (int(m.get("ts") or 0) for m in reversed(out[turn_start_out_idx:]) if m.get("role") == "model" and m.get("type") != "interaction"),
         0,
     )
-    if is_active and is_run and live_turn_ts > last_turn_model_ts and last_turn_model_ts > 0 and turn_plan_steps:
+    transcript_behind_new_turn = bool(
+        is_active and is_run and live_turn_ts > 0 and (
+            (last_turn_model_ts > 0 and live_turn_ts > last_turn_model_ts)
+            or (eff_turn_min_ts > 0 and live_turn_ts > eff_turn_min_ts + 5000)
+        )
+    )
+    if transcript_behind_new_turn:
         # New bridge turn started before USER_INPUT flushed: bind prior turn's plan onto its model message first
-        _finalize_turn_plan(next_user_ts=live_turn_ts)
+        _finalize_turn_plan(next_user_ts=live_turn_ts, capture_orphan=True)
+        pending_steps = []
+        pending_step_count = 0
         eff_turn_min_ts = live_turn_ts
 
-    if live.get("planSteps") and (is_run or int(live.get("ts") or 0) >= eff_turn_min_ts):
+    strict_plan_min = bool(is_run and live_turn_ts > 0)
+    plan_min_ts = max(eff_turn_min_ts, live_turn_ts) if strict_plan_min else eff_turn_min_ts
+    if live.get("planSteps") and (is_run or int(live.get("ts") or 0) >= plan_min_ts):
         turn_plan_steps = list(live["planSteps"])
     if not turn_plan_steps:
         wal_rec = _wal.read("agy", cid)
-        if wal_rec and wal_rec.get("planSteps") and (is_run or int(wal_rec.get("updated_ms") or 0) >= eff_turn_min_ts):
+        if wal_rec and wal_rec.get("planSteps") and int(wal_rec.get("updated_ms") or 0) >= plan_min_ts:
             turn_plan_steps = list(wal_rec["planSteps"])
 
     live_plan_steps_out = []
     if is_active:
         if not turn_plan_steps:
-            saved_steps, saved_expl = _lookup_turn_plan("agy", cid, min_ts=eff_turn_min_ts, max_ts=0)
+            saved_steps, saved_expl = _lookup_turn_plan("agy", cid, min_ts=plan_min_ts, max_ts=0, strict_min=strict_plan_min)
             if saved_steps:
                 turn_plan_steps = saved_steps
                 turn_plan_expl = saved_expl
@@ -6630,6 +6640,17 @@ def codex_transcript(tid, limit=100, full=False):
             if m.get("role") == "user":
                 last_user_idx = idx_i
         is_active_codex = (live == "running")
+        live_turn_ts = int(live_st.get("turnTs") or live_st.get("ts") or 0)
+        last_turn_model_ts = next(
+            (int(m.get("ts") or 0) for m in reversed(all_items[last_user_idx + 1:]) if m.get("role") == "model" and m.get("type") != "interaction"),
+            0,
+        )
+        codex_behind_new_turn = bool(
+            is_active_codex and is_run and live_turn_ts > 0 and (
+                (last_turn_model_ts > 0 and live_turn_ts > last_turn_model_ts)
+                or (last_user_ts > 0 and live_turn_ts > last_user_ts + 5000)
+            )
+        )
         orphan_last_plan_steps = []
         orphan_last_plan_expl = ""
         u_spans = []
@@ -6645,9 +6666,10 @@ def codex_transcript(tid, limit=100, full=False):
                 u_spans.append((uidx, end_i, min_t, max_t))
         for span_idx, (uidx, end_i, min_t, max_t) in enumerate(u_spans):
             is_last_span = (span_idx == len(u_spans) - 1)
-            if is_active_codex and is_last_span:
+            if is_active_codex and is_last_span and not codex_behind_new_turn:
                 continue
-            saved_ps, saved_expl = _lookup_turn_plan("codex", tid, min_ts=min_t, max_ts=max_t)
+            span_max_t = live_turn_ts if (codex_behind_new_turn and is_last_span) else max_t
+            saved_ps, saved_expl = _lookup_turn_plan("codex", tid, min_ts=min_t, max_ts=span_max_t)
             if saved_ps:
                 attached_span = False
                 for idx_back in range(end_i - 1, uidx, -1):
@@ -6667,13 +6689,19 @@ def codex_transcript(tid, limit=100, full=False):
             if m.get("role") == "model"
         )
         if is_active_codex:
+            if codex_behind_new_turn:
+                live_steps = []
+                live_step_count = 0
+                turn_committed_steps = 0
+            strict_cx_min = bool(is_run and live_turn_ts > 0)
+            eff_cx_min = max(last_user_ts, live_turn_ts) if strict_cx_min else last_user_ts
             live_plan_steps = list(live_st.get("planSteps") or [])
             if not live_plan_steps:
                 wal_rec = _wal.read("codex", tid)
-                if wal_rec and wal_rec.get("planSteps") and (is_run or int(wal_rec.get("updated_ms") or 0) >= last_user_ts):
+                if wal_rec and wal_rec.get("planSteps") and int(wal_rec.get("updated_ms") or 0) >= eff_cx_min:
                     live_plan_steps = list(wal_rec["planSteps"])
             if not live_plan_steps:
-                saved_ps, _ = _lookup_turn_plan("codex", tid, min_ts=last_user_ts, max_ts=0)
+                saved_ps, _ = _lookup_turn_plan("codex", tid, min_ts=eff_cx_min, max_ts=0, strict_min=strict_cx_min)
                 if saved_ps:
                     live_plan_steps = saved_ps
             if live_plan_steps and is_run:
@@ -6683,7 +6711,7 @@ def codex_transcript(tid, limit=100, full=False):
                         st_codex["planSteps"] = list(live_plan_steps)
             committed_ids = {
                 st_it.get("id")
-                for m in all_items[last_user_idx + 1:]
+                for m in ([] if codex_behind_new_turn else all_items[last_user_idx + 1:])
                 if m.get("role") == "model"
                 for st_it in (m.get("steps") or ())
                 if isinstance(st_it, dict) and st_it.get("id")
@@ -9152,10 +9180,11 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(1.0)
                 return
             elif is_running_fn(sid) or snap or _ix_mgr().list_pending(session_id=sid, agent=agent) or _turn_q().list_items(agent, sid):
+                snap_turn_ts = int((snap or {}).get("turnTs") or 0)
                 snap_plan = list((snap or {}).get("planSteps") or [])
                 if is_running_fn(sid) and not snap_plan:
                     wal_rec = _wal.read(agent, sid)
-                    if wal_rec and wal_rec.get("planSteps"):
+                    if wal_rec and wal_rec.get("planSteps") and (not snap_turn_ts or int(wal_rec.get("updated_ms") or 0) >= snap_turn_ts):
                         snap_plan = list(wal_rec["planSteps"])
                     elif agent == "agy":
                         try:
@@ -9163,9 +9192,9 @@ class Handler(BaseHTTPRequestHandler):
                             snap_plan = list(b.get("livePlanSteps") or [])
                         except Exception:
                             snap_plan = []
-                    elif agent == "codex":
+                    elif agent == "codex" and snap_turn_ts > 0:
                         try:
-                            saved_ps, _ = _lookup_turn_plan("codex", sid, min_ts=int((snap or {}).get("turnTs") or 0), max_ts=0)
+                            saved_ps, _ = _lookup_turn_plan("codex", sid, min_ts=snap_turn_ts, max_ts=0, strict_min=True)
                             snap_plan = list(saved_ps or [])
                         except Exception:
                             snap_plan = []

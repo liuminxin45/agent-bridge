@@ -81,7 +81,7 @@
   let curLivePlanSteps = [];
   let curOrphanPlanSteps = [];
   let curOrphanPlanExpl = '';
-  let lastTurnCompletedPlan = null; // { cid, steps, explanation, ts }
+  let lastTurnCompletedPlan = null; // { cid, steps, explanation, turnUserTs, ts }
   let curPendingInteractions = [];
   let curInterruptedInfo = null;
   let curSendErr = null;
@@ -96,6 +96,26 @@
   let queueDragId = '';
   const busyQueueIds = new Set();
   const liveStepsOpenByKey = new Map(); // `${nodeId}|${tab}|${cid}` -> boolean
+
+  function clearTurnPlanTransientState(targetCid) {
+    curLivePlanSteps = [];
+    curOrphanPlanSteps = [];
+    curOrphanPlanExpl = '';
+    lastTurnCompletedPlan = null;
+    if (typeof sseState === 'object' && sseState && (!targetCid || (typeof sseCid !== 'undefined' && sseCid === targetCid))) {
+      sseState.planSteps = [];
+      sseState.planExplanation = '';
+    }
+  }
+
+  function getLoadedTurnUserTs(msgs, id) {
+    if (!id || pendingMsgs.some((p) => p && p.cid === id)) return 0;
+    const arr = Array.isArray(msgs) ? msgs : [];
+    for (let i = arr.length - 1; i >= 0; i--) {
+      if (arr[i] && arr[i].role === 'user') return Number(arr[i].ts || 0);
+    }
+    return 0;
+  }
 
   function resetActiveChatTransientState() {
     curLive = '';
@@ -3612,19 +3632,27 @@
 
     const sseFallbackPlan = (sseCid === id && sseState.planSteps && sseState.planSteps.length) ? sseState.planSteps.slice() : [];
     const sseFallbackExpl = (sseCid === id && sseState.planExplanation) ? sseState.planExplanation : '';
-    const cachedDonePlan = (lastTurnCompletedPlan && lastTurnCompletedPlan.cid === id && Array.isArray(lastTurnCompletedPlan.steps) && lastTurnCompletedPlan.steps.length)
+    const hasPendingUserMsg = pendingMsgs.some((p) => p && p.cid === id);
+    const lastUserTs = (lastUserIdx >= 0 && merged[lastUserIdx]) ? Number(merged[lastUserIdx].ts || 0) : 0;
+    const effTurnUserTs = hasPendingUserMsg ? 0 : lastUserTs;
+    const cachedDonePlan = (
+      lastTurnCompletedPlan &&
+      lastTurnCompletedPlan.cid === id &&
+      Array.isArray(lastTurnCompletedPlan.steps) &&
+      lastTurnCompletedPlan.steps.length &&
+      (!lastTurnCompletedPlan.turnUserTs || !lastUserTs || lastTurnCompletedPlan.turnUserTs === lastUserTs)
+    )
       ? lastTurnCompletedPlan
       : null;
 
     if (isRunningNow) {
       const sseActive = Boolean((sseSource || sseReconnectTimer) && sseCid === id && sseHasReceivedEvent && sseState.planSteps && sseState.planSteps.length);
       const dataLivePlan = (Array.isArray(data.livePlanSteps) && data.livePlanSteps.length) ? data.livePlanSteps.slice() : [];
-      const activeTurnPlan = (activeTurnModelPlan && activeTurnModelPlan.length) ? activeTurnModelPlan.slice() : [];
-      curLivePlanSteps = sseActive ? sseState.planSteps.slice() : (dataLivePlan.length ? dataLivePlan : activeTurnPlan);
+      curLivePlanSteps = sseActive ? sseState.planSteps.slice() : dataLivePlan;
       curOrphanPlanSteps = [];
       curOrphanPlanExpl = '';
       if (curLivePlanSteps.length) {
-        lastTurnCompletedPlan = { cid: id, steps: curLivePlanSteps.slice(), explanation: sseFallbackExpl || activeTurnModelExpl || '', ts: Date.now() };
+        lastTurnCompletedPlan = { cid: id, steps: curLivePlanSteps.slice(), explanation: sseFallbackExpl || '', turnUserTs: effTurnUserTs, ts: Date.now() };
       }
     } else {
       curLivePlanSteps = [];
@@ -3641,11 +3669,13 @@
           });
           curOrphanPlanSteps = [];
           curOrphanPlanExpl = '';
-        } else {
+        } else if (!hasPendingUserMsg) {
           curOrphanPlanSteps = fallbackSteps.slice();
           curOrphanPlanExpl = fallbackExpl;
         }
-        lastTurnCompletedPlan = { cid: id, steps: fallbackSteps.slice(), explanation: fallbackExpl, ts: Date.now() };
+        if (lastTurnModelIdx >= 0 || !hasPendingUserMsg) {
+          lastTurnCompletedPlan = { cid: id, steps: fallbackSteps.slice(), explanation: fallbackExpl, turnUserTs: lastUserTs, ts: Date.now() };
+        }
       } else {
         curOrphanPlanSteps = [];
         curOrphanPlanExpl = '';
@@ -4218,7 +4248,7 @@
           sseState.planExplanation = d.explanation || '';
           if (sseState.planSteps.length) {
             curLivePlanSteps = sseState.planSteps.slice();
-            lastTurnCompletedPlan = { cid: targetId, steps: sseState.planSteps.slice(), explanation: sseState.planExplanation || '', ts: Date.now() };
+            lastTurnCompletedPlan = { cid: targetId, steps: sseState.planSteps.slice(), explanation: sseState.planExplanation || '', turnUserTs: getLoadedTurnUserTs(msgData, targetId), ts: Date.now() };
             liveExtrasSig = computeLiveExtrasSig();
           }
           sseState.planReview = d.planReview || null;
@@ -4267,6 +4297,7 @@
           curLiveSteps = [];
           curLiveStepCount = 0;
           curTurnCommittedStepCount = 0;
+          clearTurnPlanTransientState(targetId);
           curLastActivityTs = Date.now();
           sseRenderedIids.clear();
           sseRenderedPlanFps.clear();
@@ -4323,7 +4354,7 @@
           sseState.planExplanation = d.explanation || '';
           curLivePlanSteps = d.planSteps.slice();
           if (d.planSteps.length) {
-            lastTurnCompletedPlan = { cid: targetId, steps: d.planSteps.slice(), explanation: sseState.planExplanation || '', ts: Date.now() };
+            lastTurnCompletedPlan = { cid: targetId, steps: d.planSteps.slice(), explanation: sseState.planExplanation || '', turnUserTs: getLoadedTurnUserTs(msgData, targetId), ts: Date.now() };
           }
           liveExtrasSig = computeLiveExtrasSig();
           if (prevHadLivePlan !== hasActiveLivePlanSteps()) renderMsgs();
@@ -4349,7 +4380,7 @@
           sseLastEid = 0;
           const snapPlan = (sseState.planSteps && sseState.planSteps.length) ? sseState.planSteps.slice() : curLivePlanSteps.slice();
           if (snapPlan.length) {
-            lastTurnCompletedPlan = { cid: targetId, steps: snapPlan, explanation: sseState.planExplanation || '', ts: Date.now() };
+            lastTurnCompletedPlan = { cid: targetId, steps: snapPlan, explanation: sseState.planExplanation || '', turnUserTs: getLoadedTurnUserTs(msgData, targetId), ts: Date.now() };
           }
           sseHandOffPending = Boolean(sseHasReceivedEvent);
           if (sseHandOffPending) {
@@ -5363,6 +5394,7 @@
           if (p) { p.cid = nextId; p.done = true; p.queued = false; p.ts = Date.now(); }
           if (cur === nextId) {
             curLive = 'running';
+            clearTurnPlanTransientState(cidSnap);
             updateStopAndLiveUI();
             syncSseStream();
             renderMsgs();
@@ -5856,6 +5888,7 @@
               scrollToBottom(true);
             }
             curLive = 'running';
+            clearTurnPlanTransientState(cidSnap);
             updateStopAndLiveUI();
             syncSseStream();
           }
@@ -5901,6 +5934,7 @@
             scrollToBottom(true);
           }
           curLive = 'running';
+          clearTurnPlanTransientState(cidSnap);
           curInterruptedInfo = null;
           window.curInterruptedReason = '';
           updateStopAndLiveUI();
@@ -5978,10 +6012,12 @@
       curLiveStepCount = 0;
       curTurnCommittedStepCount = 0;
       curLastActivityTs = Date.now();
-      curLivePlanSteps = [];
-      curOrphanPlanSteps = [];
-      curOrphanPlanExpl = '';
-      lastTurnCompletedPlan = null;
+      clearTurnPlanTransientState(sendCur);
+      if (sseCid === sendCur) {
+        sseState.text = '';
+        sseState.steps = [];
+        sseState.stepCount = 0;
+      }
       curPendingInteractions = [];
       liveExtrasSig = '';
       sseLastEid = 0;
@@ -7319,6 +7355,7 @@
       if (sid && sid === cur) {
         curLive = 'running';
         curLiveSource = 'bridge';
+        clearTurnPlanTransientState(sid);
         curInterruptedInfo = null;
         window.curInterruptedReason = '';
         curSendErr = null;

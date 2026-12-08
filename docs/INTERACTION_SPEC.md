@@ -46,6 +46,8 @@ AI 完成回复、页面刷新、重开软件重进会话或守护进程重启�
 2. **前端缓存持久化与重进还原（[`static/app/idb.js`](../static/app/idb.js)、[`static/app/main.js`](../static/app/main.js)）**：
    - `fetchAndCacheTranscript()` 与 `BridgeIDB.saveTranscript()`（`TRANSCRIPT_SCHEMA_VER = 2`）完整落盘并读取 `livePlanSteps`、`lastTurnPlanSteps`、`lastTurnPlanExplanation` 及消息内嵌 `planSteps`。
    - `hydratePlanStateFromPayload()` 同时服务于 `applyTranscriptUiState()` 与 `loadConv()` 缓存秒开/签名早退（`sigMatch`）路径；`curOrphanPlanSteps` 与 `lastTurnCompletedPlan` 在消息尚未落入正式记录的时间窗内维持计划卡片；`BridgeCards.renderPlanStepsCard` 移除完成即折叠逻辑，保持 `done/total`（如 `5/5`）常驻可见且不显示冗余百分比。
+3. **新回合计划隔离防串台契约（`v6.8`）**：
+   - 在上一轮已包含完成计划卡片（如 `6/6`）的会话中发出新消息后，在新 `USER_INPUT` / `userMessage` 落盘前的时间窗内，前端 `hydratePlanStateFromPayload()` **禁止**在 `isRunningNow` 状态下从 `activeTurnModelPlan` 回填上一轮已绑定到旧消息上的计划，同时按 `turnUserTs` 隔离 `lastTurnCompletedPlan` 并在发送/队列接管/引导/恢复启动时立即清空上轮瞬态计划；后端 `read_transcript_bundle()`、`codex_transcript()` 与 `_serve_sse_local()` 在检测到 `live_turn_ts` 超前于转录末轮时，先将旧轮计划锚定至旧模型消息并启用 `strict_min` / WAL 时间戳校验，杜绝旧计划短暂闪现到 `正在思考…` 下方后再消失。
 
 ---
 
