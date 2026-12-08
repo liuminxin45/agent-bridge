@@ -143,15 +143,16 @@ AI 完成回复、页面刷新、重开软件重进会话或守护进程重启�
 
 参考 OpenAI Codex 原生会话控制流，系统在 Antigravity、Codex 与 WorkBuddy 三端统一执行以下打断、继续、引导与容错排队契约：
 
-1. **三态输入舱操作控件与快捷键（[`static/app/main.js`](../static/app/main.js)、[`index.html`](../index.html)）**：
-   - **运行中 + 空输入**：`#sendBtn` 维持圆形停止形态（`.is-stop`），隐藏 `#steerBtn` 与 `#stopRunBtn`，点击立即执行暂停中断。
-   - **运行中 + 已输入文本/附件/上下文**：`#sendBtn` 自动切换为「加入待发送队列（Enter）」，并在左侧展示色调级 **`#steerBtn`（「引导」，`Ctrl/Cmd+Shift+Enter` 或 `Alt+Enter` 立即引导）** 与右侧柔和圆形停止钮 **`#stopRunBtn`（`.comp-stop-aux.is-stop`）**，随时可切换引导、入队或单独中止生成。
-   - **快捷键**：桌面端运行中按 `Enter` 入队、`Shift+Enter` 换行、`Ctrl/Cmd+Shift+Enter` 或 `Alt+Enter` 立即引导；按下 `Alt+ArrowUp` 将最后一条待发送消息快速撤回（`recall`）至输入舱继续编辑。
+1. **原生单槽位输入舱主按钮与「发送后引导」多队列流（[`static/app/main.js`](../static/app/main.js)、[`index.html`](../index.html)）**：
+   - **单一槽位 `#sendBtn`（发送与停止绝不并存，未发送前绝不预先出现「引导」按钮）**：
+     - **运行中 + 空输入**：`#sendBtn` 维持圆形停止形态（`.is-stop`），点击立即执行暂停中断。
+     - **运行中 + 已输入文本/附件/上下文**：`#sendBtn` 原地切换为向上发送箭头（「加入待发送队列（Enter）」）；按 `Enter` 提交后立即以乐观占位写入输入舱上方多条队列托盘 `#queuedTurnsTray`，清空输入框并将 `#sendBtn` 切回停止形态（`■`），支持连续排队多条消息（`#1`、`#2`、`#3`…）且不向 `#msgList` 闪烁插入临时气泡。
+   - **快捷键与托盘操作**：桌面端按 `Enter` 发送或加入队列、`Shift+Enter` 换行；输入舱为空时按 `Alt+ArrowUp` 可将最后一条待发送消息快速撤回（`recall`）至输入舱继续编辑；每条已入队消息行右侧提供「引导」（`.qt-steer-btn`）、「编辑」（原地切换多行 `<textarea id="qtEditInp">`）与「取消」（移除该条排队）动作。
 2. **非破坏性打断与温和恢复闭环（`stopConv` / `session_recover` / [`static/app/cards.js`](../static/app/cards.js)）**：
    - `window.stopConv()` **绝不清空 `#inp` 草稿、`pendingAtts` 与 `pendingContexts`**；当 SSE 存在已输出流式文本时先 `flush` 至视口并用 `sseHandOffPending` 等待 `/api/transcript` 原地合流，消除收尾闪烁；消息脚注显示柔和 **`<span class="tag sub">已暂停</span>`** 徽章。
    - 会话停止后自动暂停非空队列（`curQueuePaused = true`），并在底部渲染冷静可延续的 **`.ab-recover-card.is-paused`（「已暂停生成」）**，主按钮固定为 **「继续生成」**（触发 `action: 'continue'` 续写），存在剩余队列时同排提供 Tonal **「恢复队列」**（`action: 'resume_queue'`）以及重试、忽略图标按钮。
-3. **无损队列持久化、零失真编辑撤回与并发容错（[`bridge/turn_queue.py`](../bridge/turn_queue.py)、[`agy_bridge.py`](../agy_bridge.py)）**：
-   - 队列条目完整保存 `rawText`、`contexts` 与 `attMetas`（附件元数据），队列托盘在 `.qt-body` 中展示 2 行自适应正文与 `@文件`/附件微徽章（`.qt-meta-pill`），原地编辑使用多行 `<textarea id="qtEditInp">` 并通过焦点锁保护防止后台 `queue_updated` 打断键入；点击 `undo`（「撤回编辑」）通过 `POST /api/queue` `action: 'recall'` 无损还原原始正文、上下文芯片与附件。
+3. **无损队列持久化、零失真编辑与并发容错（[`bridge/turn_queue.py`](../bridge/turn_queue.py)、[`agy_bridge.py`](../agy_bridge.py)）**：
+   - 队列条目完整保存 `rawText`、`contexts` 与 `attMetas`（附件元数据），队列托盘在 `.qt-body` 中展示 2 行自适应正文与 `@文件`/附件微徽章（`.qt-meta-pill`），原地编辑通过焦点锁保护防止后台 `queue_updated` 打断键入；可通过 `Alt+ArrowUp` 调用 `POST /api/queue` `action: 'recall'` 无损还原原始正文、上下文芯片与附件。
    - `TurnQueueManager` 提供原子 `restore_front()`、`set_paused()` 与 `transfer_session()`（支持草稿 ID 晋升真实会话 ID 后无缝继承排队与暂停态）；`/api/queue` 执行 `steer` 或派遣下一步若遇 RPC/子进程失败，强制回滚至队首确保零丢指令。
    - **Codex 早期停止护栏与连续回合 SSE 无缝交接**：当 Codex 会话尚未收到 `turn/started`（`turn_id == ""`）即收到停止指令时，`codex_stop` 返回 `method: "bridge-deferred"` 并标记 `interrupt_on_turn_started = True` + 5 秒进程看门狗兜底，严禁另起进程触发 `thread-writer-locks` 冲突；服务端连续消化队列下一条指令时发送 `{"type": "turn_handoff"}` 保持同一条 SSE 连接不中断。
 

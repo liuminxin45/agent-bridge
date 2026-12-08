@@ -3246,14 +3246,11 @@
   function syncComposerActionBtn() {
     const btn = document.getElementById('sendBtn');
     if (!btn) return;
-    const steerBtn = document.getElementById('steerBtn');
-    const stopAuxBtn = document.getElementById('stopRunBtn');
     const ta = document.getElementById('inp');
     const hasInput = Boolean(((ta && ta.value) || '').trim() || pendingAtts.length > 0 || pendingContexts.length > 0);
     const isRunning = Boolean(cur && isSessionRunningState(curLive));
     const canStop = Boolean(isRunning && apiBase().stop);
     const showStopPrimary = Boolean(canStop && !hasInput);
-    const showRunningComposerActs = Boolean(isRunning && hasInput);
     const nextMode = showStopPrimary ? 'stop' : 'send';
     if (btn.dataset.mode !== nextMode) {
       btn.dataset.mode = nextMode;
@@ -3261,10 +3258,10 @@
     }
     btn.classList.toggle('is-stop', showStopPrimary);
     if (showStopPrimary) {
-      btn.title = '中断输出（输入内容可引导或排队）';
+      btn.title = '停止当前输出（输入内容可加入队列）';
       btn.setAttribute('aria-label', '停止输出');
       btn.disabled = false;
-    } else if (showRunningComposerActs) {
+    } else if (isRunning && hasInput) {
       btn.title = '加入待发送队列 (Enter)';
       btn.setAttribute('aria-label', '加入队列');
       btn.disabled = sending || !cur;
@@ -3272,16 +3269,6 @@
       btn.title = '发送 (Enter)';
       btn.setAttribute('aria-label', '发送');
       btn.disabled = sending || !cur;
-    }
-    if (steerBtn) {
-      const showSteer = Boolean(showRunningComposerActs && apiBase().send);
-      steerBtn.style.display = showSteer ? 'inline-flex' : 'none';
-      steerBtn.disabled = sending || !cur;
-    }
-    if (stopAuxBtn) {
-      const showAuxStop = Boolean(showRunningComposerActs && canStop);
-      stopAuxBtn.style.display = showAuxStop ? 'inline-flex' : 'none';
-      stopAuxBtn.disabled = false;
     }
     if (typeof updateComposerHint === 'function') updateComposerHint();
   }
@@ -5205,9 +5192,9 @@
     const ta = document.getElementById('inp');
     if (!ta) return;
     if (isMobile() || isCoarsePointer()) {
-      ta.placeholder = (cur && isSessionRunningState(curLive)) ? '输入引导或排队消息…' : '输入指令…';
+      ta.placeholder = (cur && isSessionRunningState(curLive)) ? '输入排队消息…' : '输入指令…';
     } else if (cur && isSessionRunningState(curLive)) {
-      ta.placeholder = '输入引导或排队消息… (Enter 排队，Ctrl/Cmd+Shift+Enter 立即引导)';
+      ta.placeholder = '输入排队消息… (Enter 加入队列，Shift+Enter 换行)';
     } else {
       ta.placeholder = '输入指令… (Enter 发送，Shift+Enter 换行)';
     }
@@ -5227,13 +5214,6 @@
       if (isCoarsePointer()) {
         if (e.ctrlKey || e.metaKey) { e.preventDefault(); send(); }
         return;
-      }
-      if (((e.ctrlKey || e.metaKey) && e.shiftKey) || (e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey)) {
-        if (cur && isSessionRunningState(curLive)) {
-          e.preventDefault();
-          send({ steer: true });
-          return;
-        }
       }
       if (!e.shiftKey) { e.preventDefault(); send(); }
     }
@@ -5394,7 +5374,7 @@
           if (p) { p.cid = nextId; p.done = true; p.queued = false; p.ts = Date.now(); }
           if (cur === nextId) {
             curLive = 'running';
-            clearTurnPlanTransientState(cidSnap);
+            clearTurnPlanTransientState(nextId);
             updateStopAndLiveUI();
             syncSseStream();
             renderMsgs();
@@ -5495,13 +5475,12 @@
 
     const icoPause = UI.icon('pause', { size: 12 });
     const icoPlay = UI.icon('play', { size: 12 });
-    const icoUndo = UI.icon('undo', { size: 12 });
     const itemsHtml = curQueuedMsgs.map((it, idx) => {
       const qid = String(it.id || '');
       const rawItemText = (it.rawText != null && String(it.rawText) !== '') ? it.rawText : (it.text != null ? it.text : it.content);
       const displayTxt = String(rawItemText || ((it.attCount || (it.attachments && it.attachments.length)) ? '（已添加附件）' : ''));
       const isEditing = Boolean(editingQueueId && editingQueueId === qid);
-      const isBusy = busyQueueIds.has(qid);
+      const isBusy = Boolean(it._optimistic || busyQueueIds.has(qid));
       const editCtxPills = isEditing ? queueItemMetaPillsHtml({ contexts: editingQueueContexts, attCount: it.attCount, attMetas: it.attMetas, attachments: it.attachments }) : '';
       const bodyHtml = isEditing
         ? `<div class="qt-edit-wrap"><textarea class="qt-edit-inp" id="qtEditInp" data-qid="${esc(qid)}" rows="2" oninput="editingQueueDraft=this.value" onkeydown="if(event.isComposing||event.keyCode===229)return;if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();saveEditQueuedTurn('${esc(qid)}');}else if(event.key==='Escape'){event.preventDefault();cancelEditQueuedTurn();}">${esc(editingQueueDraft)}</textarea>${editCtxPills}</div>`
@@ -5509,10 +5488,9 @@
       const actsHtml = isEditing
         ? `<button type="button" class="qt-icon-btn" title="保存修改 (Enter)" aria-label="保存" onclick="saveEditQueuedTurn('${esc(qid)}')">${ICON_CHECK_SM}</button>` +
           `<button type="button" class="qt-icon-btn" title="取消编辑 (Esc)" aria-label="取消" onclick="cancelEditQueuedTurn()">${ICON_CLOSE_SM}</button>`
-        : `<button type="button" class="qt-icon-btn steer" title="立即引导执行（注入当前步骤或中断切换）" aria-label="引导执行" onclick="steerQueuedTurn('${esc(qid)}')">${ICON_EXEC}</button>` +
-          `<button type="button" class="qt-icon-btn" title="撤回至输入框编辑" aria-label="撤回编辑" onclick="recallQueuedTurn('${esc(qid)}')">${icoUndo}</button>` +
-          `<button type="button" class="qt-icon-btn" title="原地编辑队列内容" aria-label="编辑" onclick="startEditQueuedTurn('${esc(qid)}')">${ICON_EDIT_SM}</button>` +
-          `<button type="button" class="qt-icon-btn danger" title="移除此条排队" aria-label="移除" onclick="removeQueuedTurn('${esc(qid)}')">${ICON_CLOSE_SM}</button>`;
+        : `<button type="button" class="qt-steer-btn" title="立即引导执行（注入当前步骤或中断切换）" aria-label="引导" onclick="steerQueuedTurn('${esc(qid)}')">引导</button>` +
+          `<button type="button" class="qt-icon-btn" title="编辑此条排队" aria-label="编辑" onclick="startEditQueuedTurn('${esc(qid)}')">${ICON_EDIT_SM}</button>` +
+          `<button type="button" class="qt-icon-btn danger" title="取消并移除此条排队" aria-label="取消" onclick="removeQueuedTurn('${esc(qid)}')">${ICON_CLOSE_SM}</button>`;
       return `<div class="qt-item${isBusy ? ' is-busy' : ''}" data-qid="${esc(qid)}" draggable="${(editingQueueId || isBusy) ? 'false' : 'true'}">` +
         `<span class="qt-grip" title="按住拖拽排序" aria-label="拖拽排序">${ICON_GRIP}</span>` +
         `<span class="qt-idx">#${idx + 1}</span>` +
@@ -5965,10 +5943,6 @@
     }
     send();
   };
-  window.onComposerSteerAction = function () {
-    if (!cur) return;
-    send({ steer: true });
-  };
 
   window.send = async function (opt = {}) {
     if (!cur || sending) return;
@@ -5995,10 +5969,10 @@
     curSendErr = null;
     curInterruptedInfo = null;
     window.curInterruptedReason = '';
+    const sendCur = cur;
+    const isQueueCandidate = Boolean(isSessionRunningState(curLive) && !wantSteer && !wantInterrupt);
     const btn = document.getElementById('sendBtn');
-    const steerBtn = document.getElementById('steerBtn');
-    if (btn) btn.disabled = true;
-    if (steerBtn) steerBtn.disabled = true;
+    if (btn && !isQueueCandidate) btn.disabled = true;
     ta.value = '';
     pendingAtts = [];
     pendingContexts = [];
@@ -6006,7 +5980,6 @@
     if (rawUserText) pushPromptHistory(rawUserText);
 
     const mid = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
-    const sendCur = cur;
     if (!isSessionRunningState(curLive)) {
       curLiveSteps = [];
       curLiveStepCount = 0;
@@ -6023,10 +5996,31 @@
       sseLastEid = 0;
     }
     const pend = { mid, cid: sendCur, text: text || '（已发送附件）', rawText: rawUserText || text, attachments: atts, ts: Date.now(), done: false };
-    pendingMsgs.push(pend);
-    renderMsgs();
-    scrollToBottom(true);
-    const dropPend = () => { pendingMsgs = pendingMsgs.filter((p) => p !== pend); if (cur === sendCur) renderMsgs(); };
+    const optQid = 'opt_' + mid;
+    const removeOptQueue = () => {
+      if (!isQueueCandidate) return;
+      curQueuedMsgs = curQueuedMsgs.filter((x) => String(x && x.id) !== optQid);
+    };
+    const dropPend = () => {
+      pendingMsgs = pendingMsgs.filter((p) => p !== pend);
+      if (cur === sendCur) renderMsgs();
+    };
+    if (isQueueCandidate) {
+      curQueuedMsgs = curQueuedMsgs.concat([{
+        id: optQid,
+        _optimistic: true,
+        text: text || '（已添加附件）',
+        rawText: rawUserText || text,
+        contexts: ctxs,
+        attCount: atts.length,
+        attMetas: atts,
+      }]);
+      renderQueuedTray();
+    } else {
+      pendingMsgs.push(pend);
+      renderMsgs();
+      scrollToBottom(true);
+    }
 
     try {
       let j = null, lastErr = null;
@@ -6067,17 +6061,33 @@
         pend.serverQueued = !!(j.steered || j.interrupted);
         if (typeof j.queuePaused === 'boolean') curQueuePaused = j.queuePaused;
         if (j.queued) {
-          dropPend();
-          if (Array.isArray(j.queuedMessages)) {
-            curQueuedMsgs = j.queuedMessages;
+          if (!isQueueCandidate) dropPend();
+          if (cur === nextId) {
+            if (Array.isArray(j.queuedMessages)) {
+              curQueuedMsgs = j.queuedMessages;
+            } else {
+              removeOptQueue();
+              if (j.queueItem) curQueuedMsgs.push(j.queueItem);
+            }
             renderQueuedTray();
           }
         } else {
-          if (Array.isArray(j.queuedMessages)) {
-            curQueuedMsgs = j.queuedMessages;
-            renderQueuedTray();
+          if (isQueueCandidate) {
+            removeOptQueue();
+            if (Array.isArray(j.queuedMessages)) curQueuedMsgs = j.queuedMessages;
+            if (cur === nextId) renderQueuedTray();
+            pendingMsgs.push(pend);
+            if (cur === nextId) {
+              renderMsgs();
+              scrollToBottom(true);
+            }
+          } else {
+            if (Array.isArray(j.queuedMessages)) {
+              curQueuedMsgs = j.queuedMessages;
+              renderQueuedTray();
+            }
+            if (cur === nextId) renderMsgs();
           }
-          if (cur === nextId) renderMsgs();
         }
         toast(j.steered ? '已引导当前回合' : (j.queued ? '已加入队列' : (j.interrupted ? '已切换引导指令' : '已发送')));
         if (cur === nextId) {
@@ -6091,7 +6101,12 @@
         setTimeout(() => { if (cur === nextId) loadConv(nextId, { silent: true }); }, 750);
         setTimeout(() => { if (cur === nextId) loadConv(nextId, { silent: true }); loadList({ silent: true, force: true }); }, 2500);
       } else {
-        dropPend();
+        if (isQueueCandidate) {
+          removeOptQueue();
+          if (cur === sendCur) renderQueuedTray();
+        } else {
+          dropPend();
+        }
         ta.value = rawUserText; pendingAtts = atts; pendingContexts = ctxs; autoGrow(ta); renderAttPreview(); saveDraft();
         curSendErr = j || { error: '发送失败' };
         renderInteractiveHost();
@@ -6101,9 +6116,14 @@
       }
     } catch (e) {
       if (e && e.name === 'AbortError') {
-        pend.done = true;
-        pend.ts = Date.now();
-        if (cur === sendCur) renderMsgs();
+        if (isQueueCandidate) {
+          removeOptQueue();
+          if (cur === sendCur) renderQueuedTray();
+        } else {
+          pend.done = true;
+          pend.ts = Date.now();
+          if (cur === sendCur) renderMsgs();
+        }
         toast('会话启动较慢，后台正在处理…');
         setTimeout(() => {
           if (cur === sendCur) loadConv(sendCur, { silent: true });
@@ -6123,6 +6143,11 @@
           }
         }
         if (trulyOffline) {
+          if (isQueueCandidate) {
+            removeOptQueue();
+            if (cur === sendCur) renderQueuedTray();
+            pendingMsgs.push(pend);
+          }
           if (window.BridgeIDB) {
             const q = await BridgeIDB.getOutbox();
             q.push({ mid, cid: sendCur, text, attachments: attIds, url: nodePath(apiBase().send), ts: Date.now() });
@@ -6133,7 +6158,12 @@
           if (cur === sendCur) renderMsgs();
           toast('网络连接中断，已写入待发队列');
         } else {
-          dropPend();
+          if (isQueueCandidate) {
+            removeOptQueue();
+            if (cur === sendCur) renderQueuedTray();
+          } else {
+            dropPend();
+          }
           ta.value = rawUserText; pendingAtts = atts; pendingContexts = ctxs; autoGrow(ta); renderAttPreview(); saveDraft();
           curSendErr = { error: (e && e.message) || '服务响应异常' };
           renderInteractiveHost();
@@ -6144,7 +6174,6 @@
     } finally {
       sending = false;
       if (btn) btn.disabled = false;
-      if (steerBtn) steerBtn.disabled = false;
       syncComposerActionBtn();
     }
   };
@@ -6281,9 +6310,7 @@
     if (!cur || !apiBase().stop) return;
     const stopCur = cur;
     const btn = document.getElementById('sendBtn');
-    const stopAuxBtn = document.getElementById('stopRunBtn');
     if (btn) btn.disabled = true;
-    if (stopAuxBtn) stopAuxBtn.disabled = true;
     try {
       const j = await api(apiBase().stop, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: stopCur }) });
       if (j && j.ok) {
@@ -6325,7 +6352,6 @@
       }
     } catch (e) { toast('停止请求异常'); }
     finally {
-      if (stopAuxBtn) stopAuxBtn.disabled = false;
       syncComposerActionBtn();
     }
   };

@@ -24,8 +24,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=6.8">
-  <link rel="stylesheet" href="/static/app/theme.css?v=6.8">
+  <link rel="stylesheet" href="/static/app/ui.css?v=6.9">
+  <link rel="stylesheet" href="/static/app/theme.css?v=6.9">
   <style>
     html, body {
       height: auto;
@@ -535,8 +535,8 @@
 
   <div id="toast" class="toast"></div>
 
-  <script src="/static/app/ui.js?v=6.8"></script>
-  <script src="/static/app/cards.js?v=6.8"></script>
+  <script src="/static/app/ui.js?v=6.9"></script>
+  <script src="/static/app/cards.js?v=6.9"></script>
   <script>
     (function () {
       'use strict';
@@ -783,8 +783,8 @@
         `<div class="queued-tray on" style="margin:0">` +
         `<div class="qt-head"><span class="qt-head-left">${UI.icon('clock', { size: 12, strokeWidth: 2.1 })}<span>待发送队列</span><span class="qt-state-pill">已暂停</span></span><span class="qt-head-right"><button type="button" class="qt-icon-btn" title="恢复队列自动发送" aria-label="恢复队列">${UI.icon('play', { size: 12 })}</button><button type="button" class="qt-icon-btn danger" title="清空全部排队" aria-label="清空排队">${UI.icon('trash', { size: 12 })}</button></span></div>` +
         `<div class="qt-list">` +
-        `<div class="qt-item"><span class="qt-grip" title="按住拖拽排序" aria-label="拖拽排序">${UI.icon('grip', { size: 13 })}</span><span class="qt-idx">#1</span><div class="qt-body"><span class="qt-text">运行发布前全量 preflight 与无头回归，并核对多节点一致性</span><div class="qt-meta-pills"><span class="qt-meta-pill">${UI.icon('at', { size: 10 })}<span>agy_bridge.py</span></span><span class="qt-meta-pill">${UI.icon('clip', { size: 10 })}<span>附件 x1</span></span></div></div><span class="qt-acts"><button type="button" class="qt-icon-btn steer" title="立即引导执行" aria-label="引导执行">${UI.icon('exec', { size: 12 })}</button><button type="button" class="qt-icon-btn" title="撤回至输入框编辑" aria-label="撤回编辑">${UI.icon('undo', { size: 12 })}</button><button type="button" class="qt-icon-btn" title="编辑队列内容" aria-label="编辑">${UI.icon('edit', { size: 12 })}</button><button type="button" class="qt-icon-btn danger" title="移除此条排队" aria-label="移除">${UI.icon('close', { size: 12 })}</button></span></div>` +
-        `<div class="qt-item"><span class="qt-grip" title="按住拖拽排序" aria-label="拖拽排序">${UI.icon('grip', { size: 13 })}</span><span class="qt-idx">#2</span><div class="qt-body"><span class="qt-text">git commit 并运行 deploy.ps1 优雅部署</span></div><span class="qt-acts"><button type="button" class="qt-icon-btn steer" title="立即引导执行" aria-label="引导执行">${UI.icon('exec', { size: 12 })}</button><button type="button" class="qt-icon-btn" title="撤回至输入框编辑" aria-label="撤回编辑">${UI.icon('undo', { size: 12 })}</button><button type="button" class="qt-icon-btn" title="编辑队列内容" aria-label="编辑">${UI.icon('edit', { size: 12 })}</button><button type="button" class="qt-icon-btn danger" title="移除此条排队" aria-label="移除">${UI.icon('close', { size: 12 })}</button></span></div>` +
+        `<div class="qt-item"><span class="qt-grip" title="按住拖拽排序" aria-label="拖拽排序">${UI.icon('grip', { size: 13 })}</span><span class="qt-idx">#1</span><div class="qt-body"><span class="qt-text">运行发布前全量 preflight 与无头回归，并核对多节点一致性</span><div class="qt-meta-pills"><span class="qt-meta-pill">${UI.icon('at', { size: 10 })}<span>agy_bridge.py</span></span><span class="qt-meta-pill">${UI.icon('clip', { size: 10 })}<span>附件 x1</span></span></div></div><span class="qt-acts"><button type="button" class="qt-steer-btn" title="立即引导执行" aria-label="引导">引导</button><button type="button" class="qt-icon-btn" title="编辑此条排队" aria-label="编辑">${UI.icon('edit', { size: 12 })}</button><button type="button" class="qt-icon-btn danger" title="取消并移除此条排队" aria-label="取消">${UI.icon('close', { size: 12 })}</button></span></div>` +
+        `<div class="qt-item"><span class="qt-grip" title="按住拖拽排序" aria-label="拖拽排序">${UI.icon('grip', { size: 13 })}</span><span class="qt-idx">#2</span><div class="qt-body"><span class="qt-text">git commit 并运行 deploy.ps1 优雅部署</span></div><span class="qt-acts"><button type="button" class="qt-steer-btn" title="立即引导执行" aria-label="引导">引导</button><button type="button" class="qt-icon-btn" title="编辑此条排队" aria-label="编辑">${UI.icon('edit', { size: 12 })}</button><button type="button" class="qt-icon-btn danger" title="取消并移除此条排队" aria-label="取消">${UI.icon('close', { size: 12 })}</button></span></div>` +
         `</div></div>`;
 
       document.getElementById('ukStatesHost').innerHTML =
@@ -807,7 +807,7 @@
 
       document.getElementById('ukOverlayTriggers').innerHTML =
         UI.button({ label: '打开 Modal 示例', variant: 'tonal', onclick: "ABUI.modal.open('ukModal')" }) +
-        UI.button({ label: '打开 Lightbox 工具栏示例', onclick: "ABUI.lightbox.open('/static/brands/antigravity.svg?v=6.8', { name: 'antigravity.svg', rawPath: 'static/brands/antigravity.svg', downloadUrl: '/static/brands/antigravity.svg?v=6.8', onCopy: () => ABUI.toast('已复制路径') })" }) +
+        UI.button({ label: '打开 Lightbox 工具栏示例', onclick: "ABUI.lightbox.open('/static/brands/antigravity.svg?v=6.9', { name: 'antigravity.svg', rawPath: 'static/brands/antigravity.svg', downloadUrl: '/static/brands/antigravity.svg?v=6.9', onCopy: () => ABUI.toast('已复制路径') })" }) +
         UI.button({ label: '打开 Bottom Sheet 示例', onclick: "ABUI.sheet.open('ukSheet')" }) +
         UI.button({ label: '触发 Toast 通知', onclick: "ABUI.toast('ABUI.toast() 统一轻提示示例')" }) +
         `<button type="button" class="icon-btn" title="将鼠标悬停于此处查看 Google M3 Plain Tooltip">${UI.icon('info', { size: 15 })}</button>`;
