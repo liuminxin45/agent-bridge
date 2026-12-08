@@ -9459,9 +9459,61 @@ def _parse_range_header(range_hdr, file_size):
     return ("ok", start, end)
 
 
+_UPLOAD_PROGRESS_LOCK = threading.Lock()
+_UPLOAD_PROGRESS = {}  # uid -> {"received": int, "total": int, "stage": str, "ts": float}
+_UPLOAD_UID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def _upload_prog_prune_locked(now_mono):
+    expired = [k for k, v in _UPLOAD_PROGRESS.items() if (now_mono - float(v.get("ts") or 0.0)) > 60.0]
+    for k in expired:
+        _UPLOAD_PROGRESS.pop(k, None)
+
+
+def _upload_prog_set(uid, received, total, stage="receiving"):
+    if not uid or not _UPLOAD_UID_RE.match(uid):
+        return
+    now_mono = time.monotonic()
+    with _UPLOAD_PROGRESS_LOCK:
+        if len(_UPLOAD_PROGRESS) > 32:
+            _upload_prog_prune_locked(now_mono)
+        _UPLOAD_PROGRESS[uid] = {
+            "received": int(max(0, received)),
+            "total": int(max(0, total)),
+            "stage": str(stage or "receiving"),
+            "ts": now_mono,
+        }
+
+
+def _upload_prog_get(uid):
+    if not uid or not _UPLOAD_UID_RE.match(uid):
+        return None
+    now_mono = time.monotonic()
+    with _UPLOAD_PROGRESS_LOCK:
+        ent = _UPLOAD_PROGRESS.get(uid)
+        if not ent:
+            return None
+        if (now_mono - float(ent.get("ts") or 0.0)) > 60.0:
+            _UPLOAD_PROGRESS.pop(uid, None)
+            return None
+        return {
+            "received": ent["received"],
+            "total": ent["total"],
+            "stage": ent["stage"],
+        }
+
+
+def _upload_prog_clear(uid):
+    if not uid:
+        return
+    with _UPLOAD_PROGRESS_LOCK:
+        _UPLOAD_PROGRESS.pop(uid, None)
+
+
 class Handler(BaseHTTPRequestHandler):
-    # 弱网：HTTP/1.1 keep-alive，复用连接省去重复握手（所有非流式响应都带 Content-Length）
+    # 弱网：HTTP/1.1 keep-alive + TCP_NODELAY，复用连接省去重复握手并消除 Nagle 延迟
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     timeout = 60  # 空闲连接 60 秒后释放线程
 
     def log_message(self, *a):
@@ -10443,6 +10495,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/local-file":
             self._handle_local_file_api(q, head_only=False)
             return
+        if path == "/api/attachments/progress":
+            uid = (q.get("uid", [""])[0] or "").strip()
+            rec = _upload_prog_get(uid) if uid else None
+            if rec:
+                self._json({"ok": True, "found": True, **rec})
+            else:
+                self._json({"ok": True, "found": False})
+            return
         if path.startswith("/api/attachments/"):
             aid = unquote(path[len("/api/attachments/"):]).split("?")[0]
             try:
@@ -10785,6 +10845,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/codex/generated-image":
             self._handle_codex_generated_image_api(q, head_only=True)
             return
+        if path == "/api/attachments/progress":
+            uid = (q.get("uid", [""])[0] or "").strip()
+            rec = _upload_prog_get(uid) if uid else None
+            if rec:
+                self._json({"ok": True, "found": True, **rec})
+            else:
+                self._json({"ok": True, "found": False})
+            return
         if path.startswith("/api/attachments/"):
             aid = unquote(path[len("/api/attachments/"):]).split("?")[0]
             try:
@@ -10884,16 +10952,57 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self._maybe_handle_web_proxy("POST"):
             return
+        u = urlparse(self.path)
         n = int(self.headers.get("Content-Length", 0))
         if n > 35 * 1024 * 1024:
             self._json({"ok": False, "error": "请求体超过 35 MB 上限"}, 413)
             return
-        raw = self.rfile.read(n) if n else b""
-        if self._node_route("POST", raw):
-            return
+        q_post = parse_qs(u.query, keep_blank_values=True) if u.query else {}
+        is_att_upload = (u.path == "/api/attachments") or (u.path.startswith("/api/n/") and u.path.endswith("/attachments"))
+        upload_uid = (q_post.get("uid", [""])[0] or "").strip() if is_att_upload else ""
+        if is_att_upload and n > 0:
+            if upload_uid:
+                _upload_prog_set(upload_uid, 0, n, "receiving")
+            buf = bytearray()
+            rem = n
+            aborted = False
+            read_fn = getattr(self.rfile, "read1", None) or self.rfile.read
+            try:
+                while rem > 0:
+                    chunk = read_fn(min(32768, rem))
+                    if not chunk:
+                        aborted = True
+                        break
+                    buf.extend(chunk)
+                    rem -= len(chunk)
+                    if upload_uid:
+                        _upload_prog_set(upload_uid, len(buf), n, "receiving")
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                aborted = True
+            if aborted:
+                if upload_uid:
+                    _upload_prog_clear(upload_uid)
+                self.close_connection = True
+                return
+            raw = bytes(buf)
+        else:
+            raw = self.rfile.read(n) if n else b""
+        if upload_uid and u.path.startswith("/api/n/") and not u.path.startswith("/api/n/local/"):
+            _upload_prog_set(upload_uid, n, n, "forwarding")
+        try:
+            if self._node_route("POST", raw):
+                if upload_uid:
+                    _upload_prog_set(upload_uid, n, n, "done")
+                return
+        except Exception:
+            if upload_uid:
+                _upload_prog_clear(upload_uid)
+            raise
         u = urlparse(self.path)
         if u.path == "/api/attachments":
             try:
+                if upload_uid:
+                    _upload_prog_set(upload_uid, n, n, "saving")
                 import attachments as att_mod
                 ct = self.headers.get("Content-Type") or ""
                 if "multipart/form-data" in ct.lower():
@@ -10902,11 +11011,17 @@ class Handler(BaseHTTPRequestHandler):
                     data = json.loads(raw or b"{}")
                     items = att_mod.parse_json_uploads(data)
                 if not items:
+                    if upload_uid:
+                        _upload_prog_clear(upload_uid)
                     self._err_json(ValueError("未收到附件内容"))
                     return
                 saved = [att_mod.save_attachment(fn, mime, payload) for fn, mime, payload in items]
+                if upload_uid:
+                    _upload_prog_set(upload_uid, n, n, "done")
                 self._json({"ok": True, "files": saved})
             except Exception as e:
+                if upload_uid:
+                    _upload_prog_clear(upload_uid)
                 self._err_json(e)
             return
         try:

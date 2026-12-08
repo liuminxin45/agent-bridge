@@ -16,6 +16,7 @@ import re
 import threading
 import time
 import uuid
+from urllib.parse import unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, "data")
@@ -196,10 +197,7 @@ def get_attachment(aid):
     return out, abs_path
 
 
-def parse_multipart(content_type, raw_bytes):
-    """纯标准库解析 multipart/form-data（兼容 Python 3.11+）。返回 [(filename, mime, bytes), ...]。"""
-    if not content_type or "multipart/form-data" not in content_type.lower():
-        raise ValueError("Content-Type 必须为 multipart/form-data")
+def _parse_multipart_legacy(content_type, raw_bytes):
     header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
     msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(header + raw_bytes)
     if not msg.is_multipart():
@@ -215,6 +213,108 @@ def parse_multipart(content_type, raw_bytes):
         payload = part.get_payload(decode=True) or b""
         ctype = part.get_content_type() or "application/octet-stream"
         files.append((filename, ctype, payload))
+    return files
+
+
+def _extract_disp_filename(disp_val):
+    if not disp_val or "form-data" not in disp_val.lower():
+        return ""
+    m_star = re.search(r"filename\*\s*=\s*([^;]+)", disp_val, re.I)
+    if m_star:
+        raw_star = m_star.group(1).strip().strip('"')
+        if "''" in raw_star:
+            enc_charset, _, enc_val = raw_star.partition("''")
+            try:
+                return unquote(enc_val, encoding=(enc_charset.strip() or "utf-8"), errors="replace")
+            except Exception:
+                return unquote(enc_val)
+        return unquote(raw_star)
+    m_q = re.search(r'filename\s*=\s*"((?:\\.|[^"\\])*)"', disp_val, re.I)
+    if m_q:
+        return m_q.group(1).replace('\\"', '"').replace("\\\\", "\\")
+    m_u = re.search(r"filename\s*=\s*([^;\r\n]+)", disp_val, re.I)
+    if m_u:
+        return m_u.group(1).strip().strip('"')
+    return ""
+
+
+def parse_multipart(content_type, raw_bytes):
+    """快速二进制 multipart/form-data 解析（遇非 identity 编码自动回退 BytesParser）。返回 [(filename, mime, bytes), ...]。"""
+    if not content_type or "multipart/form-data" not in content_type.lower():
+        raise ValueError("Content-Type 必须为 multipart/form-data")
+    m_b = re.search(r'boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))', content_type, re.I)
+    boundary = (m_b.group(1) or m_b.group(2)) if m_b else ""
+    if not boundary:
+        return _parse_multipart_legacy(content_type, raw_bytes)
+
+    delim = b"--" + boundary.encode("latin-1", "replace")
+    delim_len = len(delim)
+    n_total = len(raw_bytes)
+    pos = raw_bytes.find(delim)
+    if pos < 0:
+        return _parse_multipart_legacy(content_type, raw_bytes)
+
+    files = []
+    saw_end = False
+    while pos >= 0:
+        after = pos + delim_len
+        if raw_bytes[after:after + 2] == b"--":
+            saw_end = True
+            break
+        if raw_bytes[after:after + 2] == b"\r\n":
+            hdr_start = after + 2
+        elif raw_bytes[after:after + 1] == b"\n":
+            hdr_start = after + 1
+        elif after >= n_total:
+            break
+        else:
+            pos = raw_bytes.find(delim, after)
+            continue
+
+        next_pos = raw_bytes.find(delim, hdr_start)
+        if next_pos < 0:
+            break
+
+        sep_len = 4
+        sep_idx = raw_bytes.find(b"\r\n\r\n", hdr_start, next_pos)
+        if sep_idx < 0:
+            sep_len = 2
+            sep_idx = raw_bytes.find(b"\n\n", hdr_start, next_pos)
+        if sep_idx < 0 or (sep_idx - hdr_start) > 16384:
+            return _parse_multipart_legacy(content_type, raw_bytes)
+
+        head_bytes = raw_bytes[hdr_start:sep_idx]
+        body_start = sep_idx + sep_len
+        body_end = next_pos
+        if body_end - 2 >= body_start and raw_bytes[body_end - 2:body_end] == b"\r\n":
+            body_end -= 2
+        elif body_end - 1 >= body_start and raw_bytes[body_end - 1:body_end] == b"\n":
+            body_end -= 1
+
+        raw_lines = head_bytes.decode("utf-8", errors="replace").splitlines()
+        hdrs = {}
+        last_k = ""
+        for ln in raw_lines:
+            if (ln.startswith(" ") or ln.startswith("\t")) and last_k:
+                hdrs[last_k] = hdrs[last_k] + " " + ln.strip()
+            elif ":" in ln:
+                k, _, v = ln.partition(":")
+                last_k = k.strip().lower()
+                hdrs[last_k] = v.strip()
+
+        cte = hdrs.get("content-transfer-encoding", "").strip().lower()
+        if cte and cte not in ("7bit", "8bit", "binary"):
+            return _parse_multipart_legacy(content_type, raw_bytes)
+
+        filename = _extract_disp_filename(hdrs.get("content-disposition", ""))
+        if filename:
+            ct = hdrs.get("content-type", "").split(";", 1)[0].strip().lower() or "application/octet-stream"
+            files.append((filename, ct, raw_bytes[body_start:body_end]))
+
+        pos = next_pos
+
+    if not saw_end and not files:
+        return _parse_multipart_legacy(content_type, raw_bytes)
     return files
 
 

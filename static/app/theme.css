@@ -1173,6 +1173,15 @@ html[data-theme="dark"] .agent-tab.active .tab-logo { color: #ffffff; }
   background: var(--accent);
   transition: width 120ms linear;
 }
+.att-progress-fill.is-indeterminate {
+  width: 42% !important;
+  background: linear-gradient(90deg, transparent 0%, var(--accent) 45%, var(--accent) 55%, transparent 100%);
+  animation: abAttIndeterminate 1.15s ease-in-out infinite;
+}
+@keyframes abAttIndeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(260%); }
+}
 .att-info { min-width: 0; display: flex; flex-direction: column; }
 .att-name { font-size: var(--text-sm); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .att-meta { font-size: 10.5px; color: var(--ink-muted); }

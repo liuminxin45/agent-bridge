@@ -4,6 +4,7 @@ import gzip
 import http.client
 import queue
 import select
+import socket
 import ssl
 import threading
 import time
@@ -52,6 +53,10 @@ class _HostPool:
             conn.connect()
             conn.timeout = read_timeout
             if conn.sock is not None:
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
                 conn.sock.settimeout(read_timeout)
             return conn
         except Exception:

@@ -5349,6 +5349,9 @@
     if (!task) return '';
     if (task.status === 'error') return task.error || '上传失败';
     if (task.status === 'preparing') return `准备中 · ${fmtBytes(task.size || 0)}`;
+    if (task.status === 'transferring') return `传输中… · ${fmtBytes(task.size || 0)}`;
+    if (task.status === 'forwarding') return `同步至远端节点… · ${fmtBytes(task.size || 0)}`;
+    if (task.status === 'saving') return `服务器保存中… · ${fmtBytes(task.size || 0)}`;
     const pct = Math.max(0, Math.min(100, Math.round(Number(task.progress || 0))));
     return `上传中 ${pct}% · ${fmtBytes(task.size || 0)}`;
   }
@@ -5366,8 +5369,10 @@
     if (metaEl) metaEl.textContent = uploadTaskMetaText(task);
     const fillEl = chip.querySelector('.att-progress-fill');
     if (fillEl) {
+      const isInd = Boolean(task.indeterminate);
+      fillEl.classList.toggle('is-indeterminate', isInd);
       const pct = task.status === 'preparing' ? 8 : Math.max(2, Math.min(100, Number(task.progress || 0)));
-      fillEl.style.width = `${pct}%`;
+      fillEl.style.width = isInd ? '42%' : `${pct}%`;
     }
   }
 
@@ -5409,7 +5414,8 @@
           `<button type="button" class="att-del" onclick="cancelPendingUpload('${esc(t.uid)}')" title="移除" aria-label="移除">${ICON_CLOSE_SM}</button>` +
           `</span>`
         : `<button type="button" class="att-del" onclick="cancelPendingUpload('${esc(t.uid)}')" title="取消上传" aria-label="取消上传">${ICON_CLOSE_SM}</button>`;
-      const progBarHtml = isErr ? '' : `<div class="att-progress-track"><div class="att-progress-fill" style="width:${pct}%"></div></div>`;
+      const isInd = Boolean(t.indeterminate);
+      const progBarHtml = isErr ? '' : `<div class="att-progress-track"><div class="att-progress-fill${isInd ? ' is-indeterminate' : ''}" style="width:${isInd ? 42 : pct}%"></div></div>`;
       return `<div class="att-item ${isErr ? 'is-error' : 'is-uploading'}" data-upload-uid="${esc(t.uid)}">` +
         thumbHtml +
         `<div class="att-info"><span class="att-name" title="${esc(t.name)}">${esc(t.name)}</span><span class="att-meta">${esc(uploadTaskMetaText(t))}</span></div>` +
@@ -5495,12 +5501,16 @@
     task.status = 'preparing';
     task.error = '';
     task.progress = 0;
+    task.indeterminate = false;
+    task.serverUid = '';
     updateUploadChipDom(task);
     try {
       const prep = await compressImageIfNeeded(task.file);
       if (task.cancelled) return;
       task.status = 'uploading';
       task.progress = 3;
+      task.indeterminate = false;
+      task.serverUid = 'u_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
       updateUploadChipDom(task);
 
       const formData = new FormData();
@@ -5508,21 +5518,114 @@
 
       const xhr = new XMLHttpRequest();
       task.xhr = xhr;
-      xhr.open('POST', nodeApiPath(task.nodeId, '/api/attachments'), true);
+      xhr.open('POST', nodeApiPath(task.nodeId, '/api/attachments?uid=' + encodeURIComponent(task.serverUid)), true);
       xhr.timeout = 120000;
 
-      xhr.upload.onprogress = (ev) => {
-        if (task.cancelled) return;
-        if (ev && ev.lengthComputable && ev.total > 0) {
-          task.progress = Math.max(3, Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
-          updateUploadChipDom(task);
+      const sendStartTs = Date.now();
+      let serverSynced = false;
+      let pollStarted = false;
+      let pollTimer = null;
+      let pollCtl = null;
+      const stopPoll = () => {
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        if (pollCtl) { try { pollCtl.abort(); } catch (e) {} pollCtl = null; }
+      };
+      task.stopPoll = stopPoll;
+
+      const pollOnce = async () => {
+        pollTimer = null;
+        if (task.cancelled || task.xhr !== xhr) return;
+        pollCtl = new AbortController();
+        try {
+          const r = await fetch(`/api/attachments/progress?uid=${encodeURIComponent(task.serverUid)}`, {
+            cache: 'no-store',
+            signal: pollCtl.signal,
+          });
+          if (task.cancelled || task.xhr !== xhr) return;
+          const j = r.ok ? await r.json().catch(() => null) : null;
+          if (task.cancelled || task.xhr !== xhr) return;
+          if (j && j.ok && j.found) {
+            serverSynced = true;
+            if (j.stage === 'receiving' && Number(j.total || 0) > 0) {
+              const recvPct = Math.round((Number(j.received || 0) / Number(j.total || 1)) * 92);
+              task.status = 'uploading';
+              task.indeterminate = false;
+              task.progress = Math.max(5, Math.min(92, recvPct));
+            } else if (j.stage === 'forwarding') {
+              task.status = 'forwarding';
+              task.indeterminate = true;
+              task.progress = 94;
+            } else if (j.stage === 'saving' || j.stage === 'done') {
+              task.status = 'saving';
+              task.indeterminate = true;
+              task.progress = 96;
+            }
+            updateUploadChipDom(task);
+          }
+        } catch (e) {
+        } finally {
+          pollCtl = null;
+          if (!task.cancelled && task.xhr === xhr && !pollTimer) {
+            pollTimer = setTimeout(pollOnce, 750);
+          }
         }
       };
 
+      const startServerProgressPoll = () => {
+        if (pollStarted || task.cancelled || task.xhr !== xhr) return;
+        pollStarted = true;
+        pollTimer = setTimeout(pollOnce, 350);
+      };
+
+      xhr.upload.onprogress = (ev) => {
+        if (task.cancelled || serverSynced) return;
+        if (ev && ev.lengthComputable && ev.total > 0) {
+          const ratio = ev.loaded / ev.total;
+          const elapsed = Date.now() - sendStartTs;
+          if (ratio >= 0.98 && elapsed < 350) {
+            task.status = 'transferring';
+            task.indeterminate = true;
+            task.progress = 20;
+            updateUploadChipDom(task);
+            startServerProgressPoll();
+          } else if (ratio >= 0.98) {
+            task.status = 'saving';
+            task.indeterminate = true;
+            task.progress = Math.max(Number(task.progress || 0), 92);
+            updateUploadChipDom(task);
+            startServerProgressPoll();
+          } else {
+            task.status = 'uploading';
+            task.indeterminate = false;
+            task.progress = Math.max(3, Math.min(90, Math.round(ratio * 90)));
+            updateUploadChipDom(task);
+            if (elapsed >= 600 && ratio >= 0.5) startServerProgressPoll();
+          }
+        }
+      };
+
+      xhr.upload.onload = () => {
+        if (task.cancelled || serverSynced) return;
+        const elapsed = Date.now() - sendStartTs;
+        if (elapsed < 350) {
+          task.status = 'transferring';
+          task.indeterminate = true;
+          task.progress = 20;
+        } else {
+          task.status = 'saving';
+          task.indeterminate = true;
+          task.progress = Math.max(Number(task.progress || 0), 92);
+        }
+        updateUploadChipDom(task);
+        startServerProgressPoll();
+      };
+
       const failTask = (msg) => {
+        stopPoll();
         if (task.cancelled) return;
         task.xhr = null;
         task.status = 'error';
+        task.indeterminate = false;
         task.error = msg || '上传失败';
         if (getSessionDraftKey() === task.sessionKey) {
           renderAttPreview();
@@ -5532,8 +5635,10 @@
       };
 
       xhr.onload = () => {
+        stopPoll();
         if (task.cancelled) return;
         task.xhr = null;
+        task.indeterminate = false;
         let j = null;
         try { j = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
         if (xhr.status >= 200 && xhr.status < 300 && j && j.ok && Array.isArray(j.files) && j.files.length) {
@@ -5553,13 +5658,16 @@
       xhr.onerror = () => failTask('网络异常');
       xhr.ontimeout = () => failTask('上传超时');
       xhr.onabort = () => {
+        stopPoll();
         task.xhr = null;
       };
       xhr.send(formData);
     } catch (e) {
+      if (typeof task.stopPoll === 'function') { try { task.stopPoll(); } catch (_) {} }
       if (!task.cancelled) {
         task.xhr = null;
         task.status = 'error';
+        task.indeterminate = false;
         task.error = '读取文件失败';
         if (getSessionDraftKey() === task.sessionKey) renderAttPreview();
       }
@@ -5578,6 +5686,10 @@
     const task = findUploadTask(uid);
     if (!task) return;
     task.cancelled = true;
+    if (typeof task.stopPoll === 'function') {
+      try { task.stopPoll(); } catch (e) {}
+      task.stopPoll = null;
+    }
     if (task.xhr) {
       try { task.xhr.abort(); } catch (e) {}
       task.xhr = null;
