@@ -2134,6 +2134,7 @@ def _agy_handle_session_update(cid, params):
                     "ts": now_ms, "seq": 0, "step_seq": 0, "step_count": 0, "thought_open": False, "last_anon_tc_id": "",
                 })
                 st["thought_open"] = False
+                st["bgSummary"] = ""
                 if st.get("msg_boundary"):
                     if st["text"] and not st["text"].endswith("\n") and not txt.startswith("\n"):
                         txt = "\n\n" + txt
@@ -2152,6 +2153,7 @@ def _agy_handle_session_update(cid, params):
                     "text": "", "steps": [], "planSteps": [], "planReview": None,
                     "ts": now_ms, "seq": 0, "step_seq": 0, "step_count": 0, "thought_open": False, "last_anon_tc_id": "",
                 })
+                st["bgSummary"] = ""
                 if st.get("thought_open") and st["steps"] and st["steps"][-1].get("kind") == "thought":
                     st["steps"][-1]["summary"] = (st["steps"][-1]["summary"] + txt.replace("\n", " "))[:160]
                     st["steps"][-1]["ts"] = now_ms
@@ -2183,6 +2185,7 @@ def _agy_handle_session_update(cid, params):
         if plan_steps:
             with _agy_stream_lock:
                 st = _agy_live_state.setdefault(cid, {"text": "", "steps": [], "planSteps": [], "planReview": None, "ts": now_ms, "turnTs": now_ms, "seq": 0})
+                st["bgSummary"] = ""
                 st["planSteps"] = plan_steps
                 st["ts"] = now_ms
                 st["seq"] = int(st.get("seq") or 0) + 1
@@ -2249,6 +2252,7 @@ def _agy_handle_session_update(cid, params):
                 "ts": now_ms, "seq": 0, "step_seq": 0, "step_count": 0, "thought_open": False, "last_anon_tc_id": "",
             })
             st["thought_open"] = False
+            st["bgSummary"] = ""
             if kind in ("tool_call", "toolCall") and st.get("text"):
                 st["msg_boundary"] = True
             if is_non_plan_tool and isinstance(st.get("planReview"), dict) and not st["planReview"].get("approved"):
@@ -2755,6 +2759,192 @@ def _agy_acp_open_session(agy_exe, app_data_dir, cid, cwd, timeout=25, mode="", 
         raise
 
 
+def _agy_probe_background_activity(cid, since_ms=0):
+    """只读探测当前会话及其派生子代理/后台任务的最近文件写入与活跃状态，防止等待子代理期间被误判静默超杀。"""
+    now_ms = int(time.time() * 1000)
+    since = int(since_ms or 0)
+    latest_mtime_ms = 0
+    total_bytes = 0
+    active_tasks = 0
+    active_subagents = 0
+    subagent_steps = 0
+    visited = {str(cid or "").strip()}
+
+    def _scan_dir_logs(dir_path, count_recent=False):
+        nonlocal latest_mtime_ms, total_bytes, active_tasks
+        try:
+            with os.scandir(dir_path) as it:
+                for ent in it:
+                    if not ent.is_file():
+                        continue
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                        mt_ms = int(st.st_mtime * 1000)
+                        if mt_ms >= since - 5000:
+                            total_bytes += int(st.st_size)
+                            if mt_ms > latest_mtime_ms:
+                                latest_mtime_ms = mt_ms
+                        if count_recent and (now_ms - mt_ms) <= 180000 and (not since or mt_ms >= since - 2000):
+                            active_tasks += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    def _stat_file(fp):
+        nonlocal latest_mtime_ms, total_bytes
+        try:
+            st = os.stat(fp)
+            mt_ms = int(st.st_mtime * 1000)
+            if mt_ms > latest_mtime_ms:
+                latest_mtime_ms = mt_ms
+            total_bytes += int(st.st_size)
+            return mt_ms
+        except OSError:
+            return 0
+
+    child_db_info = {}  # sub_cid -> {"running": bool, "steps": int, "lm_ms": int}
+    for db_path in _agy_summary_dbs():
+        conv = None
+        try:
+            conv = _sqlite_ro(db_path, row_factory=sqlite3.Row)
+            for row in conv.execute(
+                "SELECT conversation_id, parent_conversation_id, status, not_fully_idle, step_count, last_modified_time "
+                "FROM conversation_summaries WHERE parent_conversation_id = ? ORDER BY last_modified_time DESC LIMIT 24",
+                (cid,),
+            ):
+                scid = str(row["conversation_id"] or "").strip()
+                if not scid or scid in visited:
+                    continue
+                lm_ms = _iso_ms(row["last_modified_time"] or "")
+                is_run = bool(row["not_fully_idle"] or ("RUNNING" in str(row["status"] or "")))
+                steps_n = int(row["step_count"] or 0)
+                prev = child_db_info.get(scid)
+                if not prev or lm_ms >= prev["lm_ms"]:
+                    child_db_info[scid] = {"running": is_run, "steps": steps_n, "lm_ms": lm_ms}
+        except Exception:
+            pass
+        finally:
+            if conv is not None:
+                try:
+                    conv.close()
+                except Exception:
+                    pass
+
+    # Inspect parent brain logs/tasks/messages & collect child subagent queue
+    bfs_queue = []
+    for base in (AGY, AGY_CLI_HOME):
+        if not base:
+            continue
+        p_sys = os.path.join(base, "brain", str(cid), ".system_generated")
+        for fn in ("transcript.jsonl", "transcript_full.jsonl"):
+            _stat_file(os.path.join(p_sys, "logs", fn))
+        _scan_dir_logs(os.path.join(p_sys, "tasks"), count_recent=True)
+        for msg_p in (os.path.join(p_sys, "messages"), os.path.join(p_sys, "messages", "undelivered")):
+            try:
+                mt_ms = int(os.stat(msg_p).st_mtime * 1000)
+                if mt_ms >= since - 5000 and mt_ms > latest_mtime_ms:
+                    latest_mtime_ms = mt_ms
+            except OSError:
+                pass
+
+    discovered_children = list(child_db_info.keys())
+    seed_parents = [(str(cid), 0)]
+    seen_scan = set()
+    while seed_parents and len(visited) < 25:
+        cur_id, depth = seed_parents.pop(0)
+        if (cur_id, depth) in seen_scan or depth >= 3:
+            continue
+        seen_scan.add((cur_id, depth))
+        sub_cands = []
+        for base in (AGY, AGY_CLI_HOME):
+            if not base:
+                continue
+            sub_dir = os.path.join(base, "brain", cur_id, ".system_generated", "subagents")
+            try:
+                with os.scandir(sub_dir) as it:
+                    for ent in it:
+                        if not ent.is_file() or not ent.name.endswith(".json"):
+                            continue
+                        try:
+                            st = ent.stat(follow_symlinks=False)
+                            mt_ms = int(st.st_mtime * 1000)
+                            if since and mt_ms < since - 60000:
+                                continue
+                            sub_cands.append((mt_ms, ent.path))
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        sub_cands.sort(reverse=True)
+        for mt_ms, jp in sub_cands[:16]:
+            if len(visited) >= 25:
+                break
+            try:
+                with open(jp, "r", encoding="utf-8", errors="replace") as jf:
+                    obj = json.load(jf)
+                scid = str((obj or {}).get("conversationId") or "").strip()
+            except Exception:
+                scid = ""
+            if not scid or scid in visited:
+                continue
+            visited.add(scid)
+            bfs_queue.append((scid, mt_ms))
+            seed_parents.append((scid, depth + 1))
+
+    for scid in discovered_children:
+        if scid and scid not in visited and len(visited) < 25:
+            visited.add(scid)
+            info_d = child_db_info.get(scid) or {}
+            if info_d.get("running") or not since or info_d.get("lm_ms", 0) >= since - 60000:
+                bfs_queue.append((scid, int(info_d.get("lm_ms") or 0)))
+
+    for scid, hint_ms in bfs_queue:
+        c_max_ms = int(hint_ms or 0)
+        if c_max_ms > latest_mtime_ms and (not since or c_max_ms >= since - 5000):
+            latest_mtime_ms = c_max_ms
+        for base in (AGY, AGY_CLI_HOME):
+            if not base:
+                continue
+            c_sys = os.path.join(base, "brain", scid, ".system_generated")
+            for fn in ("transcript.jsonl", "transcript_full.jsonl"):
+                mt = _stat_file(os.path.join(c_sys, "logs", fn))
+                if mt > c_max_ms:
+                    c_max_ms = mt
+            _scan_dir_logs(os.path.join(c_sys, "tasks"), count_recent=False)
+            c_tasks = os.path.join(c_sys, "tasks")
+            try:
+                with os.scandir(c_tasks) as it:
+                    for ent in it:
+                        if ent.is_file():
+                            mt = int(ent.stat(follow_symlinks=False).st_mtime * 1000)
+                            if mt > c_max_ms:
+                                c_max_ms = mt
+            except OSError:
+                pass
+        db_row = child_db_info.get(scid) or {}
+        db_running = bool(db_row.get("running")) and (not since or db_row.get("lm_ms", 0) >= since - 600000)
+        file_recent = bool(c_max_ms > 0 and (now_ms - c_max_ms) <= 180000 and (not since or c_max_ms >= since - 5000))
+        if db_running or file_recent:
+            active_subagents += 1
+            subagent_steps += int(db_row.get("steps") or 0)
+
+    sig = f"{latest_mtime_ms}:{total_bytes}:{active_subagents}:{active_tasks}:{subagent_steps}"
+    summary = ""
+    if active_subagents > 0:
+        summary = f"{active_subagents} 个子代理运行中（{subagent_steps} 步）" if subagent_steps > 0 else f"{active_subagents} 个子代理运行中"
+    elif active_tasks > 0:
+        summary = f"{active_tasks} 个后台任务运行中"
+    return {
+        "latest_mtime_ms": int(latest_mtime_ms or 0),
+        "signature": sig,
+        "active_subagents": int(active_subagents),
+        "active_tasks": int(active_tasks),
+        "subagent_steps": int(subagent_steps),
+        "summary": summary,
+    }
+
+
 def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepted_ev):
     """后台线程：消费 ACP 输出、推送 SSE 增量事件、处理排队提示词，并在结束后清理进程。"""
     proc = state["proc"]
@@ -2764,12 +2954,19 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
     turn_started_ms = int(time.time() * 1000)
     leg_started_ms = turn_started_ms
     last_activity_ts = time.monotonic()
+    last_bg_probe_ts = 0.0
+    last_bg_mtime_ms = turn_started_ms
+    last_bg_sig = ""
+    last_hb_emit_ts = 0.0
     auto_resume_count = 0
     cancel_deadline = 0.0
+    raw_idle = str(os.environ.get("AGY_ACP_IDLE_TIMEOUT_S", "") or "").strip()
     try:
-        idle_limit = max(60.0, float(os.environ.get("AGY_ACP_IDLE_TIMEOUT_S", "600") or 600))
+        idle_limit = max(2.0, float(raw_idle)) if raw_idle else 1800.0
     except Exception:
-        idle_limit = 600.0
+        idle_limit = 1800.0
+    bg_silent_trigger = min(20.0, max(0.35, idle_limit * 0.25))
+    bg_probe_interval = min(15.0, max(0.35, idle_limit * 0.2))
 
     def _snapshot_live_wal():
         w = _wal.read("agy", cid) or {}
@@ -2883,6 +3080,10 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                  "params": {"sessionId": cid, "prompt": [{"type": "text", "text": resume_text}]}},
             )
             last_activity_ts = time.monotonic()
+            last_bg_probe_ts = 0.0
+            last_bg_mtime_ms = turn_started_ms
+            last_bg_sig = ""
+            last_hb_emit_ts = 0.0
             return True, ""
         except Exception as send_err:
             return False, f"{err_detail} (自动续接发送失败: {send_err})"
@@ -2915,7 +3116,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
         cur_done_ev.set()
 
     def _handoff_to_queued_item(first_item, steered=False):
-        nonlocal proc, stdin_lock, msg_q, stderr_lines, cur_prompt_id, cur_done_ev, cur_res, turn_started_ms, leg_started_ms, auto_resume_count, last_activity_ts
+        nonlocal proc, stdin_lock, msg_q, stderr_lines, cur_prompt_id, cur_done_ev, cur_res, turn_started_ms, leg_started_ms, auto_resume_count, last_activity_ts, last_bg_probe_ts, last_bg_mtime_ms, last_bg_sig, last_hb_emit_ts
         import attachments as att_mod
         nxt = first_item
         while nxt is not None:
@@ -2980,6 +3181,10 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                  "params": {"sessionId": cid, "prompt": next_blocks}},
             )
             last_activity_ts = time.monotonic()
+            last_bg_probe_ts = 0.0
+            last_bg_mtime_ms = turn_started_ms
+            last_bg_sig = ""
+            last_hb_emit_ts = 0.0
             return True
         except Exception as send_err:
             _turn_q().restore_front("agy", cid, nxt)
@@ -3029,7 +3234,64 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                             continue
                         _fail_turn_interrupted(new_err or err_base)
                     break
+                if proc.poll() is None and (now_mono - last_activity_ts) >= bg_silent_trigger and (now_mono - last_bg_probe_ts) >= bg_probe_interval:
+                    last_bg_probe_ts = now_mono
+                    bg = _agy_probe_background_activity(cid, since_ms=turn_started_ms)
+                    now_ms = int(time.time() * 1000)
+                    bg_mtime = int(bg.get("latest_mtime_ms") or 0)
+                    bg_sig = str(bg.get("signature") or "")
+                    bg_alive = bool((bg.get("active_subagents", 0) > 0) or (bg.get("active_tasks", 0) > 0))
+                    progressed = bool(
+                        (bg_mtime > last_bg_mtime_ms)
+                        or (bg_sig and bg_sig != last_bg_sig and bg_mtime >= turn_started_ms - 5000)
+                    )
+                    if progressed or (bg_alive and bg_mtime >= turn_started_ms - 600000 and (now_ms - bg_mtime) < max(idle_limit, 300.0) * 1000):
+                        if bg_mtime > last_bg_mtime_ms:
+                            last_bg_mtime_ms = bg_mtime
+                        if bg_sig:
+                            last_bg_sig = bg_sig
+                        last_activity_ts = now_mono
+                        with _agy_stream_lock:
+                            st_hb = _agy_live_state.setdefault(cid, {
+                                "text": "", "steps": [], "planSteps": [], "planReview": None,
+                                "ts": now_ms, "turnTs": turn_started_ms, "seq": 0,
+                                "step_seq": 0, "step_count": 0, "thought_open": False, "last_anon_tc_id": "",
+                            })
+                            st_hb["ts"] = now_ms
+                            if bg.get("summary"):
+                                st_hb["bgSummary"] = str(bg["summary"])
+                        _wal.update("agy", cid)
+                        if progressed or (now_mono - last_hb_emit_ts) >= 30.0:
+                            last_hb_emit_ts = now_mono
+                            _agy_stream_emit(cid, {
+                                "type": "heartbeat",
+                                "ts": now_ms,
+                                "activeSubagents": int(bg.get("active_subagents") or 0),
+                                "activeTasks": int(bg.get("active_tasks") or 0),
+                                "summary": str(bg.get("summary") or ""),
+                            })
                 if (now_mono - last_activity_ts) >= idle_limit and proc.poll() is None:
+                    bg_fin = _agy_probe_background_activity(cid, since_ms=turn_started_ms)
+                    now_ms = int(time.time() * 1000)
+                    bf_mtime = int(bg_fin.get("latest_mtime_ms") or 0)
+                    bf_alive = bool((bg_fin.get("active_subagents", 0) > 0) or (bg_fin.get("active_tasks", 0) > 0))
+                    if (bf_mtime > last_bg_mtime_ms) or (bf_alive and bf_mtime >= turn_started_ms - 600000 and (now_ms - bf_mtime) < max(idle_limit, 300.0) * 1000):
+                        last_bg_mtime_ms = max(last_bg_mtime_ms, bf_mtime)
+                        last_bg_sig = str(bg_fin.get("signature") or last_bg_sig)
+                        last_activity_ts = now_mono
+                        continue
+                    tail_chk = _agy_inspect_turn_tail(cid)
+                    if tail_chk["complete"] and tail_chk["last_type"] != "EMPTY" and tail_chk["last_ts"] >= turn_started_ms - 2000:
+                        cur_res.update({"ok": True, "transport": "agy-acp", "result": {}})
+                        _wal.clear("agy", cid)
+                        cur_done_ev.set()
+                        nxt_unp, _ = _turn_q().pop_next_if_unpaused("agy", cid)
+                        if nxt_unp and _handoff_to_queued_item(nxt_unp, steered=False):
+                            continue
+                        _agy_stream_emit(cid, {"type": "done", "result": {}, **_queue_state_dict("agy", cid)})
+                        _emit_bus_event("session.turn.completed", subject=f"agy:{cid}", agent="agy", sessionId=cid,
+                                        durationMs=now_ms - turn_started_ms)
+                        break
                     _fail_turn_interrupted("ACP 长时间无响应，已自动中止以便恢复")
                     break
                 continue
@@ -3129,7 +3391,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
 
                 next_raw = None
                 with _agy_turns_lock:
-                    if not state["cancel_sent"]:
+                    if not state.get("cancel_sent"):
                         next_raw, _ = _turn_q().pop_next("agy", cid) if was_steer_cancel else _turn_q().pop_next_if_unpaused("agy", cid)
                     if next_raw is None and _agy_active_turns.get(cid) is state:
                         _agy_active_turns.pop(cid, None)
@@ -3838,8 +4100,8 @@ def _agy_last_msg_ts(cid, tp=None, st_obj=None):
     return last
 
 
-def _agy_progress_info(cid, summary_dict=None, kids=None, last_msg_ts=0, tp=None, tp_stat=None):
-    """汇总思考/工具/transcript 的最近进度时间戳与变化签名，用于判断会话是否卡住。"""
+def _agy_progress_info(cid, summary_dict=None, kids=None, last_msg_ts=0, tp=None, tp_stat=None, kids_lm_ms=0):
+    """汇总思考/工具/transcript/活跃子代理的最近进度时间戳与变化签名，用于判断会话是否卡住。"""
     with _agy_stream_lock:
         live = _agy_live_state.get(cid) or {}
         live_ts = int(live.get("ts") or 0)
@@ -3868,8 +4130,9 @@ def _agy_progress_info(cid, summary_dict=None, kids=None, last_msg_ts=0, tp=None
     steps = int(d.get("step_count") or 0)
     sub_steps = sum(int(s or 0) for _, s in (kids or []))
     tp_ver_ts = int(_turn_plans_ver("agy", cid)[1] or 0)
-    prog_ts = max(live_ts, file_mtime_ms, sum_lm_ms, int(last_msg_ts or 0), tp_ver_ts)
-    prog_sig = f"agy:{steps}:{sub_steps}:{file_size}:{live_seq}:{live_steps_n}:{live_text_len}:{tp_ver_ts}"
+    klm_ms = int(kids_lm_ms or 0)
+    prog_ts = max(live_ts, file_mtime_ms, sum_lm_ms, int(last_msg_ts or 0), tp_ver_ts, klm_ms)
+    prog_sig = f"agy:{steps}:{sub_steps}:{file_size}:{live_seq}:{live_steps_n}:{live_text_len}:{tp_ver_ts}:{klm_ms}"
     return prog_ts, prog_sig
 
 
@@ -4152,6 +4415,7 @@ def _agy_single_session_meta(cid):
 
     summary = None
     kids = []
+    kids_lm_ms = 0
     for db_path in _agy_summary_dbs():
         conv = _sqlite_ro(db_path, row_factory=sqlite3.Row)
         try:
@@ -4161,11 +4425,12 @@ def _agy_single_session_meta(cid):
                 if not summary or (d.get("last_modified_time") or "") > (summary.get("last_modified_time") or ""):
                     summary = d
             for kr in conv.execute(
-                "select agent_name, step_count, status, not_fully_idle from conversation_summaries where parent_conversation_id=?",
+                "select agent_name, step_count, status, not_fully_idle, last_modified_time from conversation_summaries where parent_conversation_id=?",
                 (cid,),
             ):
                 if kr["not_fully_idle"] or "RUNNING" in (kr["status"] or ""):
                     kids.append((kr["agent_name"] or "子agent", kr["step_count"] or 0))
+                    kids_lm_ms = max(kids_lm_ms, _iso_ms(kr["last_modified_time"] or ""))
         except Exception:
             pass
         finally:
@@ -4182,7 +4447,7 @@ def _agy_single_session_meta(cid):
             seg = [s for s in ws.split("/") if s and not s.startswith("file:")]
             pname = seg[-1] if seg else pid[:8]
         lm_ts = _agy_last_msg_ts(cid)
-        prog_ts, prog_sig = _agy_progress_info(cid, summary, kids, lm_ts)
+        prog_ts, prog_sig = _agy_progress_info(cid, summary, kids, lm_ts, kids_lm_ms=kids_lm_ms)
         bridge_run = _agy_is_running(cid)
         inter_chk = None if bridge_run else _turn_interrupted_info("agy", cid, prog_ts)
         db_ext_run = (("RUNNING" in st) or bool(nfi)) and ((int(time.time() * 1000) - prog_ts) <= ACTIVE_EXEC_WINDOW_S * 1000)
@@ -4287,6 +4552,7 @@ def _collect_uncached(visible_only=True, archived_only=False):
 
     # 统计每个父会话下正在运行的子 agent（status RUNNING 或 not_fully_idle）
     active_children = {}
+    active_children_lm = {}
     for d in summaries.values():
         st = d.get("status", "")
         nfi = d.get("not_fully_idle", 0)
@@ -4295,6 +4561,9 @@ def _collect_uncached(visible_only=True, archived_only=False):
             active_children.setdefault(parent, []).append(
                 (d.get("agent_name") or "子agent", d.get("step_count", 0))
             )
+            klm = _iso_ms(d.get("last_modified_time", ""))
+            if klm > active_children_lm.get(parent, 0):
+                active_children_lm[parent] = klm
 
     with _agy_stream_lock:
         live_stream_ids = set(_agy_live_state.keys())
@@ -4316,6 +4585,7 @@ def _collect_uncached(visible_only=True, archived_only=False):
         st = d.get("status", "")
         nfi = d.get("not_fully_idle", 0)
         kids = active_children.get(cid, [])
+        kids_lm_ms = active_children_lm.get(cid, 0)
         pid = d.get("project_id", "") or ""
         # 项目名：从 workspace 路径末段取（与 collect_projects 一致）
         pname = ""
@@ -4328,7 +4598,7 @@ def _collect_uncached(visible_only=True, archived_only=False):
         is_active = (cid in active_turn_ids) or (cid in live_stream_ids) or ("RUNNING" in st) or bool(nfi) or bool(killed)
 
         stat_hit = None
-        if not is_active:
+        if not is_active and not kids_lm_ms:
             with _AGY_FULL_STAT_LOCK:
                 cand_hit = _AGY_FULL_STAT_CACHE.get(cid)
                 if cand_hit and cand_hit[0] == sum_lm and cand_hit[1] == steps and cand_hit[2] == sub_steps and (now_mono - cand_hit[6]) < 15.0:
@@ -4337,8 +4607,8 @@ def _collect_uncached(visible_only=True, archived_only=False):
         if stat_hit is not None:
             file_mtime_ms, file_size, lm_ts = stat_hit[3], stat_hit[4], stat_hit[5]
             tp_ver_ts = int(_turn_plans_ver("agy", cid)[1] or 0)
-            prog_ts = max(file_mtime_ms, _iso_ms(sum_lm), int(lm_ts or 0), tp_ver_ts)
-            prog_sig = f"agy:{steps}:{sub_steps}:{file_size}:0:0:0:{tp_ver_ts}"
+            prog_ts = max(file_mtime_ms, _iso_ms(sum_lm), int(lm_ts or 0), tp_ver_ts, int(kids_lm_ms or 0))
+            prog_sig = f"agy:{steps}:{sub_steps}:{file_size}:0:0:0:{tp_ver_ts}:{int(kids_lm_ms or 0)}"
             if (int(time.time() * 1000) - file_mtime_ms) < ACTIVE_EXEC_WINDOW_S * 1000:
                 tail_ext_run = _agy_transcript_tail_running(cid)
         else:
@@ -4348,7 +4618,7 @@ def _collect_uncached(visible_only=True, archived_only=False):
             except OSError:
                 tp_stat = None
             lm_ts = _agy_last_msg_ts(cid, tp=tp, st_obj=tp_stat)
-            prog_ts, prog_sig = _agy_progress_info(cid, d, kids, lm_ts, tp=tp, tp_stat=tp_stat)
+            prog_ts, prog_sig = _agy_progress_info(cid, d, kids, lm_ts, tp=tp, tp_stat=tp_stat, kids_lm_ms=kids_lm_ms)
             freshest_mtime = float(tp_stat.st_mtime) if tp_stat is not None else 0.0
             try:
                 full_st = os.stat(os.path.join(os.path.dirname(tp), "transcript_full.jsonl"))
@@ -6102,6 +6372,7 @@ def _codex_record_notification_step(tid, method, params):
             with _codex_stream_lock:
                 st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
                 st["thought_open"] = False
+                st["bgSummary"] = ""
                 if st.get("msg_boundary"):
                     if st["text"] and not st["text"].endswith("\n") and not delta.startswith("\n"):
                         delta = "\n\n" + delta
@@ -6163,6 +6434,7 @@ def _codex_record_notification_step(tid, method, params):
                 if updated_step:
                     with _codex_stream_lock:
                         st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+                        st["bgSummary"] = ""
                         st["steps"] = steps_copy
                         st["step_count"] = step_cnt
                         st["ts"] = now_ms
@@ -6266,6 +6538,7 @@ def _codex_record_notification_step(tid, method, params):
                 step_cnt = max(int(_codex_live_step_counts.get(tid) or 0), len(steps_copy))
             with _codex_stream_lock:
                 st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": True, "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+                st["bgSummary"] = ""
                 st["steps"] = steps_copy
                 st["step_count"] = step_cnt
                 st["thought_open"] = True
@@ -6297,6 +6570,7 @@ def _codex_record_notification_step(tid, method, params):
                 step_cnt = max(int(_codex_live_step_counts.get(tid) or 0), len(steps_copy))
             with _codex_stream_lock:
                 st = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+                st["bgSummary"] = ""
                 st["steps"] = steps_copy
                 st["step_count"] = step_cnt
                 st["thought_open"] = (tp == "reasoning")
@@ -6322,16 +6596,106 @@ def _codex_apply_mode_to_turn_params(turn_params, prefs, fallback_model=""):
             }
 
 
+def _codex_probe_background_activity(tid, since_ms=0):
+    """只读探测 Codex 父线程及其子智能体 rollout 文件写入与活跃状态，防止子代理运行期间超时误杀。"""
+    now_ms = int(time.time() * 1000)
+    since = int(since_ms or 0)
+    latest_mtime_ms = 0
+    total_bytes = 0
+    active_subagents = 0
+
+    def _norm_path(rp):
+        s = str(rp or "").strip()
+        if s.startswith("\\\\?\\"):
+            s = s[4:]
+        return s
+
+    s = None
+    child_rows = []
+    parent_rp = ""
+    try:
+        s, _ = codex_conn()
+        prow = s.execute("SELECT rollout_path, updated_at_ms, updated_at FROM threads WHERE id = ?", (tid,)).fetchone()
+        if prow:
+            parent_rp = _norm_path(prow[0])
+            um = int(prow[1] or (int(prow[2] or 0) * 1000))
+            if um > latest_mtime_ms and (not since or um >= since - 5000):
+                latest_mtime_ms = um
+        like_pat = f'%"parent_thread_id":"{tid}"%'
+        for cr in s.execute(
+            "SELECT id, rollout_path, updated_at_ms, updated_at FROM threads "
+            "WHERE attached_thread_parent_id = ? OR source LIKE ? "
+            "ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC LIMIT 16",
+            (tid, like_pat),
+        ):
+            child_rows.append((
+                str(cr[0] or ""),
+                _norm_path(cr[1]),
+                int(cr[2] or (int(cr[3] or 0) * 1000)),
+            ))
+    except Exception:
+        pass
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    for rp in ([parent_rp] if parent_rp else []):
+        try:
+            st = os.stat(rp)
+            mt_ms = int(st.st_mtime * 1000)
+            total_bytes += int(st.st_size)
+            if mt_ms > latest_mtime_ms:
+                latest_mtime_ms = mt_ms
+        except OSError:
+            pass
+
+    for _, rp, um in child_rows:
+        c_ms = int(um or 0)
+        if rp:
+            try:
+                st = os.stat(rp)
+                mt_ms = int(st.st_mtime * 1000)
+                total_bytes += int(st.st_size)
+                if mt_ms > c_ms:
+                    c_ms = mt_ms
+            except OSError:
+                pass
+        if c_ms > latest_mtime_ms and (not since or c_ms >= since - 5000):
+            latest_mtime_ms = c_ms
+        if c_ms > 0 and (now_ms - c_ms) <= 180000 and (not since or c_ms >= since - 5000):
+            active_subagents += 1
+
+    sig = f"{latest_mtime_ms}:{total_bytes}:{active_subagents}"
+    summary = f"{active_subagents} 个子代理运行中" if active_subagents > 0 else ""
+    return {
+        "latest_mtime_ms": int(latest_mtime_ms or 0),
+        "signature": sig,
+        "active_subagents": int(active_subagents),
+        "active_tasks": 0,
+        "summary": summary,
+    }
+
+
 def _codex_drive_turn(tid, state):
     proc = state["proc"]
     stdin_lock = state["stdin_lock"]
     msg_q = state["msg_q"]
     turn_started_ms = int(time.time() * 1000)
     last_activity_ts = time.monotonic()
+    last_bg_probe_ts = 0.0
+    last_bg_mtime_ms = turn_started_ms
+    last_bg_sig = ""
+    last_hb_emit_ts = 0.0
+    raw_idle = str(os.environ.get("CODEX_IDLE_TIMEOUT_S", "") or "").strip()
     try:
-        idle_limit = max(60.0, float(os.environ.get("CODEX_IDLE_TIMEOUT_S", "600") or 600))
+        idle_limit = max(2.0, float(raw_idle)) if raw_idle else 1800.0
     except Exception:
-        idle_limit = 600.0
+        idle_limit = 1800.0
+    bg_silent_trigger = min(20.0, max(0.35, idle_limit * 0.25))
+    bg_probe_interval = min(15.0, max(0.35, idle_limit * 0.2))
     turn_completed_clean = False
     interrupted_recorded = False
     turn_error_msg = ""
@@ -6362,7 +6726,49 @@ def _codex_drive_turn(tid, state):
             except queue.Empty:
                 if proc.poll() is not None and msg_q.empty():
                     break
-                if (time.monotonic() - last_activity_ts) >= idle_limit and proc.poll() is None:
+                now_mono = time.monotonic()
+                if proc.poll() is None and (now_mono - last_activity_ts) >= bg_silent_trigger and (now_mono - last_bg_probe_ts) >= bg_probe_interval:
+                    last_bg_probe_ts = now_mono
+                    bg = _codex_probe_background_activity(tid, since_ms=turn_started_ms)
+                    now_ms = int(time.time() * 1000)
+                    bg_mtime = int(bg.get("latest_mtime_ms") or 0)
+                    bg_sig = str(bg.get("signature") or "")
+                    bg_alive = bool(bg.get("active_subagents", 0) > 0)
+                    progressed = bool(
+                        (bg_mtime > last_bg_mtime_ms)
+                        or (bg_sig and bg_sig != last_bg_sig and bg_mtime >= turn_started_ms - 5000)
+                    )
+                    if progressed or (bg_alive and bg_mtime >= turn_started_ms - 600000 and (now_ms - bg_mtime) < max(idle_limit, 300.0) * 1000):
+                        if bg_mtime > last_bg_mtime_ms:
+                            last_bg_mtime_ms = bg_mtime
+                        if bg_sig:
+                            last_bg_sig = bg_sig
+                        last_activity_ts = now_mono
+                        with _codex_stream_lock:
+                            st_hb = _codex_live_state.setdefault(tid, {"text": "", "steps": [], "step_count": 0, "thought_open": False, "planSteps": [], "planText": "", "planReview": None, "ts": now_ms, "seq": 0})
+                            st_hb["ts"] = now_ms
+                            if bg.get("summary"):
+                                st_hb["bgSummary"] = str(bg["summary"])
+                        _wal.update("codex", tid)
+                        if progressed or (now_mono - last_hb_emit_ts) >= 30.0:
+                            last_hb_emit_ts = now_mono
+                            _codex_stream_emit(tid, {
+                                "type": "heartbeat",
+                                "ts": now_ms,
+                                "activeSubagents": int(bg.get("active_subagents") or 0),
+                                "activeTasks": 0,
+                                "summary": str(bg.get("summary") or ""),
+                            })
+                if (now_mono - last_activity_ts) >= idle_limit and proc.poll() is None:
+                    bg_fin = _codex_probe_background_activity(tid, since_ms=turn_started_ms)
+                    now_ms = int(time.time() * 1000)
+                    bf_mtime = int(bg_fin.get("latest_mtime_ms") or 0)
+                    bf_alive = bool(bg_fin.get("active_subagents", 0) > 0)
+                    if (bf_mtime > last_bg_mtime_ms) or (bf_alive and bf_mtime >= turn_started_ms - 600000 and (now_ms - bf_mtime) < max(idle_limit, 300.0) * 1000):
+                        last_bg_mtime_ms = max(last_bg_mtime_ms, bf_mtime)
+                        last_bg_sig = str(bg_fin.get("signature") or last_bg_sig)
+                        last_activity_ts = now_mono
+                        continue
                     turn_error_msg = "Codex 长时间无响应，已自动中止以便恢复"
                     _codex_stream_emit(tid, {
                         "type": "error",
@@ -6552,6 +6958,10 @@ def _codex_drive_turn(tid, state):
                 turn_error_msg = ""
                 turn_started_ms = int(time.time() * 1000)
                 last_activity_ts = time.monotonic()
+                last_bg_probe_ts = 0.0
+                last_bg_mtime_ms = turn_started_ms
+                last_bg_sig = ""
+                last_hb_emit_ts = 0.0
                 with _codex_turns_lock:
                     _codex_live_steps[tid] = []
                     _codex_live_step_counts[tid] = 0
@@ -9452,6 +9862,7 @@ class Handler(BaseHTTPRequestHandler):
                     "steps": snap_steps_out,
                     "stepCount": snap_step_cnt,
                     "stepsFromTurnStart": True,
+                    "bgSummary": (snap or {}).get("bgSummary", ""),
                     "planSteps": snap_plan,
                     "planReview": (snap or {}).get("planReview"),
                     "attachments": list((snap or {}).get("attachments") or []),

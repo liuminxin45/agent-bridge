@@ -2574,10 +2574,11 @@
     const arr = Array.isArray(steps) ? steps : [];
     const effCount = Math.max(Number(o.stepCount || 0), arr.length);
     const isLive = Boolean(o.live);
+    const overrideSum = cleanStepSummaryText(o.latestOverride || '');
     if (effCount <= 0) {
       if (!isLive) return '';
       return UI.stepsDisclosure({
-        summary: String(o.placeholderText || (o.streamingText ? '正在输出…' : '正在思考…')),
+        summary: String(overrideSum || o.placeholderText || (o.streamingText ? '正在输出…' : '正在思考…')),
         rowsHtml: '',
         live: true,
         collapsible: false,
@@ -2588,7 +2589,7 @@
     let latestText = '';
     if (liveKey || isLive) {
       const last = arr[arr.length - 1] || {};
-      latestText = cleanStepSummaryText(last.summary) || String(last.name || '').trim() || (o.streamingText ? '正在输出回复…' : '');
+      latestText = overrideSum || cleanStepSummaryText(last.summary) || String(last.name || '').trim() || (o.streamingText ? '正在输出回复…' : '');
     }
     const isOpen = liveKey ? (liveStepsOpenByKey.get(liveKey) === true) : false;
     const clickExpr = liveKey ? `toggleStepsWrap(this,'${esc(liveKey)}')` : `toggleStepsWrap(this,'')`;
@@ -2610,13 +2611,14 @@
     const effCount = Math.max(Number(o.stepCount || 0), arr.length);
     const isLive = Boolean(o.live);
     const liveKey = o.liveKey ? String(o.liveKey) : '';
+    const overrideSum = cleanStepSummaryText(o.latestOverride || '');
 
     if (effCount <= 0) {
       if (!isLive) {
         if (slotEl.firstChild) slotEl.innerHTML = '';
         return;
       }
-      const phLabel = String(o.placeholderText || (o.streamingText ? '正在输出…' : '正在思考…'));
+      const phLabel = String(overrideSum || o.placeholderText || (o.streamingText ? '正在输出…' : '正在思考…'));
       const phWrap = slotEl.querySelector(':scope > .steps-wrap.is-placeholder');
       if (phWrap) {
         phWrap.classList.toggle('is-live', true);
@@ -2628,7 +2630,7 @@
       return;
     }
 
-    const sig = `${effCount}|${isLive ? 1 : 0}|${o.streamingText ? 1 : 0}|` +
+    const sig = `${effCount}|${isLive ? 1 : 0}|${o.streamingText ? 1 : 0}|${overrideSum}|` +
       arr.map((s) => `${s.id || ''}|${s.kind || ''}|${s.name || ''}|${String(s.summary || '').slice(0, 60)}`).join('\n');
     let wrap = slotEl.querySelector(':scope > .steps-wrap');
     if (!wrap || wrap.classList.contains('is-placeholder')) {
@@ -2645,7 +2647,7 @@
     if (sumSpan && sumSpan.textContent !== nextSummary) sumSpan.textContent = nextSummary;
     const last = arr[arr.length - 1] || {};
     const latestText = (liveKey || isLive)
-      ? (cleanStepSummaryText(last.summary) || String(last.name || '').trim() || (o.streamingText ? '正在输出回复…' : ''))
+      ? (overrideSum || cleanStepSummaryText(last.summary) || String(last.name || '').trim() || (o.streamingText ? '正在输出回复…' : ''))
       : '';
     const toggleBtn = wrap.querySelector('.steps-toggle');
     let latestEl = wrap.querySelector('.steps-latest');
@@ -4011,7 +4013,7 @@
   let sseThoughtClosed = false;
   const sseRenderedIids = new Set();
   const sseRenderedPlanFps = new Set();
-  let sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: '' };
+  let sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: '', bgSummary: '' };
 
   function resetSseBackoff() {
     sseFails = 0;
@@ -4041,7 +4043,7 @@
     sseThoughtClosed = false;
     sseRenderedIids.clear();
     sseRenderedPlanFps.clear();
-    sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: '' };
+    sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: '', bgSummary: '' };
     const host = document.getElementById('sseStreamHost');
     if (host) host.innerHTML = '';
     if (!opt.silent && cur) renderInteractiveHost();
@@ -4164,6 +4166,7 @@
         live: liveActive,
         stepCount: effStepCount,
         streamingText: Boolean(remText),
+        latestOverride: sseState.bgSummary || '',
       });
       if (stepsSlot.firstChild) sseRenderedSteps = true;
     } else if (stepsSlot.firstChild) {
@@ -4290,6 +4293,7 @@
           sseState.steps = Array.isArray(d.steps) ? d.steps : [];
           sseState.stepCount = Math.max(Number(d.stepCount || 0), sseState.steps.length);
           sseState.stepsFromTurnStart = Boolean(d.stepsFromTurnStart !== undefined ? d.stepsFromTurnStart : (d.source !== 'desktop'));
+          sseState.bgSummary = String(d.bgSummary || '').trim();
           sseThoughtClosed = false;
           if (sseState.text || sseState.steps.length || d.source === 'bridge') curLastActivityTs = Date.now();
           const snapDeduped = dedupeSseAgainstMessages();
@@ -4351,7 +4355,7 @@
           if (sseStreamRafId) { cancelAnimationFrame(sseStreamRafId); sseStreamRafId = 0; }
           sseHandOffPending = false;
           if (sseHandOffTimer) { clearTimeout(sseHandOffTimer); sseHandOffTimer = null; }
-          sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: sseState.source || curLiveSource || 'bridge' };
+          sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: sseState.source || curLiveSource || 'bridge', bgSummary: '' };
           sseStreamRenderedLen = 0;
           sseStreamLastMdTs = 0;
           sseRenderedPlanSteps = false;
@@ -4391,11 +4395,13 @@
         } else if (d.type === 'delta') {
           sseHasReceivedEvent = true;
           sseThoughtClosed = true;
+          sseState.bgSummary = '';
           curLastActivityTs = Date.now();
           sseState.text += d.text || '';
           scheduleSseRender();
         } else if (d.type === 'step' && d.step) {
           sseHasReceivedEvent = true;
+          sseState.bgSummary = '';
           curLastActivityTs = Date.now();
           const stArr = sseState.steps;
           const idx = d.step.id ? stArr.findIndex((x) => x.id === d.step.id) : -1;
@@ -4414,6 +4420,7 @@
           renderSseStream();
         } else if (d.type === 'plan_steps' && Array.isArray(d.planSteps)) {
           sseHasReceivedEvent = true;
+          sseState.bgSummary = '';
           curLastActivityTs = Date.now();
           sseState.planSteps = d.planSteps;
           sseState.planExplanation = d.explanation || '';
@@ -4426,9 +4433,18 @@
           else renderSseStream();
         } else if (d.type === 'plan_delta' || d.type === 'plan_review') {
           sseHasReceivedEvent = true;
+          sseState.bgSummary = '';
           curLastActivityTs = Date.now();
           if (d.planReview) sseState.planReview = d.planReview;
           renderSseStream();
+        } else if (d.type === 'heartbeat') {
+          sseHasReceivedEvent = true;
+          const hadBg = sseState.bgSummary;
+          const nextBg = String(d.summary || '').trim();
+          const wasShimmer = isLiveExecutionActive();
+          curLastActivityTs = Math.max(curLastActivityTs || 0, Number(d.ts || 0), Date.now());
+          sseState.bgSummary = nextBg;
+          if (nextBg !== hadBg || !wasShimmer) renderSseStream();
         } else if (d.type === 'interaction' && d.interaction) {
           sseHasReceivedEvent = true;
           sseState.interactions = sseState.interactions.filter((x) => x.interactionId !== d.interaction.interactionId);
@@ -4439,6 +4455,7 @@
           sseState.interactions = sseState.interactions.filter((x) => x.interactionId !== d.interactionId);
           renderSseStream();
         } else if (d.type === 'done' || d.type === 'error' || d.type === 'idle') {
+          sseState.bgSummary = '';
           liveStepsOpenByKey.delete(`${curNode}|${curTab}|${targetId}`);
           if (sseSource) { try { sseSource.close(); } catch (e) {} sseSource = null; }
           if (sseStreamRafId) { cancelAnimationFrame(sseStreamRafId); sseStreamRafId = 0; }
