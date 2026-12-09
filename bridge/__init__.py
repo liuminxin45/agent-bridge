@@ -25,6 +25,8 @@ from .updater import (
 
 from .quota import compute_quota_pace_percent, fetch_agy_quota, fetch_codex_quota
 from .turn_queue import TurnQueueManager, get_turn_queue
+from .diag_log import DiagLogger, init_diag_logger, get_diag_logger, diag_log
+from .net_monitor import NetworkMonitor, probe_tailscale_status, probe_host_network
 
 __all__ = [
     "BridgeError",
@@ -59,4 +61,11 @@ __all__ = [
     "fetch_codex_quota",
     "TurnQueueManager",
     "get_turn_queue",
+    "DiagLogger",
+    "init_diag_logger",
+    "get_diag_logger",
+    "diag_log",
+    "NetworkMonitor",
+    "probe_tailscale_status",
+    "probe_host_network",
 ]

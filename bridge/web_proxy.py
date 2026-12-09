@@ -30,6 +30,7 @@ from urllib.parse import unquote, urljoin, urlparse, urlsplit
 import uuid
 import zlib
 
+from .diag_log import diag_log
 from .wal import atomic_json_save, safe_json_load
 
 _MOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -2106,6 +2107,20 @@ def _build_upstream_req_headers(handler, cur_scheme, cur_netloc, prefix, cur_bas
 
 
 def _send_json_err(handler, status, msg):
+    try:
+        st_int = int(status)
+    except Exception:
+        st_int = 500
+    if st_int >= 500:
+        msg_str = str(msg or "")
+        diag_log(
+            "WARN", "proxy", "proxy.upstream_error",
+            status=st_int,
+            path=str(getattr(handler, "path", "") or "")[:160],
+            err=msg_str[:300],
+            dedupe_key=f"proxy5xx:{msg_str[:80]}",
+            cooldown_s=30.0,
+        )
     body = json.dumps({"ok": False, "error": msg}, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")

@@ -19,6 +19,13 @@ import subprocess
 import sys
 import time
 
+try:
+    from bridge.diag_log import init_diag_logger, diag_log
+except Exception:
+    init_diag_logger = None
+    def diag_log(*_a, **_kw):
+        return False
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESTART_EXIT_CODE = 42
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -59,6 +66,11 @@ _PRESERVE_NAMES = {
 def _log(log_path, msg):
     try:
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        try:
+            if os.path.exists(log_path) and os.path.getsize(log_path) > 1_000_000:
+                os.replace(log_path, log_path + ".1")
+        except OSError:
+            pass
         ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(f"[{ts}] {msg}\n")
@@ -146,6 +158,11 @@ def main():
         _wait_pid_exit(args.wait_pid, timeout_s=10.0)
 
     log_path = os.path.join(HERE, "data", "supervisor.log")
+    if init_diag_logger is not None:
+        try:
+            init_diag_logger(HERE)
+        except Exception:
+            pass
     pid_path = os.path.join(HERE, "data", f"supervisor_{args.port}.pid")
     bridge_py = os.path.join(HERE, "agy_bridge.py")
     self_path = os.path.abspath(__file__)
@@ -175,6 +192,7 @@ def main():
 
     _write_pid(pid_path)
     _log(log_path, f"supervisor started pid={os.getpid()} dir={HERE} host={args.host} port={args.port}")
+    diag_log("INFO", "lifecycle", "supervisor.start", host=args.host, port=args.port, dir=HERE)
 
     rapid_failures = 0
     try:
@@ -193,11 +211,13 @@ def main():
                 )
             except Exception as e:
                 _log(log_path, f"failed to spawn agy_bridge.py: {e}")
+                diag_log("ERROR", "lifecycle", "supervisor.spawn_failed", err=str(e))
                 time.sleep(3.0)
                 continue
 
             child_ref["proc"] = proc
             _log(log_path, f"spawned bridge child pid={proc.pid}")
+            diag_log("INFO", "lifecycle", "supervisor.spawn", child_pid=proc.pid, port=args.port)
 
             rc = proc.wait()
             child_ref["proc"] = None
@@ -205,6 +225,7 @@ def main():
 
             if stop_requested["flag"]:
                 _log(log_path, f"stop requested; bridge exited rc={rc}")
+                diag_log("INFO", "lifecycle", "supervisor.stop", rc=rc, uptime_s=round(uptime, 1))
                 break
 
             if rc == RESTART_EXIT_CODE:
@@ -214,6 +235,7 @@ def main():
                     try:
                         py_compile.compile(self_path, doraise=True)
                         _log(log_path, "bridge_supervisor.py updated; handing off to new supervisor")
+                        diag_log("WARN", "lifecycle", "supervisor.self_handoff", uptime_s=round(uptime, 1))
                         subprocess.Popen(
                             [sys.executable, self_path, "--port", str(args.port), "--host", args.host, "--wait-pid", str(os.getpid())],
                             cwd=HERE,
@@ -222,23 +244,28 @@ def main():
                         break
                     except Exception as e:
                         _log(log_path, f"new bridge_supervisor.py compile failed ({e}); continuing with current supervisor")
+                        diag_log("ERROR", "lifecycle", "supervisor.self_compile_failed", err=str(e))
                 _log(log_path, f"graceful restart requested (rc={rc}, uptime={uptime:.1f}s); respawning")
+                diag_log("INFO", "lifecycle", "supervisor.graceful_restart", rc=rc, uptime_s=round(uptime, 1))
                 time.sleep(0.25)
                 continue
 
             if rc == 0:
                 _log(log_path, f"bridge exited cleanly (rc=0, uptime={uptime:.1f}s); supervisor stopping")
+                diag_log("INFO", "lifecycle", "supervisor.exit_clean", rc=0, uptime_s=round(uptime, 1))
                 break
 
             if uptime < 10.0:
                 rapid_failures += 1
                 if _port_in_use(args.host, args.port):
                     _log(log_path, f"bridge exited rc={rc} because port {args.port} is already in use; exiting")
+                    diag_log("ERROR", "lifecycle", "supervisor.port_in_use", rc=rc, port=args.port)
                     break
             else:
                 rapid_failures = 0
             delay = min(15.0, 2.0 * max(1, rapid_failures))
             _log(log_path, f"bridge exited unexpectedly rc={rc} uptime={uptime:.1f}s; respawning in {delay:.1f}s")
+            diag_log("ERROR", "lifecycle", "supervisor.child_crashed", rc=rc, uptime_s=round(uptime, 1), delay_s=delay, rapid_failures=rapid_failures)
             time.sleep(delay)
     finally:
         _remove_pid(pid_path)

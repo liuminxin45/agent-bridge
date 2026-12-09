@@ -17,6 +17,7 @@ import urllib.request
 from urllib.parse import urlparse
 import zipfile
 
+from .diag_log import diag_log
 from .wal import atomic_json_save, safe_json_load
 
 DEFAULT_CODE_FILES = [
@@ -709,6 +710,7 @@ class UpdateManager:
                 except OSError:
                     pass
                 self._audit("bridge_update_succeeded", from_version=from_ver, to_version=to_ver)
+                diag_log("INFO", "lifecycle", "update.succeeded", from_ver=from_ver, to_ver=to_ver)
                 self._emit_event(
                     "bridge.update.succeeded",
                     subject="bridge:local",
@@ -962,6 +964,7 @@ class UpdateManager:
                 self._recompute_next_check_unlocked()
                 self._save_state_unlocked()
             self._emit_event("bridge.update.failed", subject="bridge:local", stage="check", error=err_msg)
+            diag_log("WARN", "lifecycle", "update.check_failed", err=err_msg, dedupe_key="upd_chk", cooldown_s=300.0)
             return {**self.get_status(), "ok": False, "error": err_msg}
 
         now_ms = int(time.time() * 1000)
@@ -988,6 +991,7 @@ class UpdateManager:
 
         if has_upd:
             self._audit("bridge_update_available", current=cur_ver, latest=rel["version"], tag=rel["tag"])
+            diag_log("INFO", "lifecycle", "update.available", current=cur_ver, latest=rel["version"], tag=rel["tag"])
             self._emit_event(
                 "bridge.update.available",
                 subject="bridge:local",
@@ -1227,6 +1231,7 @@ class UpdateManager:
                     self._state["idleSinceMs"] = 0
                     self._save_state_unlocked()
                 self._emit_event("bridge.update.failed", subject="bridge:local", stage=action, error=err_msg)
+                diag_log("ERROR", "lifecycle", "update.failed", stage=action, err=err_msg)
 
         th = threading.Thread(target=_worker, daemon=True)
         with self._lock:
@@ -1264,6 +1269,7 @@ class UpdateManager:
             zip_path, sha256_hex, tag = self.download_release_bundle(rel)
             dl_dir = os.path.dirname(zip_path)
             stage_dir, code_root, target_ver = self._stage_zip_path(zip_path, tag, expected_sha256=sha256_hex)
+            diag_log("INFO", "lifecycle", "update.apply_start", target=str(target_ver or rel["version"]), tag=tag, auto=bool(auto), force=bool(force_restart))
             initially_idle = not self._get_active_turns(include_workbuddy=bool(cfg.get("includeWorkbuddyIdleCheck", True)))
             grace = 0.2 if force_restart else (2.0 if (not auto and initially_idle) else float(cfg.get("idleGraceS", 15)))
             self._begin_idle_swap(
@@ -1288,6 +1294,7 @@ class UpdateManager:
                 self._state["lastError"] = err_msg
                 self._save_state_unlocked()
             self._emit_event("bridge.update.failed", subject="bridge:local", stage="apply", error=err_msg)
+            diag_log("ERROR", "lifecycle", "update.failed", stage="apply", err=err_msg)
             raise
 
     def apply_bundle_bytes(self, zip_bytes, expected_sha256="", tag="peer-push", force_git_dir=False, force_restart=False):

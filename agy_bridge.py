@@ -60,21 +60,25 @@ from urllib.parse import urlparse, parse_qs, unquote, urlencode, quote
 
 from bridge import (
     BridgeError,
+    NetworkMonitor,
     StreamWAL,
     apply_delta_transcript,
     atomic_json_save,
     classify_exception,
     compute_ver,
+    diag_log,
     dispatch_web_proxy,
     err_response,
     fetch_agy_quota,
     fetch_codex_quota,
+    get_diag_logger,
     get_event_bus,
     get_interaction_manager,
     get_sse_buffer,
     get_turn_queue,
     get_update_manager,
     get_web_mount_store,
+    init_diag_logger,
     pool_request,
     probe_mount_url,
     safe_json_load,
@@ -94,6 +98,23 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, "data")
 AUDIT_LOG_PATH = os.path.join(DATA_DIR, "audit.jsonl")
 _audit_lock = threading.RLock()
+init_diag_logger(HERE)
+_net_monitor_lock = threading.Lock()
+_net_monitor = None
+
+
+def _diag():
+    return get_diag_logger(HERE)
+
+
+def _get_net_monitor():
+    global _net_monitor
+    with _net_monitor_lock:
+        if _net_monitor is None:
+            _net_monitor = NetworkMonitor(_diag(), load_nodes_fn=load_nodes)
+        return _net_monitor
+
+
 _wal = StreamWAL(os.path.join(DATA_DIR, "live_wal"), flush_interval_s=1.0)
 _TURN_PLANS_LOCK = threading.RLock()
 _TURN_PLANS_PATH = os.path.join(DATA_DIR, "turn_plans.json")
@@ -1536,12 +1557,29 @@ def _turn_mark_interrupted(agent, sid, reason, wal_rec=None, started_ms=0, user_
         _ix_mgr().expire_session(agent, sid)
     except Exception:
         pass
+    q_paused = False
+    q_cnt = 0
     try:
-        if _turn_q().list_items(agent, sid) and not _turn_q().is_paused(agent, sid):
+        q_items = _turn_q().list_items(agent, sid)
+        q_cnt = len(q_items)
+        if q_items and not _turn_q().is_paused(agent, sid):
             _turn_q().set_paused(agent, sid, True)
             _emit_queue_state(agent, sid, "queue_updated")
+        q_paused = bool(_turn_q().is_paused(agent, sid)) if q_cnt else False
     except Exception:
         pass
+    _diag().log(
+        "INFO" if user_stopped else "WARN",
+        "turn",
+        "turn.interrupted",
+        agent=agent,
+        sid=sid,
+        user_stopped=bool(user_stopped),
+        reason=entry["reason"],
+        queued_count=q_cnt,
+        queue_paused=q_paused,
+        has_partial=bool(entry.get("partialText") or entry.get("partialSteps")),
+    )
     _emit_bus_event(
         "session.turn.interrupted",
         subject=f"{agent}:{sid}",
@@ -1640,6 +1678,7 @@ def _turn_recover_interrupted_on_startup():
             audit("bridge_recovered_interrupted", count=len(recovered), ids=[r["id"] for r in recovered])
         except Exception:
             pass
+        _diag().warn("lifecycle", "bridge.recovered_interrupted", count=len(recovered), ids=[f"{r['agent']}:{r['id'][:12]}" for r in recovered])
         for r in recovered:
             try:
                 if _turn_q().list_items(r["agent"], r["id"]) and not _turn_q().is_paused(r["agent"], r["id"]):
@@ -1723,6 +1762,14 @@ def _reap_stale_turns_loop():
                     audit("stale_turn_reaped", agent=agent, id=sid)
                 except Exception:
                     pass
+                _diag().warn(
+                    "turn",
+                    "turn.reaped",
+                    agent=agent,
+                    sid=sid,
+                    cancel_sent=bool(state.get("cancel_sent")),
+                    steer_cancel=bool(state.get("steer_cancel")),
+                )
         except Exception:
             pass
 
@@ -1740,6 +1787,7 @@ def session_recover(agent, sid, action, prompt=""):
     if act == "dismiss":
         _turn_clear_interrupted(agent, sid)
         _wal.clear(agent, sid)
+        _diag().info("turn", "turn.recover", agent=agent, sid=sid, action="dismiss", ok=True)
         return {
             "ok": True,
             "id": sid,
@@ -1756,6 +1804,7 @@ def session_recover(agent, sid, action, prompt=""):
             _emit_queue_state(agent, sid, "queue_updated")
             if not ((agent == "agy" and _agy_is_running(sid)) or (agent == "codex" and _codex_is_running(sid))):
                 _ensure_external_queue_watcher(agent, sid)
+            _diag().info("turn", "turn.recover", agent=agent, sid=sid, action="resume_queue", ok=True, already_running=True, dispatched=False)
             return {
                 "ok": True,
                 "id": sid,
@@ -1768,6 +1817,7 @@ def session_recover(agent, sid, action, prompt=""):
         nxt, _ = _turn_q().pop_next(agent, sid)
         if not nxt:
             _emit_queue_state(agent, sid, "queue_updated")
+            _diag().info("turn", "turn.recover", agent=agent, sid=sid, action="resume_queue", ok=True, dispatched=False, empty=True)
             return {
                 "ok": True,
                 "id": sid,
@@ -1782,12 +1832,14 @@ def session_recover(agent, sid, action, prompt=""):
         _emit_queue_state(agent, sid, "queue_updated")
         try:
             res = _dispatch_queued_item(agent, sid, nxt, steer=False)
-        except Exception:
+        except Exception as rec_err:
             _turn_q().restore_front(agent, sid, nxt)
             _turn_q().set_paused(agent, sid, True)
             _emit_queue_state(agent, sid, "queue_updated")
+            _diag().warn("turn", "turn.recover", agent=agent, sid=sid, action="resume_queue", ok=False, err=str(rec_err))
             raise
         _emit_queue_state(agent, sid, "queued_dispatched", item=pub_nxt)
+        _diag().info("turn", "turn.recover", agent=agent, sid=sid, action="resume_queue", ok=True, dispatched=True, item_id=pub_nxt.get("id"))
         return {
             "ok": True,
             "id": res.get("id", sid),
@@ -1804,6 +1856,7 @@ def session_recover(agent, sid, action, prompt=""):
     retry_atts = []
     if not send_text and _is_agent_busy(agent, sid):
         _turn_clear_interrupted(agent, sid)
+        _diag().info("turn", "turn.recover", agent=agent, sid=sid, action=act, ok=True, already_running=True)
         return {
             "ok": True,
             "id": sid,
@@ -1858,6 +1911,16 @@ def session_recover(agent, sid, action, prompt=""):
     ok = bool(res.get("ok", True))
     if ok:
         _turn_clear_interrupted(agent, sid)
+    _diag().log(
+        "INFO" if ok else "WARN",
+        "turn",
+        "turn.recover",
+        agent=agent,
+        sid=sid,
+        action=act,
+        ok=ok,
+        err=res.get("error", ""),
+    )
     return {
         "ok": ok,
         "id": res.get("id", sid),
@@ -1909,6 +1972,8 @@ def _bridge_admin_status():
         rs = dict(_restart_state)
     rs["waiting_turns"] = turns
     upd = _updater()
+    dl = _diag()
+    net_snap = _get_net_monitor().snapshot()
     return {
         "ok": True,
         "pid": os.getpid(),
@@ -1922,6 +1987,12 @@ def _bridge_admin_status():
         "active_count": len(turns),
         "restart": rs,
         "update": upd.get_brief_status(),
+        "network": net_snap,
+        "logs": {
+            "dir": dl.log_dir,
+            "retentionDays": dl.retention_days,
+            "fileCount": len(dl.list_files()),
+        },
     }
 
 
@@ -1976,6 +2047,14 @@ def _drain_and_restart_worker():
                   supervised=(os.environ.get("AGY_BRIDGE_SUPERVISED") == "1"))
         except Exception:
             pass
+        _diag().info(
+            "lifecycle",
+            "bridge.restarting",
+            reason=reason,
+            force=force,
+            active_count=len(turns),
+            supervised=(os.environ.get("AGY_BRIDGE_SUPERVISED") == "1"),
+        )
 
         srv = _bridge_server_ref.get("srv")
         if srv is not None:
@@ -2005,6 +2084,14 @@ def _schedule_bridge_restart(reason="deploy", force=False, grace_s=2.0, **_ignor
         audit("bridge_restart_scheduled", reason=reason, force=bool(force), active_count=len(turns))
     except Exception:
         pass
+    _diag().info(
+        "lifecycle",
+        "bridge.restart_scheduled",
+        reason=reason,
+        force=bool(force),
+        active_count=len(turns),
+        already_pending=already,
+    )
     _emit_bus_event("bridge.restart_scheduled", subject="bridge:local", reason=str(reason or "deploy"),
                     force=bool(force), activeCount=len(turns))
     if start_thread:
@@ -2183,6 +2270,7 @@ def _put_sse_queue_ring(q, ev_with_id):
             q.put_nowait(ev_with_id)
         except Exception:
             pass
+        diag_log("WARN", "sse", "sse.queue_overflow", dedupe_key="sse_q_ovf", cooldown_s=60.0)
     except Exception:
         pass
 
@@ -2932,6 +3020,7 @@ def _agy_acp_apply_prefs(call_fn, cid, prefs, next_id, session_info=None):
 
 def _agy_acp_open_session(agy_exe, app_data_dir, cid, cwd, timeout=25, mode="", prefs=None, create_new=False):
     """启动 agy acp 并完成 initialize + session/resume（或 session/new）。"""
+    open_t0 = time.monotonic()
     proc = subprocess.Popen(
         _agy_acp_cmd(agy_exe, app_data_dir, mode=mode),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -3026,7 +3115,17 @@ def _agy_acp_open_session(agy_exe, app_data_dir, cid, cwd, timeout=25, mode="", 
         if prefs and cid:
             next_id, session_info = _agy_acp_apply_prefs(_call, cid, prefs, next_id, session_info)
         return proc, stdin_lock, msg_q, stderr_lines, next_id, session_info
-    except Exception:
+    except Exception as e:
+        diag_log(
+            "ERROR",
+            "turn",
+            "acp.open_failed",
+            sid=cid,
+            create_new=bool(create_new),
+            ms=int((time.monotonic() - open_t0) * 1000),
+            err=str(e),
+            stderr_tail=" | ".join(list(stderr_lines)[-6:]),
+        )
         _agy_acp_close_proc(proc, stdin_lock)
         raise
 
@@ -3305,6 +3404,16 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
             audit("agy_acp_auto_resume", id=cid, attempt=auto_resume_count, respawn=bool(need_respawn), reason=str(err_detail)[:200])
         except Exception:
             pass
+        diag_log(
+            "WARN",
+            "turn",
+            "turn.auto_resume",
+            agent="agy",
+            sid=cid,
+            attempt=auto_resume_count,
+            respawn=bool(need_respawn),
+            reason=str(err_detail)[:240],
+        )
         wait_end = time.monotonic() + (1.2 * auto_resume_count)
         while time.monotonic() < wait_end:
             if state.get("cancel_sent") or _restart_state.get("restarting"):
@@ -3435,6 +3544,7 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
             cur_res = {}
         pub_nxt = _turn_q().to_public(nxt)
         _emit_queue_state("agy", cid, "queue_updated")
+        diag_log("INFO", "turn", "turn.handoff", agent="agy", sid=cid, steered=bool(steered), item_id=pub_nxt.get("id"))
         _agy_stream_emit(cid, {"type": "turn_handoff", "steered": bool(steered), "item": pub_nxt, **_queue_state_dict("agy", cid)})
         turn_started_ms = int(time.time() * 1000)
         leg_started_ms = turn_started_ms
@@ -3516,10 +3626,12 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
                         state["steer_ts"] = now_mono
                         s_ts = now_mono
                     if (now_mono - float(s_ts)) >= steer_cancel_timeout:
+                        el_s = round(now_mono - float(s_ts), 2)
                         try:
-                            audit("agy_steer_cancel_timeout", id=cid, elapsed_s=round(now_mono - float(s_ts), 2))
+                            audit("agy_steer_cancel_timeout", id=cid, elapsed_s=el_s)
                         except Exception:
                             pass
+                        diag_log("WARN", "turn", "turn.steer_timeout", agent="agy", sid=cid, elapsed_s=el_s)
                         _agy_acp_close_proc(proc, stdin_lock)
                         nxt_steer = _pop_steer_item()
                         if nxt_steer and _handoff_to_queued_item(nxt_steer, steered=True):
@@ -3810,6 +3922,19 @@ def _agy_drive_acp_turn(cid, state, cur_prompt_id, cur_done_ev, cur_res, accepte
             audit("agy_acp_done", id=cid, ok=bool(cur_res.get("ok")), app_data_dir=state["app_data_dir"])
         except Exception:
             pass
+        done_ok = bool(cur_res.get("ok"))
+        done_int = bool(cur_res.get("interrupted") or state.get("cancel_sent"))
+        diag_log(
+            "INFO" if (done_ok and not done_int) or state.get("cancel_by_user") else "WARN",
+            "turn",
+            "turn.done",
+            agent="agy",
+            sid=cid,
+            ok=done_ok,
+            interrupted=done_int,
+            duration_ms=max(0, int(time.time() * 1000) - int(turn_started_ms or 0)),
+            err=str(cur_res.get("error") or ""),
+        )
 
 
 def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=False, mid="", raw_text=None, contexts=None):
@@ -4054,6 +4179,7 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
 
     if queued_pub_item is not None:
         if steer_interrupted:
+            diag_log("INFO", "turn", "turn.steer", agent="agy", sid=cid, item_id=queued_pub_item.get("id"))
             q_snap_emit = _emit_queue_state("agy", cid, "steered", item=queued_pub_item)
         else:
             q_snap_emit = _emit_queue_state("agy", cid, "queue_updated")
@@ -4087,7 +4213,19 @@ def agy_send(cid, content, wait=False, timeout=300, attachments=None, interrupt=
 
     accepted_ev.wait(2.5)
     if first_done_ev.is_set() and not first_res.get("ok", True):
-        return {"ok": False, "error": first_res.get("error", "发送失败"), **extra}
+        err_s = first_res.get("error", "发送失败")
+        diag_log("WARN", "turn", "turn.start_failed", agent="agy", sid=cid, new=bool(replaced_id), err=err_s)
+        return {"ok": False, "error": err_s, **extra}
+    diag_log(
+        "INFO",
+        "turn",
+        "turn.start",
+        agent="agy",
+        sid=cid,
+        mode=str((state or {}).get("mode") or ""),
+        new=bool(replaced_id),
+        atts=len(att_metas),
+    )
     return {"ok": True, "transport": "agy-acp", "app_data_dir": app_dir, "accepted": True, **extra}
 
 
@@ -4138,6 +4276,7 @@ def agy_stop(cid):
                 _agy_acp_close_proc(state["proc"], state.get("stdin_lock"))
 
         threading.Thread(target=_force_close_if_hung, daemon=True).start()
+        diag_log("INFO", "turn", "turn.stop", agent="agy", sid=cid, ok=True, method="session/cancel")
         return {"ok": True, "note": "已发送中断指令", **_queue_state_dict("agy", cid)}
     except Exception as e:
         with _agy_turns_lock:
@@ -4146,6 +4285,7 @@ def agy_stop(cid):
         _agy_acp_close_proc(state["proc"], state.get("stdin_lock"))
         _turn_mark_done("agy", cid)
         _turn_mark_interrupted("agy", cid, "已手动暂停当前回合，可随时继续或输入新指令", user_stopped=True)
+        diag_log("WARN", "turn", "turn.stop", agent="agy", sid=cid, ok=True, method="force_close", err=str(e))
         return {"ok": True, "note": f"已终止进程 ({e})", **_queue_state_dict("agy", cid)}
 
 
@@ -7203,10 +7343,12 @@ def _codex_drive_turn(tid, state):
                         state["steer_ts"] = now_mono
                         s_ts = now_mono
                     if (now_mono - float(s_ts)) >= steer_cancel_timeout:
+                        el_s = round(now_mono - float(s_ts), 2)
                         try:
-                            audit("codex_steer_cancel_timeout", id=tid, elapsed_s=round(now_mono - float(s_ts), 2))
+                            audit("codex_steer_cancel_timeout", id=tid, elapsed_s=el_s)
                         except Exception:
                             pass
+                        diag_log("WARN", "turn", "turn.steer_timeout", agent="codex", sid=tid, elapsed_s=el_s)
                         with _codex_turns_lock:
                             state["steer_cancel"] = False
                             state["steer_ts"] = None
@@ -7459,6 +7601,7 @@ def _codex_drive_turn(tid, state):
                 next_prefs = dict(next_raw.get("prefs") or _codex_prefs_get(tid) or {})
                 pub_nxt = _turn_q().to_public(next_raw)
                 _emit_queue_state("codex", tid, "queue_updated")
+                diag_log("INFO", "turn", "turn.handoff", agent="codex", sid=tid, steered=bool(was_steer_cancel), item_id=pub_nxt.get("id"))
                 _codex_stream_emit(tid, {"type": "turn_handoff", "steered": bool(was_steer_cancel), "item": pub_nxt, **_queue_state_dict("codex", tid)})
                 turn_completed_clean = False
                 interrupted_recorded = False
@@ -7548,6 +7691,18 @@ def _codex_drive_turn(tid, state):
             _wal.clear("codex", tid)
         _COLLECT_CACHE["ts"] = 0
         _codex_close_proc(proc, stdin_lock)
+        c_int = bool(state.get("cancel_by_user") or (not turn_completed_clean and not state.get("cancel_sent")))
+        diag_log(
+            "INFO" if (turn_completed_clean or state.get("cancel_by_user") or steer_respawn_item is not None) else "WARN",
+            "turn",
+            "turn.done",
+            agent="codex",
+            sid=tid,
+            ok=bool(turn_completed_clean),
+            interrupted=c_int,
+            duration_ms=max(0, int(time.time() * 1000) - int(turn_started_ms or 0)),
+            err=str(turn_error_msg or ""),
+        )
         if steer_respawn_item is not None and not state.get("cancel_sent"):
             def _codex_respawn_steer(item_obj=steer_respawn_item):
                 try:
@@ -7560,6 +7715,7 @@ def _codex_drive_turn(tid, state):
 
 
 def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=False):
+    open_t0 = time.monotonic()
     codex_exe = resolve_codex_exe()
     if not codex_exe:
         raise RuntimeError("未找到 codex.exe（已检查默认安装路径、PATH 及运行中进程）")
@@ -7737,7 +7893,17 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
         _turn_mark_active("codex", real_tid)
         threading.Thread(target=_codex_drive_turn, args=(real_tid, state), daemon=True).start()
         return real_tid, turn_id
-    except Exception:
+    except Exception as e:
+        diag_log(
+            "ERROR",
+            "turn",
+            "codex.open_failed",
+            sid=tid,
+            create_new=bool(create_new),
+            ms=int((time.monotonic() - open_t0) * 1000),
+            err=str(e),
+            stderr_tail=" | ".join(list(stderr_lines)[-6:]),
+        )
         _codex_close_proc(proc, stdin_lock)
         raise
 
@@ -8007,6 +8173,7 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
             _turn_clear_interrupted("codex", tid)
             _COLLECT_CACHE["ts"] = 0
             _emit_bus_event("session.created", subject=f"codex:{tid}", agent="codex", sessionId=tid, cwd=cwd)
+            diag_log("INFO", "turn", "turn.start", agent="codex", sid=tid, mode=prefs.get("mode", ""), new=True, atts=len(att_metas))
             res = {"id": tid, "replaced_id": replaced_id, "turn": turn_id, "transport": transport, "accepted": True}
         else:
             tid = _draft_resolve_id(tid)
@@ -8105,6 +8272,8 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
             if emit_ev:
                 res["queuedMessages"] = _emit_queue_state("codex", tid, emit_ev)
                 res["queuePaused"] = _turn_q().is_paused("codex", tid)
+                if emit_ev == "steered":
+                    diag_log("INFO", "turn", "turn.steer", agent="codex", sid=tid)
             if existing is None:
                 _turn_clear_interrupted("codex", tid)
                 cwd = prefs.get("cwd") or ""
@@ -8122,6 +8291,7 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
                 try:
                     real_tid, turn_id = _codex_start_app_server_turn(tid, cwd or HOME, input_blocks, prefs=prefs, create_new=False)
                     _COLLECT_CACHE["ts"] = 0
+                    diag_log("INFO", "turn", "turn.start", agent="codex", sid=real_tid, mode=prefs.get("mode", ""), new=False, atts=len(att_metas))
                     res = {"id": real_tid, "turn": turn_id, "transport": transport, "accepted": True}
                 except _CodexDesktopLocked:
                     codex_exe = resolve_codex_exe()
@@ -8199,6 +8369,7 @@ def codex_stop(tid):
 
         threading.Thread(target=_force_close_codex_if_hung, daemon=True).start()
         if not turn_id:
+            diag_log("INFO", "turn", "turn.stop", agent="codex", sid=tid, ok=True, method="bridge-deferred")
             return {"ok": True, "method": "bridge-deferred", "note": "已发送中断", **_queue_state_dict("codex", tid)}
         try:
             with stdin_lock:
@@ -8207,10 +8378,12 @@ def codex_stop(tid):
                     "params": {"threadId": tid, "turnId": turn_id},
                 }) + "\n")
                 proc.stdin.flush()
+            diag_log("INFO", "turn", "turn.stop", agent="codex", sid=tid, ok=True, method="bridge-rpc")
             return {"ok": True, "method": "bridge-rpc", "turn": turn_id, "note": "已发送中断", **_queue_state_dict("codex", tid)}
         except Exception as e:
             _codex_close_proc(proc, stdin_lock)
             _turn_mark_interrupted("codex", tid, "已手动暂停当前回合，可随时继续或输入新指令", user_stopped=True)
+            diag_log("WARN", "turn", "turn.stop", agent="codex", sid=tid, ok=True, method="force_close", err=str(e))
             return {"ok": True, "note": f"已强制停止进程 ({e})", **_queue_state_dict("codex", tid)}
     try:
         r = codex_interrupt(tid)
@@ -9060,11 +9233,24 @@ def _classify_remote_node(nid, ok, ms, t0, now):
         return True, "poor"
 
 
-def _maybe_emit_node_quality_change(nid, name, quality, online, ms=None):
+def _maybe_emit_node_quality_change(nid, name, quality, online, ms=None, probe_err=""):
     with _node_reach_lock:
         prev = _node_quality_prev.get(nid)
         _node_quality_prev[nid] = quality
     if prev and prev != quality:
+        lvl = "ERROR" if quality == "down" else ("WARN" if quality == "poor" else "INFO")
+        diag_log(
+            lvl,
+            "network",
+            "node.quality_changed",
+            node=nid,
+            name=name,
+            from_q=prev,
+            to_q=quality,
+            online=bool(online),
+            ms=ms,
+            err=str(probe_err or ""),
+        )
         _emit_bus_event(
             "node.quality.changed",
             subject=f"node:{nid}",
@@ -9086,16 +9272,20 @@ def nodes_status():
 
     def probe(i, n):
         ok, ms = True, 0
+        probe_err = ""
         t0 = _t.time()
         if n["url"]:
             try:
                 st, _, _ = _http(n["url"] + "/api/health", timeout=NODE_PROBE_TIMEOUT_S)
                 ok = st == 200
-            except Exception:
+                if not ok:
+                    probe_err = f"HTTP {st}"
+            except Exception as e:
                 ok = False
+                probe_err = f"{e.__class__.__name__}: {e}"
             ms = int((_t.time() - t0) * 1000)
             online, quality = _classify_remote_node(n["id"], ok, ms, t0, _t.time())
-            _maybe_emit_node_quality_change(n["id"], n["name"], quality, online, ms if ok else None)
+            _maybe_emit_node_quality_change(n["id"], n["name"], quality, online, ms if ok else None, probe_err=probe_err)
         else:
             online, quality = True, "good"
         out[i] = {"id": n["id"], "name": n["name"], "online": online, "remote": bool(n["url"]),
@@ -9110,7 +9300,7 @@ def nodes_status():
             res.append(o)
         else:
             online, quality = _classify_remote_node(n["id"], False, 0, batch_t0, _t.time())
-            _maybe_emit_node_quality_change(n["id"], n["name"], quality, online, None)
+            _maybe_emit_node_quality_change(n["id"], n["name"], quality, online, None, probe_err="probe_join_timeout")
             res.append({"id": n["id"], "name": n["name"], "online": online, "remote": bool(n["url"]),
                         "latency_ms": None, "quality": quality})
     return res
@@ -9482,6 +9672,7 @@ def mirror_loop():
                         w.join(timeout=35.0)
         except Exception as e:
             audit("mirror_loop_error", error=str(e))
+            diag_log("WARN", "network", "node.mirror_error", err=str(e), dedupe_key="mirror_loop", cooldown_s=60.0)
         time.sleep(MIRROR_INTERVAL)
 
 
@@ -10112,6 +10303,28 @@ class Handler(BaseHTTPRequestHandler):
     def _err_json(self, exc, *, agent="", node_name="", context="", code=None):
         payload = err_response(exc, agent=agent, node_name=node_name, context=context)
         st = code if code is not None else (exc.http_status if isinstance(exc, BridgeError) else 200)
+        err_meta = payload.get("err") if isinstance(payload.get("err"), dict) else {}
+        err_code = str(err_meta.get("code") or "")
+        err_cat = str(err_meta.get("category") or "")
+        cmd = str(getattr(self, "command", "") or "")
+        req_path = urlparse(str(getattr(self, "path", "") or "")).path
+        ip = self.client_address[0] if getattr(self, "client_address", None) else ""
+        lvl = "ERROR" if (int(st) >= 500 or err_cat == "internal") else "WARN"
+        diag_log(
+            lvl,
+            "api",
+            "api.error",
+            method=cmd,
+            path=req_path,
+            ip=ip,
+            agent=agent,
+            node=node_name,
+            code=err_code,
+            cat=err_cat,
+            err=str(exc),
+            dedupe_key=f"api_err:{cmd}:{req_path}:{err_code}" if cmd == "GET" else "",
+            cooldown_s=20.0 if cmd == "GET" else 0.0,
+        )
         self._json(payload, code=st)
 
     def _queue_err_json(self, exc, *, agent="", sid="", path="/api/queue", action="", code_str="", already_gone=False):
@@ -10133,6 +10346,17 @@ class Handler(BaseHTTPRequestHandler):
             audit("api_post_error", path=path, agent=agent, id=sid, action=action, error=str(exc)[:240])
         except Exception:
             pass
+        diag_log(
+            "WARN",
+            "queue",
+            "queue.error",
+            agent=agent,
+            sid=sid,
+            action=action,
+            code=code_str,
+            already_gone=bool(already_gone),
+            err=str(exc),
+        )
         self._json(payload, code=200)
 
     def _build_content_disposition(self, disp_type, filename):
@@ -10623,6 +10847,9 @@ class Handler(BaseHTTPRequestHandler):
                     if chunk in (b"\n", b"\r\n"):
                         self.wfile.flush()
         except Exception as e:
+            if not isinstance(e, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                base_u = str(url or "").split("?")[0]
+                diag_log("WARN", "sse", "sse.remote_error", url=base_u, err=str(e), dedupe_key=f"sse_rem:{base_u}", cooldown_s=30.0)
             try:
                 self._err_json(e, context="sse", code=502)
             except Exception:
@@ -10675,6 +10902,9 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
         except Exception as e:
+            if not isinstance(e, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                base_u = str(target_url or "").split("?")[0]
+                diag_log("WARN", "network", "node.stream_error", url=base_u, err=str(e), dedupe_key=f"nstream:{base_u}", cooldown_s=30.0)
             try:
                 self._err_json(e, context="node", code=502)
             except Exception:
@@ -10742,7 +10972,20 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json(fresh_data)
                 return True
-            self._err_json(fresh_err or TimeoutError("远端节点响应超时"), node_name=node["name"], context="node")
+            err_obj = fresh_err or TimeoutError("远端节点响应超时")
+            diag_log(
+                "WARN",
+                "network",
+                "node.forward_error",
+                node=node["id"],
+                name=node["name"],
+                method=method,
+                path=rest,
+                err=str(err_obj),
+                dedupe_key=f"nfwd:{node['id']}:{rest}",
+                cooldown_s=30.0,
+            )
+            self._err_json(err_obj, node_name=node["name"], context="node")
             return True
         try:
             if method == "POST" and rest == "/api/attachments":
@@ -10763,6 +11006,18 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
         except Exception as e:
+            diag_log(
+                "ERROR" if method in ("POST", "PATCH") else "WARN",
+                "network",
+                "node.forward_error",
+                node=node["id"],
+                name=node["name"],
+                method=method,
+                path=rest,
+                err=str(e),
+                dedupe_key=f"nfwd:{node['id']}:{rest}" if method == "GET" else "",
+                cooldown_s=30.0 if method == "GET" else 0.0,
+            )
             self._err_json(e, node_name=node["name"], context="node")
             return True
         self.send_response(st)
@@ -11024,6 +11279,28 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/admin/status":
             self._json(_bridge_admin_status())
+            return
+        if path == "/api/admin/logs":
+            try:
+                dl = _diag()
+                only_files = q.get("files", ["0"])[0] in ("1", "true")
+                if only_files:
+                    self._json({
+                        "ok": True,
+                        "dir": dl.log_dir,
+                        "retentionDays": dl.retention_days,
+                        "files": dl.list_files(),
+                    })
+                else:
+                    days_v = q.get("days", ["1"])[0]
+                    lvl_v = q.get("level", [""])[0]
+                    cat_v = q.get("cat", [""])[0]
+                    q_v = q.get("q", [""])[0]
+                    lim_v = q.get("limit", ["200"])[0]
+                    res = dl.query(days=days_v, level=lvl_v, cat=cat_v, q=q_v, limit=lim_v)
+                    self._json({"ok": True, **res})
+            except Exception as e:
+                self._err_json(e)
             return
         if path == "/api/admin/update/status":
             try:
@@ -11549,41 +11826,84 @@ class Handler(BaseHTTPRequestHandler):
         q_post = parse_qs(u.query, keep_blank_values=True) if u.query else {}
         is_att_upload = (u.path == "/api/attachments") or (u.path.startswith("/api/n/") and u.path.endswith("/attachments"))
         upload_uid = (q_post.get("uid", [""])[0] or "").strip() if is_att_upload else ""
+        upload_t0 = time.monotonic() if is_att_upload else 0.0
+        recv_ms = 0
         if is_att_upload and n > 0:
             if upload_uid:
                 _upload_prog_set(upload_uid, 0, n, "receiving")
             buf = bytearray()
             rem = n
             aborted = False
+            abort_reason = ""
             read_fn = getattr(self.rfile, "read1", None) or self.rfile.read
             try:
                 while rem > 0:
                     chunk = read_fn(min(32768, rem))
                     if not chunk:
                         aborted = True
+                        abort_reason = "EOF before content-length"
                         break
                     buf.extend(chunk)
                     rem -= len(chunk)
                     if upload_uid:
                         _upload_prog_set(upload_uid, len(buf), n, "receiving")
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as rx_err:
                 aborted = True
+                abort_reason = str(rx_err)
             if aborted:
                 if upload_uid:
                     _upload_prog_clear(upload_uid)
+                diag_log(
+                    "WARN",
+                    "upload",
+                    "upload.aborted",
+                    ip=self.client_address[0],
+                    uid=upload_uid,
+                    received=len(buf),
+                    total=n,
+                    ms=int((time.monotonic() - upload_t0) * 1000),
+                    err=abort_reason,
+                )
                 self.close_connection = True
                 return
             raw = bytes(buf)
+            recv_ms = int((time.monotonic() - upload_t0) * 1000)
         else:
             raw = self.rfile.read(n) if n else b""
-        if upload_uid and u.path.startswith("/api/n/") and not u.path.startswith("/api/n/local/"):
+        is_remote_att = bool(is_att_upload and u.path.startswith("/api/n/") and not u.path.startswith("/api/n/local/"))
+        if upload_uid and is_remote_att:
             _upload_prog_set(upload_uid, n, n, "forwarding")
         try:
             if self._node_route("POST", raw):
-                if upload_uid:
-                    _upload_prog_set(upload_uid, n, n, "done")
+                if is_att_upload:
+                    total_ms = int((time.monotonic() - upload_t0) * 1000)
+                    if upload_uid:
+                        _upload_prog_set(upload_uid, n, n, "done")
+                    if total_ms >= 5000:
+                        diag_log(
+                            "WARN",
+                            "upload",
+                            "upload.slow",
+                            ip=self.client_address[0],
+                            uid=upload_uid,
+                            total=n,
+                            recv_ms=recv_ms,
+                            total_ms=total_ms,
+                            remote=True,
+                        )
                 return
-        except Exception:
+        except Exception as fwd_err:
+            if is_att_upload:
+                diag_log(
+                    "ERROR",
+                    "upload",
+                    "upload.error",
+                    ip=self.client_address[0],
+                    uid=upload_uid,
+                    total=n,
+                    ms=int((time.monotonic() - upload_t0) * 1000),
+                    err=str(fwd_err),
+                )
             if upload_uid:
                 _upload_prog_clear(upload_uid)
             raise
@@ -11607,10 +11927,33 @@ class Handler(BaseHTTPRequestHandler):
                 saved = [att_mod.save_attachment(fn, mime, payload) for fn, mime, payload in items]
                 if upload_uid:
                     _upload_prog_set(upload_uid, n, n, "done")
+                total_ms = int((time.monotonic() - upload_t0) * 1000) if upload_t0 else 0
+                if total_ms >= 5000:
+                    diag_log(
+                        "WARN",
+                        "upload",
+                        "upload.slow",
+                        ip=self.client_address[0],
+                        uid=upload_uid,
+                        total=n,
+                        recv_ms=recv_ms,
+                        total_ms=total_ms,
+                        remote=False,
+                    )
                 self._json({"ok": True, "files": saved})
             except Exception as e:
                 if upload_uid:
                     _upload_prog_clear(upload_uid)
+                diag_log(
+                    "ERROR",
+                    "upload",
+                    "upload.error",
+                    ip=self.client_address[0],
+                    uid=upload_uid,
+                    total=n,
+                    ms=int((time.monotonic() - upload_t0) * 1000) if upload_t0 else 0,
+                    err=str(e),
+                )
                 self._err_json(e)
             return
         try:
@@ -12332,6 +12675,37 @@ def cmd_serve(args):
                     pass
             super().server_bind()
 
+        def handle_error(self, request, client_address):
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+                return
+            if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054):
+                return
+            diag_log(
+                "ERROR",
+                "lifecycle",
+                "http.server_error",
+                client=str(client_address[0] if client_address else ""),
+                err=f"{exc.__class__.__name__ if exc else 'Unknown'}: {exc}",
+            )
+
+    def _on_thread_exception(t_args):
+        if issubclass(t_args.exc_type, SystemExit):
+            return
+        import traceback
+        tb_tail = "".join(traceback.format_exception(t_args.exc_type, t_args.exc_value, t_args.exc_traceback))[-500:]
+        t_name = getattr(t_args.thread, "name", "") or "unknown"
+        diag_log(
+            "ERROR",
+            "lifecycle",
+            "thread.unhandled_exception",
+            thread=t_name,
+            err=f"{t_args.exc_type.__name__}: {t_args.exc_value}",
+            tb=tb_tail,
+        )
+
+    threading.excepthook = _on_thread_exception
+
     srv = _BridgeHTTPServer((host, args.port), Handler)
     _bridge_server_ref.update({
         "srv": srv,
@@ -12341,7 +12715,19 @@ def cmd_serve(args):
     })
     threading.Thread(target=_reap_stale_turns_loop, daemon=True).start()
     threading.Thread(target=mirror_loop, daemon=True).start()  # 镜像同步：远端只读快照低频刷新（C1）
-    _updater().start_background_loop()
+    _get_net_monitor().start()
+    upd_mgr = _updater()
+    upd_mgr.start_background_loop()
+    _diag().info(
+        "lifecycle",
+        "bridge.start",
+        version=upd_mgr.current_version,
+        host=host,
+        port=int(args.port),
+        supervised=(os.environ.get("AGY_BRIDGE_SUPERVISED") == "1"),
+        recovered_interrupted=len(recovered),
+        remote_nodes=sum(1 for n in load_nodes() if n.get("url")),
+    )
     _emit_bus_event(
         "bridge.started",
         subject="bridge:local",
