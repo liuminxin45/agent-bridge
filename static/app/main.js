@@ -96,7 +96,18 @@
   let queueMutVer = 0;
   let queueDragId = '';
   const busyQueueIds = new Set();
+  const recoverBusyByKey = new Map(); // `${nodeId}|${tab}|${cid}` -> action
+  const queueResumeBusyKeys = new Set(); // `${nodeId}|${tab}|${cid}`
   const liveStepsOpenByKey = new Map(); // `${nodeId}|${tab}|${cid}` -> boolean
+
+  function queueSessionBusyKey(node = curNode, tab = curTab, sid = cur) {
+    return `${node || 'local'}|${tab || 'agy'}|${sid || ''}`;
+  }
+
+  function isSessionQueueLocked(node = curNode, tab = curTab, sid = cur) {
+    const k = queueSessionBusyKey(node, tab, sid);
+    return recoverBusyByKey.has(k) || queueResumeBusyKeys.has(k);
+  }
 
   function clearTurnPlanTransientState(targetCid) {
     curLivePlanSteps = [];
@@ -2381,7 +2392,10 @@
     const ps = (curLivePlanSteps || []).map((x) => `${x.step}:${x.status}`).join('|');
     const ix = (curPendingInteractions || []).map((x) => `${x.interactionId || ''}:${x.status || ''}`).join('|');
     const stSig = (curLiveSteps || []).map((x) => `${x.kind || ''}:${x.name || ''}:${(x.summary || '').slice(0, 40)}`).join('|').slice(-180);
-    return `${curLive}|${curLiveSource}|${curLiveStepCount}|${(curLiveSteps || []).length}|${isLiveExecutionActive() ? 1 : 0}|${stSig}|${ps}|${ix}|${curInterruptedInfo ? 1 : 0}|${curSendErr ? 1 : 0}`;
+    const intSig = curInterruptedInfo
+      ? `1:${curInterruptedInfo.userStopped ? 1 : 0}:${String(curInterruptedInfo.reason || '').slice(0, 80)}:${(curQueuedMsgs || []).length}`
+      : (window.curInterruptedReason ? `1:0:${String(window.curInterruptedReason).slice(0, 80)}:${(curQueuedMsgs || []).length}` : '0');
+    return `${curLive}|${curLiveSource}|${curLiveStepCount}|${(curLiveSteps || []).length}|${isLiveExecutionActive() ? 1 : 0}|${stSig}|${ps}|${ix}|${intSig}|${curSendErr ? 1 : 0}`;
   }
 
   function planReviewFingerprint(pr) {
@@ -3021,7 +3035,7 @@
       }
     }
 
-    if (curLive === 'interrupted' || curInterruptedInfo) {
+    if (!isSessionRunningState(curLive) && (curLive === 'interrupted' || curInterruptedInfo)) {
       const reason = (curInterruptedInfo && curInterruptedInfo.reason) || window.curInterruptedReason || '';
       const userStopped = Boolean(curInterruptedInfo && curInterruptedInfo.userStopped);
       const hasQueue = Array.isArray(curQueuedMsgs) && curQueuedMsgs.length > 0;
@@ -4366,9 +4380,10 @@
           if ((d.type === 'queued_dispatched' || d.type === 'steered') && d.item && (d.item.text != null || d.item.content != null || (Array.isArray(d.item.attMetas) && d.item.attMetas.length))) {
             const dText = String((d.item.rawText != null && d.item.rawText !== '') ? d.item.rawText : ((d.item.text != null ? d.item.text : d.item.content) || ''));
             const dAtts = Array.isArray(d.item.attMetas) ? d.item.attMetas : [];
-            const dMid = d.item.mid || ('qd_' + (d.item.id || Date.now()));
-            if ((dText || dAtts.length) && !pendingMsgs.some((p) => p.mid === dMid || (p.cid === targetId && p.rawText === dText && (Date.now() - p.ts) < 5000))) {
-              pendingMsgs.push({ mid: dMid, cid: targetId, text: dText || '（已添加附件）', rawText: dText, attachments: dAtts, ts: Date.now(), done: true });
+            const dQid = String(d.item.id || '');
+            const dMid = d.item.mid || ('qd_' + (dQid || Date.now()));
+            if ((dText || dAtts.length) && !pendingMsgs.some((p) => p.mid === dMid || (dQid && p.qid === dQid) || (p.cid === targetId && p.rawText === dText && (Date.now() - p.ts) < 20000))) {
+              pendingMsgs.push({ mid: dMid, qid: dQid, cid: targetId, text: dText || '（已添加附件）', rawText: dText, attachments: dAtts, ts: Date.now(), done: true });
             }
             curLive = 'running';
             curInterruptedInfo = null;
@@ -4415,9 +4430,10 @@
           if (d.item && (d.item.text != null || d.item.content != null || (Array.isArray(d.item.attMetas) && d.item.attMetas.length))) {
             const hText = String((d.item.rawText != null && d.item.rawText !== '') ? d.item.rawText : ((d.item.text != null ? d.item.text : d.item.content) || ''));
             const hAtts = Array.isArray(d.item.attMetas) ? d.item.attMetas : [];
-            const hMid = d.item.mid || ('qh_' + (d.item.id || Date.now()));
-            if ((hText || hAtts.length) && !pendingMsgs.some((p) => p.mid === hMid || (p.cid === targetId && p.rawText === hText && (Date.now() - p.ts) < 5000))) {
-              pendingMsgs.push({ mid: hMid, cid: targetId, text: hText || '（已添加附件）', rawText: hText, attachments: hAtts, ts: Date.now(), done: true });
+            const hQid = String(d.item.id || '');
+            const hMid = d.item.mid || ('qh_' + (hQid || Date.now()));
+            if ((hText || hAtts.length) && !pendingMsgs.some((p) => p.mid === hMid || (hQid && p.qid === hQid) || (p.cid === targetId && p.rawText === hText && (Date.now() - p.ts) < 20000))) {
+              pendingMsgs.push({ mid: hMid, qid: hQid, cid: targetId, text: hText || '（已添加附件）', rawText: hText, attachments: hAtts, ts: Date.now(), done: true });
             }
           }
           curLive = 'running';
@@ -5983,9 +5999,47 @@
     renderComposerEditBar();
   }
 
+  function applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j) {
+    if (!j || typeof j !== 'object') return false;
+    if (cur !== cidSnap || curTab !== tabSnap || curNode !== nodeSnap) return false;
+    let changed = false;
+    if (Array.isArray(j.queuedMessages)) {
+      curQueuedMsgs = j.queuedMessages;
+      changed = true;
+    }
+    if (typeof j.queuePaused === 'boolean') {
+      curQueuePaused = j.queuePaused;
+      changed = true;
+    }
+    if (typeof j.live === 'string' && j.live) {
+      if (j.live === 'running') {
+        curLive = 'running';
+        curInterruptedInfo = null;
+        window.curInterruptedReason = '';
+        updateStopAndLiveUI();
+        syncSseStream();
+        changed = true;
+      } else if (j.live === 'idle' && curLive === 'interrupted') {
+        curLive = 'idle';
+        curInterruptedInfo = null;
+        window.curInterruptedReason = '';
+        updateStopAndLiveUI();
+        changed = true;
+      }
+    }
+    if (changed) {
+      queueMutVer++;
+      syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
+      renderQueuedTray({ skipHostSync: true });
+      renderInteractiveHost();
+    }
+    return changed;
+  }
+
   function renderQueuedTray(opt = {}) {
     const tray = document.getElementById('queuedTurnsTray');
     if (!tray) return;
+    const recoverCardOn = Boolean(cur && !isSessionRunningState(curLive) && (curLive === 'interrupted' || curInterruptedInfo));
     if (!cur || !Array.isArray(curQueuedMsgs) || !curQueuedMsgs.length) {
       if (editingQueueId) {
         editingQueueId = '';
@@ -5994,8 +6048,9 @@
         renderComposerEditBar();
         syncComposerActionBtn();
       }
-      tray.classList.remove('on');
+      tray.classList.remove('on', 'is-busy');
       tray.innerHTML = '';
+      if (recoverCardOn && !opt.skipHostSync) renderInteractiveHost();
       return;
     }
     if (editingQueueId && !curQueuedMsgs.some((x) => String(x.id) === String(editingQueueId))) {
@@ -6008,6 +6063,8 @@
     }
 
     const editingNow = isEditingQueueActive();
+    const runningNow = isSessionRunningState(curLive);
+    const trayBusy = isSessionQueueLocked(curNode, curTab, cur);
     const icoPause = UI.icon('pause', { size: 12 });
     const icoPlay = UI.icon('play', { size: 12 });
     const itemsHtml = curQueuedMsgs.map((it, idx) => {
@@ -6015,14 +6072,20 @@
       const rawItemText = (it.rawText != null && String(it.rawText) !== '') ? it.rawText : (it.text != null ? it.text : it.content);
       const displayTxt = String(rawItemText || ((it.attCount || (it.attachments && it.attachments.length)) ? '（已添加附件）' : ''));
       const isEditing = Boolean(editingNow && String(editingQueueId) === qid);
-      const isBusy = Boolean(it._optimistic || busyQueueIds.has(qid));
+      const isOpt = Boolean(it._optimistic || qid.startsWith('opt_'));
+      const isBusy = Boolean(trayBusy || isOpt || busyQueueIds.has(qid));
+      const disAttr = isBusy ? ' disabled' : '';
+      const steerLabel = isOpt ? '同步中' : (runningNow ? '引导' : '立即发');
+      const steerTitle = isOpt
+        ? '正在同步到服务端队列，请稍候'
+        : (runningNow ? '中断当前步骤并立即执行此消息' : '立即发送此排队消息');
       const bodyHtml = `<div class="qt-body"><span class="qt-text" title="${esc(displayTxt)}">${esc(displayTxt)}</span>${queueItemMetaPillsHtml(it)}</div>`;
       const actsHtml = isEditing
         ? `<span class="qt-editing-pill">编辑中</span>` +
-          `<button type="button" class="qt-icon-btn" title="取消编辑队列 (Esc)" aria-label="取消编辑" onclick="cancelEditQueuedTurn()">${ICON_CLOSE_SM}</button>`
-        : `<button type="button" class="qt-steer-btn" title="立即引导执行（注入当前步骤或中断切换）" aria-label="引导" onclick="steerQueuedTurn('${esc(qid)}')">引导</button>` +
-          `<button type="button" class="qt-icon-btn" title="放回输入框编辑" aria-label="编辑" onclick="startEditQueuedTurn('${esc(qid)}')">${ICON_EDIT_SM}</button>` +
-          `<button type="button" class="qt-icon-btn danger" title="取消并移除此条排队" aria-label="取消" onclick="removeQueuedTurn('${esc(qid)}')">${ICON_CLOSE_SM}</button>`;
+          `<button type="button" class="qt-icon-btn" title="取消编辑队列 (Esc)" aria-label="取消编辑" onclick="cancelEditQueuedTurn()"${trayBusy ? ' disabled' : ''}>${ICON_CLOSE_SM}</button>`
+        : `<button type="button" class="qt-steer-btn" title="${esc(steerTitle)}" aria-label="${esc(steerLabel)}" onclick="steerQueuedTurn('${esc(qid)}')"${disAttr}>${esc(steerLabel)}</button>` +
+          `<button type="button" class="qt-icon-btn" title="放回输入框编辑" aria-label="编辑" onclick="startEditQueuedTurn('${esc(qid)}')"${disAttr}>${ICON_EDIT_SM}</button>` +
+          `<button type="button" class="qt-icon-btn danger" title="取消并移除此条排队" aria-label="取消" onclick="removeQueuedTurn('${esc(qid)}')"${disAttr}>${ICON_CLOSE_SM}</button>`;
       return `<div class="qt-item${isEditing ? ' is-editing' : ''}${isBusy ? ' is-busy' : ''}" data-qid="${esc(qid)}" draggable="${(editingNow || isBusy) ? 'false' : 'true'}">` +
         `<span class="qt-grip" title="按住拖拽排序" aria-label="拖拽排序">${ICON_GRIP}</span>` +
         `<span class="qt-idx">#${idx + 1}</span>` +
@@ -6030,19 +6093,31 @@
         `<span class="qt-acts">${actsHtml}</span>` +
         `</div>`;
     }).join('');
-    const pauseCtrlHtml = curQueuePaused
-      ? `<button type="button" class="qt-icon-btn" title="恢复队列自动发送" aria-label="恢复队列" onclick="resumeQueuedTurns()">${icoPlay}</button>`
-      : (isSessionRunningState(curLive)
-        ? `<button type="button" class="qt-icon-btn" title="暂停队列自动发送" aria-label="暂停队列" onclick="pauseQueuedTurns()">${icoPause}</button>`
-        : '');
+    const statePillHtml = trayBusy
+      ? '<span class="qt-state-pill is-syncing">恢复中…</span>'
+      : (curQueuePaused ? '<span class="qt-state-pill">已暂停</span>' : '');
+    let pauseCtrlHtml = '';
+    if (!trayBusy) {
+      if (curQueuePaused) {
+        if (!recoverCardOn) {
+          pauseCtrlHtml = `<button type="button" class="qt-icon-btn" title="恢复队列并发送下一条" aria-label="恢复队列" onclick="resumeQueuedTurns()">${icoPlay}</button>`;
+        }
+      } else if (runningNow) {
+        pauseCtrlHtml = `<button type="button" class="qt-icon-btn" title="暂停队列自动发送" aria-label="暂停队列" onclick="pauseQueuedTurns()">${icoPause}</button>`;
+      } else if (!recoverCardOn) {
+        pauseCtrlHtml = `<button type="button" class="qt-icon-btn" title="立即发送队列中的下一条" aria-label="发送队列" onclick="resumeQueuedTurns()">${icoPlay}</button>`;
+      }
+    }
     tray.innerHTML =
       `<div class="qt-head">` +
-      `<span class="qt-head-left">${ICON_CLOCK_SM}<span>待发送队列</span>${curQueuePaused ? '<span class="qt-state-pill">已暂停</span>' : ''}</span>` +
-      `<span class="qt-head-right">${pauseCtrlHtml}<button type="button" class="qt-icon-btn danger" title="清空全部排队" aria-label="清空排队" onclick="clearQueuedTurns()">${ICON_TRASH_SM}</button></span>` +
+      `<span class="qt-head-left">${ICON_CLOCK_SM}<span>待发送队列</span>${statePillHtml}</span>` +
+      `<span class="qt-head-right">${pauseCtrlHtml}<button type="button" class="qt-icon-btn danger" title="清空全部排队" aria-label="清空排队" onclick="clearQueuedTurns()"${trayBusy ? ' disabled' : ''}>${ICON_TRASH_SM}</button></span>` +
       `</div>` +
       `<div class="qt-list">${itemsHtml}</div>`;
     tray.classList.add('on');
+    tray.classList.toggle('is-busy', trayBusy);
     renderComposerEditBar();
+    if (recoverCardOn && !opt.skipHostSync) renderInteractiveHost();
   }
 
   async function commitQueueOrderArray(nextItems) {
@@ -6097,7 +6172,7 @@
 
     tray.addEventListener('dragstart', (e) => {
       const row = e.target && e.target.closest ? e.target.closest('.qt-item[data-qid]') : null;
-      if (!row || editingQueueId) return;
+      if (!row || editingQueueId || isSessionQueueLocked(curNode, curTab, cur) || row.classList.contains('is-busy')) return;
       queueDragId = row.dataset.qid || '';
       row.classList.add('dragging');
       if (e.dataTransfer) {
@@ -6132,7 +6207,7 @@
     tray.addEventListener('touchstart', (e) => {
       const grip = e.target && e.target.closest ? e.target.closest('.qt-grip') : null;
       const row = grip && grip.closest ? grip.closest('.qt-item[data-qid]') : null;
-      if (!grip || !row || editingQueueId) return;
+      if (!grip || !row || editingQueueId || isSessionQueueLocked(curNode, curTab, cur) || row.classList.contains('is-busy')) return;
       touchFromId = row.dataset.qid || '';
       touchTargetId = touchFromId;
       row.classList.add('dragging');
@@ -6164,10 +6239,10 @@
   }
 
   window.startEditQueuedTurn = async function (itemId) {
-    if (!cur) return;
+    if (!cur || isSessionQueueLocked(curNode, curTab, cur)) return;
     const qid = String(itemId || '');
     const it = curQueuedMsgs.find((x) => String(x.id) === qid);
-    if (!it || busyQueueIds.has(qid)) return;
+    if (!it || it._optimistic || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
     const cidSnap = cur;
     const tabSnap = curTab;
     const nodeSnap = curNode;
@@ -6213,8 +6288,10 @@
         body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'edit_start', itemId: qid }),
       });
       if (j && !j.ok && cur === cidSnap && curTab === tabSnap && curNode === nodeSnap && editingQueueId === qid) {
-        toast((j && j.error) || '原排队消息已发送，无法继续编辑');
+        applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j);
+        toast(j.alreadyGone ? '该排队消息已发出，队列已同步' : ((j && j.error) || '原排队消息已发送，无法继续编辑'));
         window.cancelEditQueuedTurn({ silent: true, skipApi: true });
+        loadConv(cidSnap, { silent: true, forceRefresh: true });
       }
     } catch (e) {}
   };
@@ -6368,12 +6445,13 @@
           }
         }
       } else {
-        if (cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
+        if (!applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j) && cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
           curQueuedMsgs = prevQueued;
           queueMutVer++;
           syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
         }
-        toast((j && j.error) || '更新排队失败');
+        toast((j && j.alreadyGone) ? '该排队消息已发出，队列已同步' : ((j && j.error) || '更新排队失败'));
+        if (cur === cidSnap) loadConv(cidSnap, { silent: true, forceRefresh: true });
       }
     } catch (e) {
       if (cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
@@ -6390,9 +6468,10 @@
   window.saveEditQueuedTurn = window.commitEditQueuedTurn;
 
   window.removeQueuedTurn = async function (itemId) {
-    if (!cur) return;
+    if (!cur || isSessionQueueLocked(curNode, curTab, cur)) return;
     const qid = String(itemId || '');
-    if (busyQueueIds.has(qid)) return;
+    const it = curQueuedMsgs.find((x) => String(x.id) === qid);
+    if (!it || it._optimistic || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
     if (editingQueueId && String(editingQueueId) === qid) {
       await window.cancelEditQueuedTurn({ silent: true, skipApi: true });
     }
@@ -6432,7 +6511,7 @@
     }
   };
   window.clearQueuedTurns = async function () {
-    if (!cur || !curQueuedMsgs.length) return;
+    if (!cur || !curQueuedMsgs.length || isSessionQueueLocked(curNode, curTab, cur)) return;
     if (editingQueueId) {
       await window.cancelEditQueuedTurn({ silent: true, skipApi: true });
     }
@@ -6472,11 +6551,11 @@
     }
   };
   window.recallQueuedTurn = async function (itemId) {
-    if (!cur) return;
+    if (!cur || isSessionQueueLocked(curNode, curTab, cur)) return;
     const qid = String(itemId || '');
-    if (busyQueueIds.has(qid)) return;
+    if (busyQueueIds.has(qid) || qid.startsWith('opt_')) return;
     const it = curQueuedMsgs.find((x) => String(x.id) === qid);
-    if (!it) return;
+    if (!it || it._optimistic) return;
     const ta = document.getElementById('inp');
     const cidSnap = cur;
     const tabSnap = curTab;
@@ -6493,7 +6572,9 @@
         body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'recall', itemId: qid }),
       });
       if (!j || !j.ok) {
-        toast((j && j.error) || '撤回失败');
+        applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j);
+        toast((j && j.alreadyGone) ? '该排队消息已发出，队列已同步' : ((j && j.error) || '撤回失败'));
+        if (cur === cidSnap) loadConv(cidSnap, { silent: true, forceRefresh: true });
         return;
       }
       if (cur !== cidSnap || curTab !== tabSnap || curNode !== nodeSnap) return;
@@ -6582,11 +6663,13 @@
     }
   };
   window.resumeQueuedTurns = async function () {
-    if (!cur) return;
+    if (!cur || isSessionQueueLocked(curNode, curTab, cur)) return;
     const cidSnap = cur;
     const tabSnap = curTab;
     const nodeSnap = curNode;
+    const lockKey = queueSessionBusyKey(nodeSnap, tabSnap, cidSnap);
     const prevPaused = curQueuePaused;
+    queueResumeBusyKeys.add(lockKey);
     curQueuePaused = false;
     queueMutVer++;
     syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
@@ -6599,6 +6682,7 @@
         body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'resume' }),
       });
       if (j && j.ok) {
+        const dItem = j.dispatchedItem || (j.dispatched ? j.item : null);
         if (cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
           if (Array.isArray(j.queuedMessages)) curQueuedMsgs = j.queuedMessages;
           curQueuePaused = Boolean(j.queuePaused);
@@ -6606,14 +6690,13 @@
           syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
           curInterruptedInfo = null;
           window.curInterruptedReason = '';
-          renderQueuedTray();
-          const dItem = j.dispatchedItem || (j.dispatched ? j.item : null);
           if (dItem) {
             const dTxt = String((dItem.rawText != null && dItem.rawText !== '') ? dItem.rawText : ((dItem.text != null ? dItem.text : dItem.content) || ''));
             const dAtts = Array.isArray(dItem.attMetas) ? dItem.attMetas : [];
-            const dMid = dItem.mid || ('qr_' + (dItem.id || Date.now()));
-            if ((dTxt || dAtts.length) && !pendingMsgs.some((p) => p.mid === dMid || (p.cid === cidSnap && p.rawText === dTxt && (Date.now() - p.ts) < 5000))) {
-              pendingMsgs.push({ mid: dMid, cid: cidSnap, text: dTxt || '（已添加附件）', rawText: dTxt, attachments: dAtts, ts: Date.now(), done: true });
+            const dQid = String(dItem.id || '');
+            const dMid = dItem.mid || ('qr_' + (dQid || Date.now()));
+            if ((dTxt || dAtts.length) && !pendingMsgs.some((p) => p.mid === dMid || (dQid && p.qid === dQid) || (p.cid === cidSnap && p.rawText === dTxt && (Date.now() - p.ts) < 20000))) {
+              pendingMsgs.push({ mid: dMid, qid: dQid, cid: cidSnap, text: dTxt || '（已添加附件）', rawText: dTxt, attachments: dAtts, ts: Date.now(), done: true });
               renderMsgs();
               scrollToBottom(true);
             }
@@ -6624,24 +6707,32 @@
           }
           renderInteractiveHost();
         }
-        toast(j.dispatchedItem ? '已恢复队列并开始发送' : '已恢复队列自动发送');
+        toast(dItem ? '已恢复队列并开始发送' : (j.alreadyRunning ? '当前回合运行中，完成后将自动继续队列' : (j.empty ? '待发送队列已清空' : '已恢复队列自动发送')));
       } else {
-        if (cur === cidSnap) { curQueuePaused = prevPaused; renderQueuedTray(); }
+        if (!applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j) && cur === cidSnap) {
+          curQueuePaused = prevPaused;
+        }
         toast((j && j.error) || '恢复队列失败');
+        if (cur === cidSnap) loadConv(cidSnap, { silent: true, forceRefresh: true });
       }
     } catch (e) {
-      if (cur === cidSnap) { curQueuePaused = prevPaused; renderQueuedTray(); }
-      toast('恢复请求失败');
+      if (cur === cidSnap) { curQueuePaused = prevPaused; }
+      toast('恢复请求失败，已尝试同步队列');
+      if (cur === cidSnap) loadConv(cidSnap, { silent: true, forceRefresh: true });
+    } finally {
+      queueResumeBusyKeys.delete(lockKey);
+      if (cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) renderQueuedTray();
     }
   };
   window.steerQueuedTurn = async function (itemId) {
-    if (!cur) return;
+    if (!cur || isSessionQueueLocked(curNode, curTab, cur)) return;
     const qid = String(itemId || '');
-    if (busyQueueIds.has(qid)) return;
+    if (!qid || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
+    const it = curQueuedMsgs.find((x) => String(x.id) === qid);
+    if (!it || it._optimistic) return;
     if (editingQueueId && String(editingQueueId) === qid) {
       await window.cancelEditQueuedTurn({ silent: true, skipApi: true });
     }
-    const it = curQueuedMsgs.find((x) => String(x.id) === qid);
     const cidSnap = cur;
     const tabSnap = curTab;
     const nodeSnap = curNode;
@@ -6663,8 +6754,9 @@
           syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
           const steerTxt = it ? String((it.rawText != null && it.rawText !== '') ? it.rawText : ((it.text != null ? it.text : it.content) || '')) : '';
           const steerAtts = (it && Array.isArray(it.attMetas)) ? it.attMetas : [];
-          if ((steerTxt || steerAtts.length) && !pendingMsgs.some((p) => p.cid === cidSnap && p.rawText === steerTxt && (Date.now() - p.ts) < 5000)) {
-            pendingMsgs.push({ mid: (it && it.mid) || ('steer_' + Date.now()), cid: cidSnap, text: steerTxt || '（已添加附件）', rawText: steerTxt, attachments: steerAtts, ts: Date.now(), done: true });
+          const steerMid = (it && it.mid) || ('steer_' + qid);
+          if ((steerTxt || steerAtts.length) && !pendingMsgs.some((p) => p.mid === steerMid || p.qid === qid || (p.cid === cidSnap && p.rawText === steerTxt && (Date.now() - p.ts) < 20000))) {
+            pendingMsgs.push({ mid: steerMid, qid, cid: cidSnap, text: steerTxt || '（已添加附件）', rawText: steerTxt, attachments: steerAtts, ts: Date.now(), done: true });
             renderMsgs();
             scrollToBottom(true);
           }
@@ -6676,21 +6768,25 @@
           syncSseStream();
           renderInteractiveHost();
         }
-        toast(j.steered ? '已注入当前回合引导执行' : '已切换并立即执行');
+        toast(j.steered ? '已中断当前步骤并引导执行' : '已立即发送此消息');
         setTimeout(() => { if (cur === cidSnap) loadConv(cidSnap, { silent: true }); }, 650);
       } else {
-        if (cur === cidSnap && Array.isArray(j && j.queuedMessages)) {
-          curQueuedMsgs = j.queuedMessages;
-          queueMutVer++;
-          syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
+        applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j);
+        if (j && (j.alreadyGone || j.code === 'QUEUE_ITEM_GONE')) {
+          toast('该排队消息已发出，队列已同步');
+        } else if (j && j.code === 'QUEUE_ITEM_SYNCING') {
+          toast('排队消息仍在同步中，请稍候');
+        } else {
+          toast('操作失败：' + ((j && j.error) || '未知错误'));
         }
-        toast('引导失败：' + ((j && j.error) || '未知错误'));
+        if (cur === cidSnap) loadConv(cidSnap, { silent: true, forceRefresh: true });
       }
     } catch (e) {
-      toast('引导请求失败');
+      toast('请求失败，已尝试同步最新队列');
+      if (cur === cidSnap) loadConv(cidSnap, { silent: true, forceRefresh: true });
     } finally {
       busyQueueIds.delete(qid);
-      if (cur === cidSnap) renderQueuedTray();
+      if (cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) renderQueuedTray();
     }
   };
 
@@ -8191,17 +8287,60 @@
     syncWebHash,
     openWebMounts,
     reloadCurrent: () => cur && loadConv(cur, { silent: false, forceRefresh: true }),
-    onRecoverStarted: (sid) => {
+    reloadCurrentSilent: () => cur && loadConv(cur, { silent: true, forceRefresh: true }),
+    onRecoverPending: (agent, sid, action) => {
+      const k = queueSessionBusyKey(curNode, agent || curTab, sid);
+      recoverBusyByKey.set(k, action || 'continue');
+      if (sid && sid === cur) renderQueuedTray({ skipHostSync: true });
+    },
+    onRecoverSettled: (agent, sid, action, j) => {
+      const tabVal = agent || curTab;
+      const k = queueSessionBusyKey(curNode, tabVal, sid);
+      recoverBusyByKey.delete(k);
+      if (sid && sid === cur && tabVal === curTab) {
+        if (action === 'dismiss' && j && j.ok) {
+          curInterruptedInfo = null;
+          window.curInterruptedReason = '';
+          if (curLive === 'interrupted') curLive = 'idle';
+        }
+        applyQueueSyncFromResponse(curNode, tabVal, sid, j);
+        renderQueuedTray({ skipHostSync: true });
+        renderInteractiveHost();
+      }
+    },
+    onRecoverStarted: (sid, action, j) => {
       if (sid && sid === cur) {
-        curLive = 'running';
-        curLiveSource = 'bridge';
+        if (j && Array.isArray(j.queuedMessages)) curQueuedMsgs = j.queuedMessages;
+        if (j && typeof j.queuePaused === 'boolean') curQueuePaused = j.queuePaused;
+        queueMutVer++;
+        syncHotTranscriptQueue(curNode, curTab, sid, curQueuedMsgs, curQueuePaused);
+        const dItem = j && (j.dispatchedItem || (j.dispatched ? j.item : null));
+        if (dItem) {
+          const dTxt = String((dItem.rawText != null && dItem.rawText !== '') ? dItem.rawText : ((dItem.text != null ? dItem.text : dItem.content) || ''));
+          const dAtts = Array.isArray(dItem.attMetas) ? dItem.attMetas : [];
+          const dQid = String(dItem.id || '');
+          const dMid = dItem.mid || ('recq_' + (dQid || Date.now()));
+          if ((dTxt || dAtts.length) && !pendingMsgs.some((p) => p.mid === dMid || (dQid && p.qid === dQid) || (p.cid === sid && p.rawText === dTxt && (Date.now() - p.ts) < 20000))) {
+            pendingMsgs.push({ mid: dMid, qid: dQid, cid: sid, text: dTxt || '（已添加附件）', rawText: dTxt, attachments: dAtts, ts: Date.now(), done: true });
+            renderMsgs();
+            scrollToBottom(true);
+          }
+        }
+        if (!(j && j.empty && !j.alreadyRunning)) {
+          curLive = 'running';
+          curLiveSource = 'bridge';
+        } else {
+          curLive = 'idle';
+        }
         clearTurnPlanTransientState(sid);
         curInterruptedInfo = null;
         window.curInterruptedReason = '';
         curSendErr = null;
         resetSseBackoff();
         updateStopAndLiveUI();
-        syncSseStream();
+        renderQueuedTray({ skipHostSync: true });
+        renderInteractiveHost();
+        if (curLive === 'running') syncSseStream();
       }
     },
     addComposerContextChip,

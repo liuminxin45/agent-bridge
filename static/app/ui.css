@@ -2965,6 +2965,9 @@ html[data-theme="dark"] .scroll-bottom-btn.has-new { color: #041e49; }
   display: block;
   animation: abTrayIn var(--dur-med) var(--ease-decel);
 }
+.queued-tray.is-busy {
+  opacity: 0.84;
+}
 .qt-head {
   display: flex;
   align-items: center;
@@ -2998,6 +3001,11 @@ html[data-theme="dark"] .scroll-bottom-btn.has-new { color: #041e49; }
   color: var(--warn);
   font-size: 11px;
   font-weight: 600;
+}
+.qt-state-pill.is-syncing {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-ink);
 }
 .qt-head-hint {
   color: var(--ink-muted);
@@ -3181,6 +3189,10 @@ html[data-theme="dark"] .qt-steer-btn:hover:not(:disabled) { color: #041e49; }
 .qt-icon-btn.danger:hover:not(:disabled) {
   background: var(--danger-bg);
   color: var(--danger);
+}
+.qt-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 /* In-app floating notification banners (WebToApp / foreground / fallback) */

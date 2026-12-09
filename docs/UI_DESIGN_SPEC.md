@@ -79,7 +79,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
    - 会话右上角仅保留单枚 **`#moreBtn`**（撤销独立工作区按钮 `#wsBtn`，工作区 `Git / 文件 / 产物` 入口统一由会话 `…` 面板承接）；
    - 运行模式切换（`执行 / Plan`）、`+`（含 `设为持久目标`）与 **模型/思考深度选择器 `.comp-model-btn`** 统一收敛至底部输入舱 `.composer-bar` 两侧（模型按钮紧邻单槽位 `#sendBtn` 发送/停止主钮左侧，桌面端向上弹出 `.comp-model-pop`），**会话 `…` 菜单与移动端 `#mobileSheet` 严禁重复放置执行模式、模型切换、设为目标或全局事件入口**；
    - 侧栏归档入口统一收敛于侧栏 `… -> 查看已归档会话`（移除列表底部 `.side-arch-foot`）；应用页节点筛选收敛于 `… -> 节点筛选`（默认隐藏 `#webNodeFilter`，仅在筛选特定节点时展示单枚可点击清除胶囊）。
-3. **仅关键确认操作保留简短胶囊按钮（`.ab-btn.primary` / `.ab-btn.tonal` / `.ab-btn-primary` / `.qt-steer-btn`）**：新建会话「**创建**」、编辑应用/更新设置/Webhook「**保存**」、提问卡「**提交**」、实施计划「**批准**」、排队发送后的「**引导**」（`.qt-steer-btn`）以及暂停恢复卡「**继续生成** / **恢复队列**」。
+3. **仅关键确认操作保留简短胶囊按钮（`.ab-btn.primary` / `.ab-btn.tonal` / `.ab-btn-primary` / `.qt-steer-btn`）**：新建会话「**创建**」、编辑应用/更新设置/Webhook「**保存**」、提问卡「**提交**」、实施计划「**批准**」、排队发送后的上下文自适应行内操作（`.qt-steer-btn`：运行态为「**引导**」、空闲/中断态为「**立即发**」、乐观入队同步中为禁用态「**同步中**」）以及恢复/暂停卡「**继续当前任务** / **继续生成** / **发送排队消息**」。
 4. **高频外露、低频收拢入 `…` 菜单**：任意顶栏或卡片操作区禁止堆叠超出高频必需数量的图标按钮与纯展示文字胶囊（如内部路径/URL 徽标）；低频操作（刷新列表、节点筛选、网页后退/前进、编辑配置、直连地址复制、新标签打开、关闭标签及危险删除）一律收敛至对应 `…` Popover 菜单中。
 5. **禁止超大饱和图标按钮**：单图标强调入口一律采用 `.icon-btn.tonal`（`32px–34px`）搭配 `15px–16px` SVG，禁用 `.icon-btn.lg.primary`。
 
@@ -116,7 +116,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 - JS API：`ABUI.checkbox({ id, label, desc, checked, card, disabled, onchange })`、`ABUI.switchRow({ id, title, desc, checked, onchange })`。
 
 ### 4.6 Cards & Progress
-- 5 大对话交互卡（`cards.js`）：`.ab-err-card`、`.ab-recover-card`（含用户手动暂停生成的冷静中性分支 `.ab-recover-card.is-paused`，配「继续生成」主钮与存在剩余排队时的「恢复队列」次级按钮，消息页脚对应显示柔和 `<span class="tag sub">已暂停</span>`）、`.ab-steps-card`（`.ab-progress-track` / `.ab-progress-fill`）、`.ab-q-card`（`.ab-opt-chip`）、`.ab-plan-card`。
+- 5 大对话交互卡（`cards.js`）：`.ab-err-card`、`.ab-recover-card`（含用户手动暂停生成的冷静中性分支 `.ab-recover-card.is-paused`；存在待发送队列时主按钮明确为「继续当前任务」且同排提供 Tonal「发送排队消息」，同时自动隐藏排队托盘头部重复的播放按钮，杜绝双「恢复队列」入口混淆；点击任一恢复按钮即刻锁定卡片与排队托盘为「恢复中…」态，消息页脚对应显示柔和 `<span class="tag sub">已暂停</span>`）、`.ab-steps-card`（`.ab-progress-track` / `.ab-progress-fill`）、`.ab-q-card`（`.ab-opt-chip`）、`.ab-plan-card`。
 - **计划进度卡片规范**：右上角徽章仅展示 `done/total`（如 `2/5`），严禁出现 `(XX%)`；回合完成或服务重启后必须常驻保留（**禁止默认自动折叠**）；更新步骤必须优先调用 **`BridgeCards.updatePlanStepsCard(cardEl, planSteps, opt)`** 原地刷新，使进度条平稳动画前进。
 - 领域卡片：`.web-card`（`mounts.js`，横向紧凑三段布局：左侧应用图标 + 中间 `.web-card-body` 名称/状态点/地址 + 右侧悬浮显示单颗 `…` `.web-card-more` 弹出 `#webCardMorePop`，禁止铺开多枚操作按钮及冗余路径/代理文案）、`.ev-card` / `.ev-notif-banner`（`webhooks.js`：通知中心「通知 / Webhook / 事件流」三页，自适应 WebToApp/HTTP 与浏览器权限并提供应用内浮层通知 `#abNotifStack` + 提示音 + Webhook 编辑/开关/投递记录及零闪烁事件流前置插入）、`.upd-node-card`（`updater.js`）、`.ag-card`（零 Agent 启动引导）。
 - JS API：`ABUI.progressBar(pct)`、`BridgeCards.renderPlanStepsCard(planSteps, opt)`、`BridgeCards.updatePlanStepsCard(cardEl, planSteps, opt)`。
@@ -143,7 +143,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 - **无边界渐变顶栏 & 无顶栏直连应用查看器**：`.chat-header`（`position: absolute; border-bottom: none;` + `linear-gradient` + `backdrop-filter: blur(10px)` + `mask-image` 底部羽化，右侧仅保留单颗 `#moreBtn`）与单行 `.web-home-head`（常规态仅保留可折叠搜索图标、Tonal `+`、与 `…` 更多菜单三枚纯 SVG 按钮）。打开应用后的 `#webViewerView` **彻底取消顶部 `.web-bar` 标题栏**，由 `#webFrameHost` 占满 `100%` 视口高度，并在右上角渲染可纵向拖拽的半透明悬浮胶囊 `.web-float-ctrl`（仅「返回应用列表」`grid` + `…` `moreH` 两个 `28px` 纯 SVG 按钮）；运行中标签切换、模式标签 `.web-mode-badge`（「直连 / 兼容反代 / HTTPS 兼容反代 / 远端反代」）、一键模式切换、刷新、全屏、同源后退/前进、直连 URL 复制、新标签打开、编辑配置与关闭应用统一收敛至 `#webViewerMorePop`。`.web-mount-modal` 包含「地址」「名称」「打开方式」分段器（`.mp-seg`：`直连渲染` / `兼容反代`；直连态隐藏代理专用复选框）以及折叠「更多选项」`.wm-adv`，直连超时兜底提示由 `.web-direct-hint` 承接（移动端 `.web-direct-hint-txt` 与操作钮分两行横排，检测到本机防火墙阻断时追加「复制放行命令」）。`.msg-container` 顶部留白避让（Desktop `62px` / Mobile `50px`）。
 - **消息生成图 & 上传进度芯片**：AI 消息内生成的图片统一使用 `.msg-att-media` 包裹 `.msg-att-img`（`object-fit: contain`）与可点击图片超链接 `.msg-att-link`（左键打开 `ABUI.lightbox.open` 预览，工具栏含下载原图与复制路径；中键/Ctrl+Click 支持浏览器新标签直开）；`.comp-edit-bar` 在队列编辑态提示当前编辑序号并提供「取消编辑」；`.att-item.is-uploading` / `.is-error` 展示图片本地 `blob:` 缩略图（`.att-thumb-wrap`）、`2.5px` 进度条（`.att-progress-track` / `.att-progress-fill` 及 `.is-indeterminate` `@keyframes abAttIndeterminate` 滑动进度条用于「传输中… / 同步至远端节点… / 服务器保存中…」阶段）与取消/重试按钮（`.att-retry`）。
 - **零顶部空白移动端视口契约**：禁用 `viewport-fit=cover` 与顶栏 `env(safe-area-inset-top)` 虚假留白，避免系统状态栏下再空出一截；非键盘态下将 `--vvt` 锁为 `0px`，并随 `data-view`（`list` / `chat` / `web`）动态同步 `#metaThemeColor` 匹配顶栏底色。
-- **排队托盘（Queued Turns Tray）**：`.queued-tray` > `.qt-head`（`.qt-head-left` 含暂停徽章 `.qt-state-pill`、`.qt-head-right` 含暂停/恢复队列及清空 `.qt-icon-btn`）+ `.qt-list`（`gap: 2px; max-height: 224px; overflow-y: auto;`）> `.qt-item`（含 `.is-busy` / `.is-editing` 与 `.qt-editing-pill`「编辑中」状态、`.qt-body` 展示 2 行 `.qt-text` 与 `.qt-meta-pills`/`.qt-meta-pill` 上下文/附件微徽章，点击编辑回到主输入框 `.composer` 并由 `.comp-edit-bar` 提示，以及发送后专属的胶囊引导 `.qt-steer-btn`（「引导」）与编辑 `edit`、取消 `close` 纯 SVG 操作）。
+- **排队托盘（Queued Turns Tray）**：`.queued-tray`（含恢复锁定态 `.is-busy`）> `.qt-head`（`.qt-head-left` 含暂停徽章 `.qt-state-pill` 与恢复同步态 `.qt-state-pill.is-syncing`「恢复中…」、`.qt-head-right` 含暂停/恢复队列及清空 `.qt-icon-btn`；当上方 `.ab-recover-card` 可见时不重复渲染播放钮）+ `.qt-list`（`gap: 2px; max-height: 224px; overflow-y: auto;`）> `.qt-item`（含 `.is-busy` / `.is-editing` 与 `.qt-editing-pill`「编辑中」状态、`.qt-body` 展示 2 行 `.qt-text` 与 `.qt-meta-pills`/`.qt-meta-pill` 上下文/附件微徽章，点击编辑回到主输入框 `.composer` 并由 `.comp-edit-bar` 提示，以及上下文自适应 `.qt-steer-btn`（运行中「引导」/ 空闲或中断「立即发」/ 乐观同步禁用态「同步中」）与编辑 `edit`、取消 `close` 纯 SVG 操作）。
 - **M3 Plain Tooltip**：桌面精细指针环境（`@media (hover: hover) and (pointer: fine)`）由 `ABUI.tooltip.init()` 挂载唯一 `#abTooltip`，悬停前暂存并移除原生 `title` 防止双框重叠，默认下方 `7px` 自动避让视口与上翻，粗指针/触屏静默。
 - **Toast**：`ABUI.toast(msg, durationMs)` 控制 `#toast` 顶置胶囊提示。
 
@@ -158,7 +158,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 ## 6. 工程落地与发版检查清单
 
 1. **组件复用原则**：新增或修改 UI 时，优先扩展并调用 [`static/app/ui.css`](../static/app/ui.css) 与 [`static/app/ui.js`](../static/app/ui.js) 中的 `ABUI.*`，**严禁** 在业务 JS 中散落手写重复 SVG 字符串或绕过 `--menu-item-gap` 使用 `display: block` 菜单容器；新增通用组件须同步补充至 [`static/ui-kit.html`](../static/ui-kit.html) 与本文档。交互层渲染约束须同时遵守 [`INTERACTION_SPEC.md`](INTERACTION_SPEC.md)。
-2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`7.6`**）：
+2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`7.7`**）：
    - [`index.html`](../index.html)（`ui.css`、`theme.css`、品牌图标及 `idb/ui/cards/webhooks/mounts/updater/main.js`）
    - [`static/sw.js`](../static/sw.js)（`CACHE_NAME = 'agent-bridge-shell-vX.Y'` 与 `PRECACHE_URLS`）
    - [`static/app/ui.js`](../static/app/ui.js)（`VERSION = 'X.Y'`）

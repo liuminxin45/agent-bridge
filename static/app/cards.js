@@ -108,64 +108,97 @@
     const titleIcon = userStopped ? ui().icon('pause', { size: 15 }) : ICO_WARN;
     const defaultReason = userStopped
       ? (hasQueue
-        ? `当前已暂停生成与自动排队（还有 ${queueCount} 条待发送消息），可随时继续。`
+        ? `当前已暂停生成，另有 ${queueCount} 条待发送消息已暂停。可继续当前任务，或直接发送排队消息。`
         : '已在当前位置保留已生成内容与输入草稿，可随时继续生成。')
-      : '连接或服务中断，可恢复继续。';
+      : (hasQueue
+        ? `连接或服务中断，另有 ${queueCount} 条待发送消息已暂停。可先继续当前任务，或直接发送排队消息。`
+        : '连接或服务中断，可恢复继续。');
+    let detailText = String(reason || '').trim() || defaultReason;
+    if (reason && hasQueue && !/排队|队列/.test(detailText)) {
+      detailText += `\n另有 ${queueCount} 条待发送消息已暂停，可先「继续当前任务」或直接「发送排队消息」。`;
+    }
+    const continueLabel = hasQueue ? '继续当前任务' : (userStopped ? '继续生成' : '继续');
     const continueBtn = ui().button({
       icon: 'play',
       iconSize: 13,
-      label: userStopped ? '继续生成' : '继续',
+      label: continueLabel,
       variant: 'primary',
-      title: userStopped ? '从当前进度继续生成' : '继续执行',
-      ariaLabel: '继续',
+      title: hasQueue ? '忽略排队，先从断点继续完成上一轮任务' : (userStopped ? '从当前进度继续生成' : '继续执行'),
+      ariaLabel: continueLabel,
       attrs: 'data-act="continue"',
     });
     const resumeQueueBtn = hasQueue
       ? ui().button({
         icon: 'queueAdd',
         iconSize: 13,
-        label: '恢复队列',
+        label: '发送排队消息',
         variant: 'tonal',
-        title: '仅恢复自动发送排队消息',
-        ariaLabel: '恢复队列',
+        title: '跳过上一轮续写，立即发送待发送队列中的下一条消息',
+        ariaLabel: '发送排队消息',
         attrs: 'data-act="resume_queue"',
       })
       : '';
     card.innerHTML =
       `<div class="ab-card-head"><span class="dd-opt-row">${titleIcon}<span>${esc(titleText)}</span></span></div>` +
-      `<div class="ab-err-detail">${esc(reason || defaultReason)}</div>` +
+      `<div class="ab-err-detail">${esc(detailText)}</div>` +
       `<div class="ab-card-acts">` +
       continueBtn +
       resumeQueueBtn +
-      ui().iconButton({ icon: 'refresh', iconSize: 14, title: '重试', ariaLabel: '重试', attrs: 'data-act="retry"' }) +
-      ui().iconButton({ icon: 'close', iconSize: 14, strokeWidth: 2.2, title: '忽略', ariaLabel: '忽略', attrs: 'data-act="dismiss"' }) +
+      ui().iconButton({ icon: 'refresh', iconSize: 14, title: '重发上一条用户消息', ariaLabel: '重试', attrs: 'data-act="retry"' }) +
+      ui().iconButton({ icon: 'close', iconSize: 14, strokeWidth: 2.2, title: '忽略中断提示', ariaLabel: '忽略', attrs: 'data-act="dismiss"' }) +
       `</div>`;
 
     card.querySelectorAll('button[data-act]').forEach((btn) => {
       btn.onclick = async () => {
+        if (card.dataset.busy === '1') return;
         const action = btn.dataset.act;
+        card.dataset.busy = '1';
+        const origHtml = btn.innerHTML;
         card.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+        if (action === 'continue' || action === 'resume_queue') {
+          const lblSpan = btn.querySelector('span:last-child');
+          if (lblSpan) lblSpan.textContent = action === 'resume_queue' ? '发送中…' : '继续中…';
+        }
+        if (a.onRecoverPending) a.onRecoverPending(agent, sid, action);
         try {
           const j = await a.api('/api/sessions/recover', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ agent, id: sid, action }),
           });
+          if (a.onRecoverSettled) a.onRecoverSettled(agent, sid, action, j);
           if (j && j.ok) {
-            const msg = action === 'dismiss'
-              ? '已忽略中断提示'
-              : (action === 'resume_queue' ? '已恢复队列自动发送' : '已触发恢复指令');
+            let msg = '已继续执行当前任务';
+            if (action === 'dismiss') {
+              msg = '已忽略中断提示';
+            } else if (j.alreadyRunning) {
+              msg = '任务已在运行中，状态已同步';
+            } else if (action === 'resume_queue') {
+              msg = (j.dispatched || j.dispatchedItem)
+                ? '已开始发送排队消息'
+                : (j.empty ? '待发送队列已清空' : '已恢复队列自动发送');
+            } else if (action === 'retry') {
+              msg = '已重新发送上一条指令';
+            }
             if (a.toast) a.toast(msg);
-            if (action !== 'dismiss' && a.onRecoverStarted) a.onRecoverStarted(sid);
-            if (a.reloadCurrent) a.reloadCurrent();
-            if (a.loadList) a.loadList({ silent: true });
+            if (action !== 'dismiss' && a.onRecoverStarted) a.onRecoverStarted(sid, action, j);
+            if (a.reloadCurrentSilent) a.reloadCurrentSilent();
+            else if (a.reloadCurrent) a.reloadCurrent();
+            if (a.loadList) a.loadList({ silent: true, force: true });
           } else {
             if (a.toast) a.toast((j && ((j.err && j.err.detail) || j.error)) || '恢复操作失败');
+            card.dataset.busy = '0';
+            btn.innerHTML = origHtml;
             card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+            if (a.reloadCurrentSilent) a.reloadCurrentSilent();
           }
         } catch (e) {
-          if (a.toast) a.toast('恢复请求失败');
+          if (a.onRecoverSettled) a.onRecoverSettled(agent, sid, action, null);
+          if (a.toast) a.toast('恢复请求失败，已尝试同步最新状态');
+          card.dataset.busy = '0';
+          btn.innerHTML = origHtml;
           card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+          if (a.reloadCurrentSilent) a.reloadCurrentSilent();
         }
       };
     });
