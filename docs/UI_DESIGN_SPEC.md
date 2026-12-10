@@ -158,7 +158,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 ## 6. 工程落地与发版检查清单
 
 1. **组件复用原则**：新增或修改 UI 时，优先扩展并调用 [`static/app/ui.css`](../static/app/ui.css) 与 [`static/app/ui.js`](../static/app/ui.js) 中的 `ABUI.*`，**严禁** 在业务 JS 中散落手写重复 SVG 字符串或绕过 `--menu-item-gap` 使用 `display: block` 菜单容器；新增通用组件须同步补充至 [`static/ui-kit.html`](../static/ui-kit.html) 与本文档。交互层渲染约束须同时遵守 [`INTERACTION_SPEC.md`](INTERACTION_SPEC.md)。
-2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`7.8`**）：
+2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`7.10`**）：
    - [`index.html`](../index.html)（`ui.css`、`theme.css`、品牌图标及 `idb/ui/cards/webhooks/mounts/updater/main.js`）
    - [`static/sw.js`](../static/sw.js)（`CACHE_NAME = 'agent-bridge-shell-vX.Y'` 与 `PRECACHE_URLS`）
    - [`static/app/ui.js`](../static/app/ui.js)（`VERSION = 'X.Y'`）

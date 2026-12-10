@@ -374,6 +374,8 @@ CODEX_STATE = os.path.join(CODEX_HOME, "state_5.sqlite")
 CODEX_HISTORY = os.path.join(CODEX_HOME, "thread_history_1.sqlite")
 CODEX_QUEUE_DB = os.path.join(CODEX_HOME, "queue_1.sqlite")
 CODEX_WRITER_LOCKS_DIR = os.path.join(CODEX_HOME, "thread-writer-locks")
+CODEX_SUBMISSIONS_PATH = os.path.join(HERE, "data", "codex_submissions.json")
+_CODEX_SUBMISSIONS_LOCK = threading.Lock()
 
 
 def codex_conn():
@@ -6046,44 +6048,96 @@ def _codex_writer_lock_held(tid):
     return False
 
 
+def _codex_submission_fingerprint(text, attachments):
+    upload_ids = sorted({a["id"] for a in (attachments or ()) if str(a.get("id") or "").startswith("att_")})
+    return compute_ver([str(text or "").replace("\r\n", "\n").strip(), upload_ids])
+
+
+def _codex_public_submission(rec):
+    return {k: rec[k] for k in ("mid", "ts", "text", "attachments", "queueItemId")}
+
+
+def _codex_submissions(tid):
+    with _CODEX_SUBMISSIONS_LOCK:
+        return safe_json_load(CODEX_SUBMISSIONS_PATH, {}).get(tid, [])
+
+
+def _codex_record_submission(tid, mid, text, attachments, fingerprint, submitted_ms, queue_item_id=""):
+    import attachments as att_mod
+    rec = {
+        "mid": mid or uuid.uuid4().hex,
+        "ts": submitted_ms,
+        "text": text,
+        "attachments": [att_mod._compact_meta(meta) for meta in attachments],
+        "queueItemId": queue_item_id,
+        "fingerprint": fingerprint,
+    }
+    with _CODEX_SUBMISSIONS_LOCK:
+        store = safe_json_load(CODEX_SUBMISSIONS_PATH, {})
+        rows = store.get(tid, [])
+        store[tid] = ([r for r in rows if r.get("mid") != rec["mid"]] + [rec])[-80:]
+        try:
+            atomic_json_save(CODEX_SUBMISSIONS_PATH, store)
+        except OSError as ex:
+            diag_log("WARN", "turn", "codex.submission_save_failed", sid=tid, err=str(ex))
+    return _codex_public_submission(rec)
+
+
+def _codex_unconfirmed_submissions(tid, messages):
+    receipts = _codex_submissions(tid)
+    if not receipts:
+        return []
+    earliest = min(rec["ts"] for rec in receipts)
+    by_fingerprint = {}
+    for msg in messages:
+        ts = int(msg.get("ts") or 0)
+        if msg.get("role") == "user" and ts >= earliest:
+            key = _codex_submission_fingerprint(msg.get("text"), msg.get("attachments"))
+            by_fingerprint.setdefault(key, deque()).append((ts, msg))
+    queued_ids = {item["id"] for item in _codex_native_queue_items(tid)} if any(r["queueItemId"] for r in receipts) else set()
+    pending = []
+    for rec in sorted(receipts, key=lambda r: r["ts"]):
+        if rec["queueItemId"] in queued_ids:
+            pending.append(_codex_public_submission(rec))
+            continue
+        candidates = by_fingerprint.get(rec["fingerprint"])
+        while candidates and candidates[0][0] < rec["ts"]:
+            candidates.popleft()
+        if candidates:
+            _, msg = candidates.popleft()
+            msg["submissionMid"] = rec["mid"]
+        else:
+            pending.append(_codex_public_submission(rec))
+    return pending
+
+
 def _codex_parse_native_queue_payload(payload_json):
-    """解析 Codex 原生 queue_1.sqlite payload_json，返回 (display_text, raw_text, att_count)。"""
-    raw_text = ""
-    att_count = 0
+    """Return the user's visible text and file metadata from a native queue item."""
     try:
         obj = json.loads(payload_json or "{}")
-    except Exception:
+    except ValueError:
         obj = {}
-    if isinstance(obj, dict):
-        ui = obj.get("UserInput") if isinstance(obj.get("UserInput"), dict) else obj
-        content = ui.get("content") if isinstance(ui, dict) else None
-        if isinstance(content, list):
-            parts = []
-            for blk in content:
-                if not isinstance(blk, dict):
-                    continue
-                bt = str(blk.get("type") or "")
-                if bt in ("text", "input_text"):
-                    txt = str(blk.get("text") or "")
-                    if txt:
-                        parts.append(txt)
-                elif bt in ("image", "input_image", "localImage", "local_image"):
-                    att_count += 1
-            raw_text = "\n".join(parts).strip()
-        elif isinstance(obj.get("message"), str):
-            raw_text = obj.get("message", "").strip()
-    clean_text = _clean_codex_user_text(raw_text, has_atts=(att_count > 0))
-    try:
-        import attachments as att_mod
-        stripped, rec_atts = att_mod.strip_prompt_attachment_scaffolding(clean_text)
-        clean_text = stripped
-        if rec_atts:
-            att_count = max(att_count, len(rec_atts))
-    except Exception:
-        pass
-    if not clean_text and raw_text:
-        clean_text = raw_text
-    return clean_text, raw_text, att_count
+    if not isinstance(obj, dict):
+        return "", [], 0
+    ui = obj.get("UserInput") if isinstance(obj.get("UserInput"), dict) else obj
+    content = ui.get("content")
+    att_count = 0
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in ("text", "input_text"):
+                parts.append(str(block.get("text") or ""))
+            elif block.get("type") in ("image", "input_image", "localImage", "local_image"):
+                att_count += 1
+        raw_text = "\n".join(parts).strip()
+    else:
+        raw_text = str(obj.get("message") or "").strip()
+    import attachments as att_mod
+    clean_text = _clean_codex_user_text(raw_text, has_atts=bool(att_count))
+    text, attached = att_mod.strip_prompt_attachment_scaffolding(clean_text)
+    return text, attached, max(att_count, len(attached))
 
 
 def _codex_native_queue_items(tid):
@@ -6103,18 +6157,18 @@ def _codex_native_queue_items(tid):
             nid = str(r["id"] or "").strip()
             if not nid:
                 continue
-            clean_text, raw_text, att_count = _codex_parse_native_queue_payload(r["payload_json"])
+            clean_text, attached, att_count = _codex_parse_native_queue_payload(r["payload_json"])
             created_ms = int(r["created_at_ms"] or 0)
             updated_ms = int(r["updated_at_ms"] or created_ms or 0)
             out.append({
                 "id": f"cxq_{nid}",
                 "nativeId": nid,
                 "mid": "",
-                "text": clean_text or ("（已添加附件）" if att_count else ""),
-                "rawText": clean_text or raw_text or ("（已添加附件）" if att_count else ""),
+                "text": clean_text,
+                "rawText": clean_text,
                 "contexts": [],
                 "attachments": [],
-                "attMetas": [],
+                "attMetas": attached,
                 "attCount": int(att_count),
                 "editing": False,
                 "readonly": True,
@@ -6670,6 +6724,12 @@ def _codex_local_image_attachment(tid, raw_path):
     if not clean or not os.path.isfile(clean):
         return None
     try:
+        upload_id = re.match(r"(att_[a-f0-9]{16})_", os.path.basename(clean))
+        if upload_id:
+            import attachments as att_mod
+            meta, upload_path = att_mod.get_attachment(upload_id.group(1))
+            if meta and meta.get("is_image") and os.path.samefile(clean, upload_path):
+                return att_mod._compact_meta(meta)
         import workspace_fs as wfs
         ws_resolved, allowed, temp_roots, brain_roots = _collect_local_file_roots(cid=str(tid or ""))
         meta = wfs.resolve_local_file(
@@ -8431,6 +8491,7 @@ def codex_transcript(tid, limit=100, full=False):
             "lastTurnPlanExplanation": orphan_last_plan_expl,
             "pendingInteractions": _ix_mgr().list_pending(session_id=tid, agent="codex"),
             "goal": codex_goals(tid),
+            "pendingUserMessages": _codex_unconfirmed_submissions(tid, all_items),
             "allMessages": all_items,
             "messages": all_items[-limit:],
         }
@@ -8451,6 +8512,12 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
     record_atts_now = True
 
     with _codex_cid_lock(tid):
+        prior = next((r for r in _codex_submissions(tid) if r["mid"] == mid), None) if mid else None
+        if prior:
+            return {
+                "id": tid, "transport": "codex-queue", "queued": True,
+                "submission": _codex_public_submission(prior),
+            }
         draft = _draft_get("codex", tid)
         if draft:
             cwd = draft["cwd"] if os.path.isdir(draft.get("cwd", "")) else HOME
@@ -8589,6 +8656,7 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
                     codex_exe = resolve_codex_exe()
                     if not codex_exe:
                         raise RuntimeError("未找到 codex.exe")
+                    submitted_ms = int(time.time() * 1000)
                     cmd = [codex_exe, "queue", "--resume", "--thread", tid, "--message", augmented]
                     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=40)
                     out = (r.stdout or "").strip()
@@ -8603,14 +8671,23 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
                         tail = "\n".join(x for x in err.splitlines() if "stale arg0" not in x)
                         raise RuntimeError((tail or out or "queue 失败")[:400])
                     _COLLECT_CACHE["ts"] = 0
+                    import attachments as att_mod
+                    sent_text, _ = att_mod.strip_prompt_attachment_scaffolding(augmented, att_metas)
+                    fingerprint = _codex_submission_fingerprint(sent_text, att_metas)
                     native_q = _codex_native_queue_items(tid)
-                    q_item = native_q[-1] if native_q else None
+                    q_item = next((it for it in native_q if it["createdAt"] >= submitted_ms
+                                   and _codex_submission_fingerprint(it["rawText"], it["attMetas"]) == fingerprint), None)
+                    submission = _codex_record_submission(
+                        tid, mid, str(raw_text or sent_text).strip(),
+                        att_metas, fingerprint, submitted_ms, (q_item or {}).get("id", ""),
+                    )
                     diag_log("INFO", "turn", "codex.queued_native", sid=tid, native_count=len(native_q), atts=len(att_metas))
                     res = {
                         "id": tid,
                         "transport": "codex-queue",
                         "queued": True,
                         "queueItem": q_item,
+                        "submission": submission,
                         "stdout": out[-400:],
                         "stderr": err[-200:],
                     }
@@ -12850,6 +12927,7 @@ class Handler(BaseHTTPRequestHandler):
                         "live": "running" if (is_b or is_ext) else "idle",
                         "liveSource": "bridge" if is_b else ("desktop" if is_ext else ""),
                         "queueItem": res.get("queueItem"),
+                        "submission": res.get("submission"),
                         **_queue_state_dict("codex", real_id),
                         "result": res,
                     }

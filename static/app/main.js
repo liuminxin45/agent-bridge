@@ -89,6 +89,7 @@
   let liveExtrasSig = '';
   let showArchived = false;
   let curQueuedMsgs = [];
+  let curPendingUserMessages = [];
   let curQueuePaused = false;
   let editingQueueId = '';
   let editingQueueSessionKey = '';
@@ -147,6 +148,7 @@
     curInterruptedInfo = null;
     curSendErr = null;
     curQueuedMsgs = [];
+    curPendingUserMessages = [];
     curQueuePaused = false;
     editingQueueId = '';
     editingQueueSessionKey = '';
@@ -2385,7 +2387,16 @@
   function computeMsgSig(list) {
     if (!list || !list.length) return '0';
     const last = list[list.length - 1];
-    return `${list.length}:${msgDomSig(last, true)}`;
+    let userSig = '';
+    if (curTab === 'codex' && last.role !== 'user') {
+      for (let i = list.length - 2; i >= 0; i--) {
+        if (list[i]?.role === 'user') {
+          userSig = ':' + msgBaseSig(list[i]);
+          break;
+        }
+      }
+    }
+    return `${list.length}:${msgDomSig(last, true)}${userSig}`;
   }
 
   function computeLiveExtrasSig() {
@@ -2847,7 +2858,8 @@
       ts: m.ts || 0,
       showCopy: !!rawText,
       showQuote: !!rawText,
-      statusHtml: m.interruptedPartial ? (isStoppedPartial ? '<span class="tag sub">已暂停</span>' : '<span class="tag warn">中断保留</span>') : '',
+      statusHtml: m.type === 'pendingUserMessage' ? '<span class="tag warn">待 Codex 确认</span>' :
+        (m.interruptedPartial ? (isStoppedPartial ? '<span class="tag sub">已暂停</span>' : '<span class="tag warn">中断保留</span>') : ''),
     });
     if (footerHtml) {
       const tmpFoot = document.createElement('div');
@@ -2881,10 +2893,21 @@
   function renderMsgs() {
     const listEl = document.getElementById('msgList');
     if (!listEl) return;
-    const visibleData = msgData.filter((m) => m && !isHiddenInternalNoticeMsg(m));
+    const committedData = msgData.filter((m) => m && !isHiddenInternalNoticeMsg(m));
+    const visibleData = committedData.slice();
+    const pendSlice = pendingMsgs.filter((p) => p.cid === cur);
+    if (curTab === 'codex' && curPendingUserMessages.length) {
+      const queuedIds = new Set(curQueuedMsgs.map((item) => item.id));
+      const seenMids = new Set([...pendSlice.map((p) => p.mid), ...visibleData.map((m) => m.submissionMid)]);
+      for (const submission of curPendingUserMessages) {
+        if (queuedIds.has(submission.queueItemId) || seenMids.has(submission.mid)) continue;
+        const entry = { ...submission, submissionMid: submission.mid, role: 'user', type: 'pendingUserMessage' };
+        const next = visibleData.findIndex((m) => Number(m.ts || 0) > submission.ts);
+        visibleData.splice(next < 0 ? visibleData.length : next, 0, entry);
+      }
+    }
     const start = Math.max(0, visibleData.length - msgCount);
     const slice = visibleData.slice(start);
-    const pendSlice = pendingMsgs.filter((p) => p.cid === cur);
 
     if (!slice.length && !pendSlice.length) {
       listEl.innerHTML = '<div class="side-empty">暂无对话记录</div>';
@@ -2918,11 +2941,11 @@
     const allowedPlanSet = new Set();
     const suppressLastTurnPlan = hasActiveLivePlanSteps();
     let lastUserInData = -1;
-    for (let i = visibleData.length - 1; i >= 0; i--) {
-      if (visibleData[i] && visibleData[i].role === 'user') { lastUserInData = i; break; }
+    for (let i = committedData.length - 1; i >= 0; i--) {
+      if (committedData[i].role === 'user') { lastUserInData = i; break; }
     }
     let turnCandidate = null;
-    visibleData.forEach((m, idx) => {
+    committedData.forEach((m, idx) => {
       if (!m) return;
       if (m.role === 'user') {
         if (turnCandidate) allowedPlanSet.add(turnCandidate);
@@ -2939,7 +2962,8 @@
 
     const desiredNodes = [];
     slice.forEach((m, i) => {
-      const key = m.idx != null ? ('idx_' + m.idx) : ('m_' + (start + i));
+      const key = m.submissionMid ? 'submission_' + m.submissionMid :
+        (m.idx != null ? 'idx_' + m.idx : 'm_' + (start + i));
       const allowPs = allowedPlanSet.has(m);
       const baseSig = msgBaseSig(m);
       const planSig = msgPlanSig(m, allowPs);
@@ -3195,6 +3219,16 @@
       const ttl = (p.serverQueued && curLive === 'running') ? 600000 : 60000;
       if (now - p.ts > ttl) return false;
       const rawKey = (p.rawText != null ? String(p.rawText) : String(p.text || '')).slice(0, 200);
+      if (curTab === 'codex') {
+        const attIds = (p.attachments || []).map((a) => a.id).filter(Boolean);
+        return !tail.some((m) => {
+          if (m.submissionMid === p.mid) return true;
+          const atts = m.attachments || [];
+          return m.ts >= (p.submittedAt || p.ts) - 5000 &&
+            attIds.every((id) => atts.some((a) => a.id === id)) &&
+            (rawKey ? String(m.text || '').includes(rawKey) : atts.length > 0);
+        });
+      }
       if (!rawKey) {
         return !tail.some((m) => Array.isArray(m.attachments) && m.attachments.length > 0 && (!m.ts || m.ts >= p.ts - 5000));
       }
@@ -3512,6 +3546,7 @@
         lastTurnPlanExplanation: finalResp.lastTurnPlanExplanation || '',
         pendingInteractions: finalResp.pendingInteractions || [],
         queuedMessages: Array.isArray(finalResp.queuedMessages) ? finalResp.queuedMessages : [],
+        pendingUserMessages: finalResp.pendingUserMessages || [],
         queuePaused: Boolean(finalResp.queuePaused),
         goal: finalResp.goal !== undefined ? finalResp.goal : null,
         subagents: finalResp.subagents || [],
@@ -3833,13 +3868,20 @@
     const newSig = computeMsgSig(merged);
     curPendingInteractions = data.pendingInteractions || [];
     const queueStale = (opt && opt.qVerSnap != null && opt.qVerSnap !== queueMutVer);
+    let submissionsChanged = false;
     if (!queueStale) {
+      const nextSubmissions = data.pendingUserMessages || [];
+      submissionsChanged = JSON.stringify(curPendingUserMessages) !== JSON.stringify(nextSubmissions);
+      curPendingUserMessages = nextSubmissions;
       const nextQueued = Array.isArray(data.queuedMessages) ? data.queuedMessages : [];
       const nextQueuePaused = Boolean(data.queuePaused);
       const queueChanged = (JSON.stringify(curQueuedMsgs) !== JSON.stringify(nextQueued)) || (curQueuePaused !== nextQueuePaused) || (prevLive !== curLive);
       curQueuedMsgs = nextQueued;
       curQueuePaused = nextQueuePaused;
-      if (queueChanged) renderQueuedTray();
+      if (queueChanged) {
+        renderQueuedTray();
+        submissionsChanged ||= curPendingUserMessages.length > 0;
+      }
     }
     const nextExtrasSig = computeLiveExtrasSig() + '|' + curOrphanPlanSteps.map((x) => `${x.step}:${x.status}`).join('|');
     const extrasChanged = nextExtrasSig !== liveExtrasSig;
@@ -3874,7 +3916,7 @@
         const ta = document.getElementById('inp');
         if (ta) ta.focus();
       }
-    } else if (finishingHandOff || newSig !== msgSignature || prevLive !== curLive || extrasChanged) {
+    } else if (finishingHandOff || newSig !== msgSignature || prevLive !== curLive || extrasChanged || submissionsChanged) {
       const prevLen = msgData.length;
       msgData = merged;
       msgSignature = newSig;
@@ -3931,6 +3973,7 @@
       curOrphanPlanExpl = '';
       lastTurnCompletedPlan = null;
       curPendingInteractions = [];
+      curPendingUserMessages = [];
       liveExtrasSig = '';
       renderQueuedTray();
       const convHost = document.getElementById('convCardsHost');
@@ -3967,6 +4010,7 @@
         hydratePlanStateFromPayload(id, cached, msgData, cachedRunningNow);
         curPendingInteractions = cached.pendingInteractions || [];
         curQueuedMsgs = Array.isArray(cached.queuedMessages) ? cached.queuedMessages : [];
+        curPendingUserMessages = cached.pendingUserMessages || [];
         curQueuePaused = Boolean(cached.queuePaused);
         renderQueuedTray();
         liveExtrasSig = computeLiveExtrasSig() + '|' + curOrphanPlanSteps.map((x) => `${x.step}:${x.status}`).join('|');
@@ -4346,6 +4390,10 @@
   }
 
   function applyCodexNativeQueueStatus(reply, id, startedAt) {
+    const submission = reply.submission || reply.result?.submission;
+    if (submission?.mid && !curPendingUserMessages.some((m) => m.mid === submission.mid)) {
+      curPendingUserMessages = [...curPendingUserMessages, submission].sort((a, b) => a.ts - b.ts);
+    }
     const live = reply.live || curLive;
     if (!isOldCodexDesktopStatus(curNode, curTab, id, live, startedAt)) {
       curLive = live;
@@ -4416,7 +4464,9 @@
             const nextDesktopMsgSig = `${Number(d.msgCount || 0)}:${Number(d.lastMsgTs || 0)}`;
             const prevDesktopMsgSig = sseState.desktopMsgSig || '';
             sseState.desktopMsgSig = nextDesktopMsgSig;
-            if (prevDesktopMsgSig && nextDesktopMsgSig !== prevDesktopMsgSig) {
+            const newestDisplayedTs = Number(msgData[msgData.length - 1]?.ts || 0);
+            if ((prevDesktopMsgSig && nextDesktopMsgSig !== prevDesktopMsgSig) ||
+                (targetTab === 'codex' && !prevDesktopMsgSig && Number(d.lastMsgTs || 0) > newestDisplayedTs)) {
               loadConv(targetId, { silent: true });
             }
           }
@@ -4432,13 +4482,19 @@
           sseState.planReview = d.planReview || null;
           sseState.attachments = Array.isArray(d.attachments) ? d.attachments : [];
           sseState.interactions = Array.isArray(d.pendingInteractions) ? d.pendingInteractions : [];
+          let submissionsChanged = false;
           if (typeof d.queuePaused === 'boolean' || Array.isArray(d.queuedMessages)) {
             if (typeof d.queuePaused === 'boolean') curQueuePaused = d.queuePaused;
-            if (Array.isArray(d.queuedMessages)) curQueuedMsgs = d.queuedMessages;
+            if (Array.isArray(d.queuedMessages)) {
+              const queuedIds = new Set(curQueuedMsgs.map((item) => item.id));
+              const nextIds = new Set(d.queuedMessages.map((item) => item.id));
+              submissionsChanged = curPendingUserMessages.some((m) => queuedIds.has(m.queueItemId) !== nextIds.has(m.queueItemId));
+              curQueuedMsgs = d.queuedMessages;
+            }
             syncHotTranscriptQueue(curNode, curTab, targetId, curQueuedMsgs, curQueuePaused);
             renderQueuedTray();
           }
-          if (prevHadLivePlan !== hasActiveLivePlanSteps()) renderMsgs();
+          if (submissionsChanged || prevHadLivePlan !== hasActiveLivePlanSteps()) renderMsgs();
           else renderSseStream();
         } else if (d.type === 'queue_updated' || d.type === 'queued_dispatched' || d.type === 'steered') {
           queueMutVer++;
@@ -6954,6 +7010,7 @@
     curInterruptedInfo = null;
     window.curInterruptedReason = '';
     const sendCur = cur;
+    const sendNode = curNode;
     const isQueueCandidate = Boolean(isSessionRunningState(curLive) && !wantSteer && !wantInterrupt);
     const btn = document.getElementById('sendBtn');
     if (btn && !isQueueCandidate) btn.disabled = true;
@@ -6979,7 +7036,8 @@
       liveExtrasSig = '';
       sseLastEid = 0;
     }
-    const pend = { mid, cid: sendCur, text: text || '（已发送附件）', rawText: rawUserText || text, attachments: atts, ts: Date.now(), done: false };
+    const submittedAt = Date.now();
+    const pend = { mid, cid: sendCur, text: text || '（已发送附件）', rawText: rawUserText || text, attachments: atts, ts: submittedAt, submittedAt, done: false };
     const optQid = 'opt_' + mid;
     const removeOptQueue = () => {
       if (!isQueueCandidate) return;
@@ -7056,9 +7114,10 @@
         }
         pend.done = true; pend.ts = Date.now();
         pend.serverQueued = !!(j.steered || j.interrupted);
+        const isCodexNativeQueue = isCodexNativeQueueReply(j);
         if (typeof j.queuePaused === 'boolean') curQueuePaused = j.queuePaused;
         if (j.queued) {
-          if (!isQueueCandidate) dropPend();
+          if (!isQueueCandidate) pendingMsgs = pendingMsgs.filter((p) => p !== pend);
           if (cur === nextId) {
             if (Array.isArray(j.queuedMessages)) {
               curQueuedMsgs = j.queuedMessages;
@@ -7069,6 +7128,7 @@
             queueMutVer++;
             syncHotTranscriptQueue(curNode, curTab, nextId, curQueuedMsgs, curQueuePaused);
             renderQueuedTray();
+            if (!isCodexNativeQueue && !isQueueCandidate) renderMsgs();
           }
         } else {
           if (isQueueCandidate) {
@@ -7092,11 +7152,14 @@
             if (cur === nextId) renderMsgs();
           }
         }
-        const isCodexNativeQueue = isCodexNativeQueueReply(j);
         toast(isCodexNativeQueue ? '已加入 Codex 桌面端队列' : (j.steered ? '已引导当前回合' : (j.queued ? '已加入队列' : (j.interrupted ? '已切换引导指令' : '已发送'))));
         if (cur === nextId) {
           if (isCodexNativeQueue) {
-            applyCodexNativeQueueStatus(j, nextId, startedAt);
+            if (sendNode === curNode && curTab === 'codex') {
+              applyCodexNativeQueueStatus(j, nextId, startedAt);
+              renderMsgs();
+              scrollToBottom(true);
+            }
           } else {
             curLive = 'running';
             curLiveSource = 'bridge';
