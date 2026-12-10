@@ -6957,7 +6957,33 @@ def _codex_close_proc(proc, stdin_lock=None):
                 pass
 
 
+def _codex_extract_thread_id(params):
+    """Extract threadId from Codex app-server JSON-RPC notification/request params."""
+    if not isinstance(params, dict):
+        return ""
+    for k in ("threadId", "thread_id"):
+        v = params.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    for sub_k in ("turn", "item", "msg"):
+        sub = params.get(sub_k)
+        if isinstance(sub, dict):
+            for k in ("threadId", "thread_id"):
+                v = sub.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    th = params.get("thread")
+    if isinstance(th, dict):
+        v = th.get("id")
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
 def _codex_record_notification_step(tid, method, params):
+    notif_tid = _codex_extract_thread_id(params)
+    if notif_tid and notif_tid != tid:
+        return
     now_ms = int(time.time() * 1000)
     if method:
         with _codex_turns_lock:
@@ -7463,6 +7489,12 @@ def _codex_drive_turn(tid, state):
                 continue
             method = o.get("method", "")
             params = o.get("params") or {}
+            notif_tid = _codex_extract_thread_id(params)
+            if notif_tid and notif_tid != tid:
+                with _codex_turns_lock:
+                    cur_meta = _codex_live_ts.get(tid) or {}
+                    _codex_live_ts[tid] = {"ts": int(time.time() * 1000), "seq": int(cur_meta.get("seq") or 0)}
+                continue
             if method:
                 _codex_record_notification_step(tid, method, params)
             if method == "turn/started":
@@ -7528,9 +7560,24 @@ def _codex_drive_turn(tid, state):
                             _turn_q().restore_front("codex", tid, deferred_steer)
                             _emit_queue_state("codex", tid, "queue_updated")
             elif method == "turn/completed" or (method == "error" and not params.get("willRetry")):
+                turn_obj = params.get("turn") or {}
+                ev_turn_id = str(turn_obj.get("id") or params.get("turnId") or "").strip()
+                cur_turn_id = str(state.get("turn_id") or "").strip()
+                if method == "turn/completed" and ev_turn_id and cur_turn_id and ev_turn_id != cur_turn_id and not state.get("cancel_sent") and not state.get("steer_cancel"):
+                    diag_log(
+                        "WARN",
+                        "turn",
+                        "codex.ignored_mismatched_turn_completed",
+                        sid=tid,
+                        expected_turn=cur_turn_id,
+                        got_turn=ev_turn_id,
+                        status=str(turn_obj.get("status") or ""),
+                    )
+                    continue
                 was_steer_cancel = bool(state.pop("steer_cancel", False))
                 by_user = bool(state.get("cancel_by_user"))
-                raw_err = (method == "error" or ((params.get("turn") or {}).get("status") == "failed"))
+                turn_status = str(turn_obj.get("status") or "").strip().lower()
+                raw_err = (method == "error" or turn_status in ("failed", "interrupted", "aborted", "cancelled"))
                 is_err = bool(raw_err and not was_steer_cancel and not state.get("cancel_sent"))
                 if state.get("cancel_sent"):
                     if by_user:
@@ -7542,8 +7589,9 @@ def _codex_drive_turn(tid, state):
                     _codex_stream_emit(tid, {"type": "done", "interrupted": True, "userStopped": by_user, **_queue_state_dict("codex", tid)})
                     break
                 if is_err:
-                    err_info = params.get("error") or (params.get("turn") or {}).get("error") or {}
-                    turn_error_msg = str(err_info.get("message") if isinstance(err_info, dict) else err_info or "Codex turn failed")[:300]
+                    err_info = params.get("error") or turn_obj.get("error") or {}
+                    default_err = "Codex 回合意外中断，可点击继续恢复" if turn_status in ("interrupted", "aborted", "cancelled") else "Codex turn failed"
+                    turn_error_msg = str(err_info.get("message") if isinstance(err_info, dict) else (err_info or default_err))[:300]
                     _turn_mark_interrupted("codex", tid, turn_error_msg, wal_rec=_snapshot_codex_wal(), started_ms=turn_started_ms, user_stopped=False)
                     interrupted_recorded = True
                     with _codex_turns_lock:
@@ -10320,7 +10368,7 @@ class Handler(BaseHTTPRequestHandler):
             agent=agent,
             node=node_name,
             code=err_code,
-            cat=err_cat,
+            err_cat=err_cat,
             err=str(exc),
             dedupe_key=f"api_err:{cmd}:{req_path}:{err_code}" if cmd == "GET" else "",
             cooldown_s=20.0 if cmd == "GET" else 0.0,

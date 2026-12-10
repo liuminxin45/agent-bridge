@@ -131,9 +131,13 @@ class DiagLogger:
             except OSError:
                 pass
 
+    _RESERVED_FIELDS = {"ts", "lvl", "cat", "ev", "pid"}
+
     def _format_fields(self, fields):
         out = {}
         for k, v in fields.items():
+            if k in self._RESERVED_FIELDS:
+                continue
             if v is None or v == "":
                 continue
             if isinstance(v, (list, tuple)) and not v:
@@ -153,7 +157,7 @@ class DiagLogger:
                 out[k] = v
         return out
 
-    def log(self, level, cat, event, *, dedupe_key="", cooldown_s=0.0, **fields):
+    def log(self, level, cat, event, /, *, dedupe_key="", cooldown_s=0.0, **fields):
         """Append a compact diagnostic event if not suppressed by cooldown deduplication."""
         lvl = str(level or "INFO").strip().upper()
         if lvl not in _LEVEL_RANK:
@@ -349,7 +353,7 @@ def get_diag_logger(base_dir=None):
         return _DEFAULT_LOGGER
 
 
-def diag_log(level, cat, event, *, dedupe_key="", cooldown_s=0.0, **fields):
+def diag_log(level, cat, event, /, *, dedupe_key="", cooldown_s=0.0, **fields):
     """Safely emit a diagnostic log record to the default logger (no-op if uninitialized)."""
     logger = get_diag_logger()
     if logger is None:

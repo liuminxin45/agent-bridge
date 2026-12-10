@@ -28,8 +28,23 @@ def _find_tailscale_exe():
     return ""
 
 
-def probe_tailscale_status(ts_exe=None, timeout=5.0):
+_TRANSIENT_CLI_STATES = ("cli_timeout", "cli_error", "probe_error")
+
+
+def _default_ts_timeout():
+    try:
+        raw = os.environ.get("AGY_TS_PROBE_TIMEOUT_S", "").strip()
+        if raw:
+            return max(1.0, float(raw))
+    except Exception:
+        pass
+    return 10.0
+
+
+def probe_tailscale_status(ts_exe=None, timeout=None):
     """Run ``tailscale status --json`` safely without flashing console windows."""
+    if timeout is None:
+        timeout = _default_ts_timeout()
     exe = ts_exe if ts_exe is not None else _find_tailscale_exe()
     if not exe:
         return {
@@ -227,6 +242,7 @@ class NetworkMonitor:
         self._ts_health = []
         self._ts_down_since = 0.0
         self._ts_updated_ms = 0
+        self._ts_cli_fail_streak = 0
 
         self._peer_states = {}  # nid -> {"online": bool, "down_since": float, "relay": str, "curAddr": str}
 
@@ -302,29 +318,43 @@ class NetworkMonitor:
                 self._ts_installed = False
                 self._ts_state = "not_installed"
                 self._ts_online = False
+                self._ts_cli_fail_streak = 0
                 self._ts_updated_ms = now_ms
             if first_not_inst and remote_nodes:
                 self.logger.warn("network", "network.tailscale_missing", remote_nodes=len(remote_nodes))
         else:
+            is_transient_cli = ts_state in _TRANSIENT_CLI_STATES
+            skip_ts_transition = False
             with self._lock:
-                first_ts = (not self._ts_inited) or (self._ts_installed is False)
-                prev_state = self._ts_state
-                prev_online = self._ts_online
-                prev_ip = self._ts_ip
-                prev_relay = self._ts_relay
-                prev_health = list(self._ts_health)
-                self._ts_inited = True
-                self._ts_installed = True
-                self._ts_state = ts_state
-                self._ts_online = ts_online
-                self._ts_ip = ts_ipv4
-                self._ts_relay = ts_relay
-                self._ts_health = ts_health
-                self._ts_updated_ms = now_ms
-                if not ts_online and self._ts_down_since <= 0.0:
-                    self._ts_down_since = now_mono
+                if is_transient_cli:
+                    self._ts_cli_fail_streak += 1
+                    if self._ts_inited and self._ts_installed is True and self._ts_online and self._ts_cli_fail_streak < 2:
+                        self._ts_updated_ms = now_ms
+                        skip_ts_transition = True
+                else:
+                    self._ts_cli_fail_streak = 0
 
-            if first_ts:
+                if not skip_ts_transition:
+                    first_ts = (not self._ts_inited) or (self._ts_installed is False)
+                    prev_state = self._ts_state
+                    prev_online = self._ts_online
+                    prev_ip = self._ts_ip
+                    prev_relay = self._ts_relay
+                    prev_health = list(self._ts_health)
+                    self._ts_inited = True
+                    self._ts_installed = True
+                    self._ts_state = ts_state
+                    self._ts_online = ts_online
+                    self._ts_ip = ts_ipv4
+                    self._ts_relay = ts_relay
+                    self._ts_health = ts_health
+                    self._ts_updated_ms = now_ms
+                    if not ts_online and self._ts_down_since <= 0.0:
+                        self._ts_down_since = now_mono
+
+            if skip_ts_transition:
+                pass
+            elif first_ts:
                 lvl = "INFO" if (ts_online and not ts_health) else "WARN"
                 self.logger.log(
                     lvl, "network", "network.tailscale_baseline",
