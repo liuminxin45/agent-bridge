@@ -2536,6 +2536,75 @@ html[data-theme="dark"] .sk-line {
 }
 .ab-dialog-body { flex: 1; overflow-y: auto; padding: 16px 18px; }
 
+.ab-bottom-nav {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  column-gap: 6px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--line-subtle);
+}
+
+.ab-bottom-nav-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  min-height: 52px;
+  padding: 3px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  text-align: center;
+  border-radius: 14px;
+  touch-action: manipulation;
+}
+
+.ab-bottom-nav-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.ab-bottom-nav-icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: min(50px, 100%);
+  height: 28px;
+  border-radius: var(--radius-pill);
+}
+
+.ab-bottom-nav-label {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.ab-bottom-nav-item[aria-current="page"],
+.ab-bottom-nav-item[aria-expanded="true"] {
+  color: var(--accent-ink);
+}
+
+.ab-bottom-nav-item[aria-current="page"] .ab-bottom-nav-icon,
+.ab-bottom-nav-item[aria-expanded="true"] .ab-bottom-nav-icon,
+.ab-bottom-nav-item:active .ab-bottom-nav-icon {
+  background: var(--accent-soft);
+}
+
+.ab-bottom-nav-dot {
+  position: absolute;
+  top: 2px;
+  right: 8px;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--bg-surface);
+  border-radius: 50%;
+  background: var(--danger);
+}
+
 .ab-sheet {
   display: none;
   position: fixed;

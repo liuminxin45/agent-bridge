@@ -1658,6 +1658,7 @@
     copyCardDirectUrl,
     toggleFullscreen,
     editActive,
+    renderMoreActions: () => viewMode === 'viewer' ? renderViewerMoreHtml() : renderHomeMoreHtml(),
     toggleHomeMore,
     toggleViewerMore,
     toggleCardMenu,

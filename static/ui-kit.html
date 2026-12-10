@@ -24,8 +24,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=7.11">
-  <link rel="stylesheet" href="/static/app/theme.css?v=7.11">
+  <link rel="stylesheet" href="/static/app/ui.css?v=7.12">
+  <link rel="stylesheet" href="/static/app/theme.css?v=7.12">
   <style>
     html, body {
       height: auto;
@@ -333,6 +333,15 @@
       </div>
     </section>
 
+    <section id="sec-bottom-nav" class="uk-sec">
+      <div class="uk-sec-head">
+        <h2 class="uk-sec-title">移动端底部导航</h2>
+      </div>
+      <div class="uk-panel">
+        <nav id="ukBottomNav" class="ab-bottom-nav" aria-label="底部导航示例"></nav>
+      </div>
+    </section>
+
     <!-- 4. Dropdown Menus & Popovers -->
     <section id="sec-menus" class="uk-sec">
       <div class="uk-sec-head">
@@ -534,12 +543,26 @@
 
   <div id="toast" class="toast"></div>
 
-  <script src="/static/app/ui.js?v=7.11"></script>
-  <script src="/static/app/cards.js?v=7.11"></script>
+  <script src="/static/app/ui.js?v=7.12"></script>
+  <script src="/static/app/cards.js?v=7.12"></script>
   <script>
     (function () {
       'use strict';
       const UI = window.ABUI;
+
+      const nav = document.getElementById('ukBottomNav');
+      nav.innerHTML = [
+        { id: 'chats', label: '对话', icon: 'quote', current: true },
+        { id: 'workspace', label: '工作区', icon: 'folderClosed' },
+        { id: 'apps', label: '应用', icon: 'grid' },
+        { id: 'actions', label: '操作', icon: 'sliders' },
+      ].map(UI.bottomNavItem).join('');
+      nav.addEventListener('click', (event) => {
+        const picked = event.target.closest('[data-nav-page]');
+        if (!picked) return;
+        nav.querySelector('[aria-current]')?.removeAttribute('aria-current');
+        picked.setAttribute('aria-current', 'page');
+      });
 
       function syncThemeMeta() {
         const dark = UI.theme.get() === 'dark';
@@ -813,7 +836,7 @@
 
       document.getElementById('ukOverlayTriggers').innerHTML =
         UI.button({ label: '打开 Modal 示例', variant: 'tonal', onclick: "ABUI.modal.open('ukModal')" }) +
-        UI.button({ label: '打开 Lightbox 工具栏示例', onclick: "ABUI.lightbox.open('/static/brands/antigravity.svg?v=7.11', { name: 'antigravity.svg', rawPath: 'static/brands/antigravity.svg', downloadUrl: '/static/brands/antigravity.svg?v=7.11', onCopy: () => ABUI.toast('已复制路径') })" }) +
+        UI.button({ label: '打开 Lightbox 工具栏示例', onclick: "ABUI.lightbox.open('/static/brands/antigravity.svg?v=7.12', { name: 'antigravity.svg', rawPath: 'static/brands/antigravity.svg', downloadUrl: '/static/brands/antigravity.svg?v=7.12', onCopy: () => ABUI.toast('已复制路径') })" }) +
         UI.button({ label: '打开 Bottom Sheet 示例', onclick: "ABUI.sheet.open('ukSheet')" }) +
         UI.button({ label: '触发 Toast 通知', onclick: "ABUI.toast('ABUI.toast() 统一轻提示示例')" }) +
         `<button type="button" class="icon-btn" title="将鼠标悬停于此处查看 Google M3 Plain Tooltip">${UI.icon('info', { size: 15 })}</button>`;

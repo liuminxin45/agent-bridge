@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '7.11';
+  const VERSION = '7.12';
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
@@ -224,6 +224,15 @@
   function listStack(itemsHtml, className) {
     const cls = ['ab-list-stack', className || ''].filter(Boolean).join(' ');
     return `<div class="${esc(cls)}">${itemsHtml || ''}</div>`;
+  }
+
+  function bottomNavItem({ id, label, icon: glyph, current = false, dialogId = '', indicatorId = '' }) {
+    const state = current ? ' aria-current="page"' : '';
+    const dialog = dialogId ? ` aria-haspopup="dialog" aria-controls="${esc(dialogId)}" aria-expanded="false"` : '';
+    const indicator = indicatorId ? `<span class="ab-bottom-nav-dot" id="${esc(indicatorId)}" aria-hidden="true" hidden></span>` : '';
+    return `<button type="button" class="ab-bottom-nav-item" data-nav-page="${esc(id)}"${state}${dialog}>` +
+      `<span class="ab-bottom-nav-icon" aria-hidden="true">${icon(glyph, { size: 22, strokeWidth: 1.85 })}${indicator}</span>` +
+      `<span class="ab-bottom-nav-label">${esc(label)}</span></button>`;
   }
 
   function sheetItem(opts) {
@@ -786,6 +795,7 @@
     menuList,
     listStack,
     sheetItem,
+    bottomNavItem,
     segmented,
     badge,
     statusDot,

@@ -314,6 +314,7 @@
   let splitTarget = null;
   let wsDrawerOpen = false;
   let wsTab = 'git';
+  const recentMobileChats = new Map();
   let wsFileFilter = '';
   let webMode = false;
 
@@ -1521,7 +1522,10 @@
     }
   }
 
-  function renderSideMorePopHtml() {
+  function renderSideMorePopHtml(inSheet = false) {
+    const item = inSheet
+      ? (opt) => UI.sheetItem({ ...opt, chevron: false, onclick: "closeSheet('mobileSheet');" + opt.onclick })
+      : UI.menuItem;
     const installed = getInstalledAgents();
     const visible = getVisibleBarAgents();
     const hiddenAgents = installed.filter((t) => !visible.includes(t));
@@ -1530,9 +1534,9 @@
     const hasUpd = !!(updDot && updDot.classList.contains('on'));
     let html = '';
     if (hasKnownRunningSnapshot(curNode) && visible.length === 0 && installed.length > 0) {
-      html += UI.menuItem({
+      html += item({
         iconHtml: ICON_PLAY,
-        label: '去打开 Agent（引导页）',
+        label: inSheet ? '打开 Agent 启动页' : '去打开 Agent（引导页）',
         active: true,
         checkIcon: false,
         trailingHtml: ICON_CHEV_R_SM,
@@ -1552,23 +1556,23 @@
       });
       html += UI.menuDivider('side');
     }
-    html += UI.menuItem({ iconHtml: ICON_REFRESH, label: '手动刷新', checkIcon: false, onclick: 'closePopMenus();manualRefresh()' });
-    html += UI.menuItem({
+    if (!inSheet) html += item({ iconHtml: ICON_REFRESH, label: '手动刷新', checkIcon: false, onclick: 'closePopMenus();manualRefresh()' });
+    html += item({
       iconHtml: showArchived ? ICON_UNARCHIVE : ICON_ARCHIVE,
       label: showArchived ? '返回常规会话列表' : '查看已归档会话',
       active: showArchived,
       checkSlot: true,
-      onclick: 'closePopMenus();toggleArchivedFilter()',
+      onclick: inSheet ? 'backToList({ direct: true });toggleArchivedFilter()' : 'closePopMenus();toggleArchivedFilter()',
     });
-    html += UI.menuItem({ iconHtml: ICON_BELL, label: '通知与 Webhook', checkIcon: false, onclick: 'closePopMenus();openEventsModal()' });
-    html += UI.menuItem({
+    html += item({ iconHtml: ICON_BELL, label: inSheet ? '通知中心' : '通知与 Webhook', checkIcon: false, onclick: 'closePopMenus();openEventsModal()' });
+    html += item({
       iconHtml: ICON_DL,
       label: '版本与自动更新',
       checkIcon: false,
       trailingHtml: hasUpd ? '<span class="sm-upd-badge" title="发现可用更新"></span>' : '',
       onclick: 'closePopMenus();openUpdateModal()',
     });
-    html += UI.menuItem({
+    html += item({
       iconHtml: dark ? ICON_SUN : ICON_MOON,
       label: dark ? '切换为浅色主题' : '切换为深色主题',
       checkIcon: false,
@@ -1593,6 +1597,7 @@
 
   window.pickSideMoreLaunch = function (tab, btn) {
     closePopMenus();
+    closeSheet('mobileSheet');
     launchAgentClient(tab, { btn, switchAfter: true });
   };
 
@@ -3316,6 +3321,9 @@
     const nextView = webMode ? 'web' : (cur ? 'chat' : 'list');
     cancelSideLongPress();
     document.body.setAttribute('data-view', nextView);
+    if (nextView === 'chat' && isMobile()) recentMobileChats.set(`${curNode}|${curTab}`, cur);
+    if (nextView !== 'chat' && wsDrawerOpen) toggleWsDrawer(false);
+    syncMobileBottomNav();
     syncThemeColorMeta();
     document.getElementById('emptyPane').style.display = (cur || webMode) ? 'none' : 'flex';
     document.getElementById('chatPane').classList.toggle('on', !webMode && !!cur);
@@ -4830,7 +4838,7 @@
       ? `<div class="more-meta-proj">${ICON_FOLDER}<span>${esc(curProjectName)}</span></div>`
       : '';
     const pathHtml = curWsPath
-      ? `<div class="more-meta-path-row"><span class="more-meta-path" title="${esc(curWsPath)}">${esc(curWsPath)}</span><button type="button" class="icon-btn more-meta-copy" title="复制工作区路径" aria-label="复制工作区路径" onclick="BridgeApp.copyPlainText('${esc(curWsPath)}','工作区路径已复制')">${ICON_COPY}</button></div>`
+      ? `<div class="more-meta-path-row"><span class="more-meta-path" title="${esc(curWsPath)}">${esc(curWsPath)}</span><button type="button" class="icon-btn more-meta-copy" title="复制工作区路径" aria-label="复制工作区路径" onclick="BridgeApp.copyPlainText(this.previousElementSibling.title,'工作区路径已复制')">${ICON_COPY}</button></div>`
       : '';
     return `<div class="more-meta-box">${projHtml}${pathHtml}</div>`;
   }
@@ -4980,7 +4988,13 @@
     mobileSheetKind = 'model';
     const body = document.getElementById('mobileSheetBody');
     if (body) body.innerHTML = renderModelPickerHtml();
-    document.getElementById('mobileSheet')?.classList.add('on');
+    const sheet = document.getElementById('mobileSheet');
+    if (sheet) {
+      sheet.dataset.kind = 'model';
+      sheet.setAttribute('aria-label', '选择模型');
+      UI.sheet.open('mobileSheet');
+    }
+    syncMobileBottomNav();
     if (!getModelCatalog(curTab, curNode)) {
       ensureModelCatalog(curNode, curTab).then((d) => { if (d && d.ok) refreshOpenModelViews(); });
     }
@@ -5271,9 +5285,10 @@
     loadConv(id);
   };
 
-  window.backToList = function () {
+  window.backToList = function ({ direct = false } = {}) {
+    if (!webMode && !cur) return;
     if (webMode) {
-      if (window.BridgeMounts && BridgeMounts.handleBack()) return;
+      if (!direct && window.BridgeMounts && BridgeMounts.handleBack()) return;
       webMode = false;
       cur = '';
       pushNavState(buildHash(curTab, '', curNode), '', false);
@@ -5283,7 +5298,7 @@
     closeSse({ silent: true });
     if (typeof releaseEditingQueueBeforeLeave === 'function') releaseEditingQueueBeforeLeave();
     if (wsDrawerOpen) toggleWsDrawer(false);
-    if (history.state && history.state.abNav && history.state.fromList && history.state.depth > 0) {
+    if (!direct && history.state && history.state.abNav && history.state.fromList && history.state.depth > 0) {
       history.back();
       return;
     }
@@ -5299,6 +5314,7 @@
   };
 
   window.addEventListener('popstate', (e) => {
+    if (isMobile() && wsDrawerOpen) toggleWsDrawer(false);
     const st = (e.state && e.state.abNav) ? e.state : null;
     navDepth = st ? (st.depth || 0) : 0;
     const parsed = parseHash();
@@ -7884,6 +7900,7 @@
     const dr = document.getElementById('wsDrawer');
     if (dr) dr.classList.toggle('on', wsDrawerOpen);
     if (wsDrawerOpen) refreshWsDrawer();
+    syncMobileBottomNav();
   };
   window.switchWsTab = function (t) {
     wsTab = t;
@@ -8562,33 +8579,121 @@
     list.querySelectorAll('.pop-item').forEach((btn, i) => { btn.onclick = items[i].fn; });
   };
 
+  function syncMobileBottomNav() {
+    const nav = document.getElementById('mobileBottomNav');
+    if (!nav) return;
+    const page = wsDrawerOpen ? 'workspace' : (webMode ? 'apps' : 'chats');
+    for (const button of nav.querySelectorAll('[data-nav-page]')) {
+      if (button.dataset.navPage === page) button.setAttribute('aria-current', 'page');
+      else button.removeAttribute('aria-current');
+    }
+    const sheetOpen = mobileSheetKind === 'more' && document.getElementById('mobileSheet')?.classList.contains('on');
+    nav.querySelector('[data-nav-page="actions"]')?.setAttribute('aria-expanded', String(Boolean(sheetOpen)));
+  }
+
+  function openMobileWorkspace() {
+    if (!cur) {
+      const recent = recentMobileChats.get(`${curNode}|${curTab}`);
+      if (recent && findRawSessionMeta(curNode, curTab, recent)) selectSession(recent);
+    } else if (webMode) {
+      selectSession(cur);
+    }
+    if (!cur) {
+      if (webMode) backToList({ direct: true });
+      toast('打开一条对话即可查看工作区');
+      return;
+    }
+    if (!wsDrawerOpen) toggleWsDrawer(true);
+  }
+
+  function initMobileBottomNav() {
+    const nav = document.getElementById('mobileBottomNav');
+    if (!nav) return;
+    nav.innerHTML = [
+      { id: 'chats', label: '对话', icon: 'quote' },
+      { id: 'workspace', label: '工作区', icon: 'folderClosed' },
+      { id: 'apps', label: '应用', icon: 'grid' },
+      { id: 'actions', label: '操作', icon: 'sliders', dialogId: 'mobileSheet', indicatorId: 'mobileUpdateDot' },
+    ].map(UI.bottomNavItem).join('');
+    syncMobileBottomNav();
+    nav.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-nav-page]');
+      if (!button) return;
+      closePopMenus();
+      switch (button.dataset.navPage) {
+        case 'chats':
+          if (wsDrawerOpen) toggleWsDrawer(false);
+          else backToList({ direct: true });
+          break;
+        case 'workspace':
+          openMobileWorkspace();
+          break;
+        case 'apps':
+          if (webMode) BridgeMounts.showHome(Boolean(parseHash().mountId));
+          else openWebMounts();
+          break;
+        case 'actions':
+          openMobileSheet();
+          break;
+      }
+    });
+  }
+
   window.openMobileSheet = function () {
-    mobileSheetKind = 'more';
+    const sheet = document.getElementById('mobileSheet');
     const body = document.getElementById('mobileSheetBody');
-    if (!body) return;
-    const meta = cur ? findSessionMeta(cur) : { pinned: false, archived: false };
-    const wsActive = (tab) => wsDrawerOpen && wsTab === tab;
-    const metaBox = renderSessionMetaBoxHtml();
-    const wsSec =
-      UI.menuSection('工作区') +
-      `<div class="ws-quick-grid">` +
-      `<button type="button" class="ws-quick-btn${wsActive('git') ? ' active' : ''}" onclick="openWsTabFromMenu('git')">Git</button>` +
-      `<button type="button" class="ws-quick-btn${wsActive('files') ? ' active' : ''}" onclick="openWsTabFromMenu('files')">文件</button>` +
-      `<button type="button" class="ws-quick-btn${wsActive('artifacts') ? ' active' : ''}" onclick="openWsTabFromMenu('artifacts')">产物</button>` +
-      `</div>`;
-    body.innerHTML =
-      metaBox +
-      wsSec +
-      UI.menuDivider() +
-      UI.sheetItem({ iconHtml: ICON_REFRESH, label: '刷新当前对话', onclick: "closeSheet('mobileSheet');BridgeApp.reloadCurrent()" }) +
-      (cur ? UI.sheetItem({ iconHtml: ICON_PIN, label: meta.pinned ? '取消置顶会话' : '置顶此会话', onclick: "closeSheet('mobileSheet');togglePinCurrent()" }) : '') +
-      (cur ? UI.sheetItem({ iconHtml: meta.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, label: meta.archived ? '取消归档' : '归档此会话', onclick: "closeSheet('mobileSheet');toggleArchiveCurrent()" }) : '');
+    if (!sheet || !body) return;
+    mobileSheetKind = 'more';
+    sheet.dataset.kind = 'actions';
+    sheet.setAttribute('aria-label', '操作');
+    const meta = cur && !webMode ? findSessionMeta(cur) : null;
+    let html = '<div class="mobile-action-heading"><div class="ab-sheet-title">操作</div>' +
+      UI.iconButton({ icon: 'close', title: '关闭操作', onclick: "closeSheet('mobileSheet')" }) + '</div>';
+    if (meta) html += renderSessionMetaBoxHtml();
+    html += UI.sheetItem({
+      icon: 'newChat', label: '新建会话',
+      onclick: "closeSheet('mobileSheet');openNewChatModal({agent: BridgeApp.getCurTab()})",
+    });
+    if (!webMode) {
+      const refreshLabel = wsDrawerOpen ? '刷新工作区' : (cur ? '刷新当前对话' : '刷新会话列表');
+      const refresh = wsDrawerOpen ? 'refreshWsDrawer()' : (cur ? 'BridgeApp.reloadCurrent()' : 'manualRefresh()');
+      html += UI.sheetItem({
+        iconHtml: ICON_REFRESH, label: refreshLabel, chevron: false,
+        onclick: "closeSheet('mobileSheet');" + refresh,
+      });
+    }
+    if (meta) {
+      html += UI.sheetItem({
+        iconHtml: ICON_PIN, label: meta.pinned ? '取消置顶会话' : '置顶此会话', chevron: false,
+        onclick: "closeSheet('mobileSheet');togglePinCurrent()",
+      }) + UI.sheetItem({
+        iconHtml: meta.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, label: meta.archived ? '取消归档' : '归档此会话', chevron: false,
+        onclick: "closeSheet('mobileSheet');toggleArchiveCurrent()",
+      });
+      html += UI.menuDivider();
+    }
+    if (webMode && window.BridgeMounts) {
+      html += `<div class="mobile-app-actions">${BridgeMounts.renderMoreActions()}</div>` + UI.menuDivider();
+    }
+    body.innerHTML = html + renderSideMorePopHtml(true);
+    body.querySelector('.mobile-app-actions')?.addEventListener('click', (event) => {
+      if (event.target.closest('button:not(:disabled)')) closeSheet('mobileSheet');
+    });
     UI.sheet.open('mobileSheet');
+    syncMobileBottomNav();
+    body.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
   };
 
   window.openModal = (id) => UI.modal.open(id);
   window.closeModal = (id) => UI.modal.close(id);
-  window.closeSheet = (id) => UI.sheet.close(id);
+  window.closeSheet = (id) => {
+    const sheet = id === 'mobileSheet' && document.getElementById(id);
+    const returnFocus = sheet && mobileSheetKind === 'more' &&
+      sheet.classList.contains('on') && sheet.contains(document.activeElement);
+    UI.sheet.close(id);
+    if (sheet) syncMobileBottomNav();
+    if (returnFocus) document.querySelector('#mobileBottomNav [data-nav-page="actions"]')?.focus({ preventScroll: true });
+  };
   window.openLightbox = function (src, opt) {
     const o = Object.assign({}, opt || {});
     if (!o.downloadUrl && src) o.downloadUrl = src;
@@ -8813,6 +8918,7 @@
   }
 
   window.addEventListener('DOMContentLoaded', async () => {
+    initMobileBottomNav();
     const emptyPaneEl = document.getElementById('emptyPane');
     if (emptyPaneEl && !defaultEmptyPaneHtml) defaultEmptyPaneHtml = emptyPaneEl.innerHTML;
     initQueuedTrayEvents();
@@ -9002,6 +9108,10 @@
       else if (e.key === 'Escape') {
         if (UI.lightbox && UI.lightbox.isOpen && UI.lightbox.isOpen()) {
           UI.lightbox.close();
+          return;
+        }
+        if (mobileSheetKind === 'more' && document.getElementById('mobileSheet')?.classList.contains('on')) {
+          closeSheet('mobileSheet');
           return;
         }
         closePopMenus();

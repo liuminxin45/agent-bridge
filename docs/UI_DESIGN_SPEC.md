@@ -73,14 +73,14 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 - 统一通过 `ABUI.ICONS` 维护 50+ 标准图标（含本地预览所需的 `video`、`audio`、`eye` 及队列撤回/恢复队列所需的 `undo`、`queueAdd`），调用 **`ABUI.icon(name, { size, strokeWidth, className, style, color, fill })`**，品牌图标调用 **`ABUI.brandLogo(agent, { size })`**。
 
 ### 3.2 “图标 + Tooltip 优先”边界规则
-1. **必须使用纯 SVG 图标 + `title` + `aria-label`**：侧栏顶栏按钮（仅「应用 / 更多 / 桌面端收起」；单节点下 `#agentTabsBar` 与 `.side-top-acts` 同行并排，多节点才自动换行）、应用页顶栏按钮（可折叠搜索 / Tonal `+` 添加 / `…` 更多；嵌入式查看器隐藏顶部标题栏，仅在右上角悬浮 `.web-float-ctrl`「返回应用列表 + `…` 更多」双键胶囊）、应用卡片单颗 `…` 菜单按钮、零 Agent 启动图标、排队托盘操作（引导/撤回/编辑/移除/暂停/恢复/清空）、恢复与错误卡片动作、消息工具栏、工作区 Diff/下载/@引用、弹窗标题栏关闭与检查更新按钮。
+1. **必须使用纯 SVG 图标 + `title` + `aria-label`**：桌面侧栏顶栏按钮（仅「应用 / 更多 / 收起」；单节点下 `#agentTabsBar` 与 `.side-top-acts` 同行并排，多节点才自动换行）、应用页顶栏按钮（可折叠搜索 / Tonal `+` 添加 / `…` 更多；桌面嵌入式查看器隐藏顶部标题栏，在右上角悬浮 `.web-float-ctrl`「返回应用列表 + `…` 更多」双键胶囊）、应用卡片单颗 `…` 菜单按钮、零 Agent 启动图标、排队托盘操作（引导/撤回/编辑/移除/暂停/恢复/清空）、恢复与错误卡片动作、消息工具栏、工作区 Diff/下载/@引用、弹窗标题栏关闭与检查更新按钮。
 2. **单一入口与零重复收敛（Single Source of Truth）**：
    - 每个 Agent 面板列表（`#sideList`）首行固定常驻 **`.side-new-chat-row`**（方形带斜笔 `ABUI.icon('newChat')` + `新建会话`），不再于侧栏顶栏或空白页 `#emptyPane`（删除 `.empty-icon-bar`）重复堆放新建按钮；
-   - 会话右上角仅保留单枚 **`#moreBtn`**（撤销独立工作区按钮 `#wsBtn`，工作区 `Git / 文件 / 产物` 入口统一由会话 `…` 面板承接）；
-   - 运行模式切换（`执行 / Plan`）、`+`（含 `设为持久目标`）与 **模型/思考深度选择器 `.comp-model-btn`** 统一收敛至底部输入舱 `.composer-bar` 两侧（模型按钮紧邻单槽位 `#sendBtn` 发送/停止主钮左侧，桌面端向上弹出 `.comp-model-pop`），**会话 `…` 菜单与移动端 `#mobileSheet` 严禁重复放置执行模式、模型切换、设为目标或全局事件入口**；
-   - 侧栏归档入口统一收敛于侧栏 `… -> 查看已归档会话`（移除列表底部 `.side-arch-foot`）；应用页节点筛选收敛于 `… -> 节点筛选`（默认隐藏 `#webNodeFilter`，仅在筛选特定节点时展示单枚可点击清除胶囊）。
+   - 桌面端会话保留右上角 **`#moreBtn`**。移动端的工作区和会话操作分别从底栏「工作区」「操作」进入；
+   - 运行模式切换（`执行 / Plan`）、`+`（含 `设为持久目标`）与 **模型/思考深度选择器 `.comp-model-btn`** 统一收敛至底部输入舱 `.composer-bar` 两侧（模型按钮紧邻单槽位 `#sendBtn` 发送/停止主钮左侧，桌面端向上弹出 `.comp-model-pop`），执行模式、模型切换与设为目标统一由输入舱控件承接；
+   - 桌面端沿用侧栏归档和应用菜单。移动端从底栏「操作」打开归档列表、应用节点筛选及当前页面的动作。
 3. **仅关键确认操作保留简短胶囊按钮（`.ab-btn.primary` / `.ab-btn.tonal` / `.ab-btn-primary` / `.qt-steer-btn`）**：新建会话「**创建**」、编辑应用/更新设置/Webhook「**保存**」、提问卡「**提交**」、实施计划「**批准**」、排队发送后的上下文自适应行内操作（`.qt-steer-btn`：运行态为「**引导**」、空闲/中断态为「**立即发**」、乐观入队同步中为禁用态「**同步中**」）以及恢复/暂停卡「**继续当前任务** / **继续生成** / **发送排队消息**」。
-4. **高频外露、低频收拢入 `…` 菜单**：任意顶栏或卡片操作区禁止堆叠超出高频必需数量的图标按钮与纯展示文字胶囊（如内部路径/URL 徽标）；低频操作（刷新列表、节点筛选、网页后退/前进、编辑配置、直连地址复制、新标签打开、关闭标签及危险删除）一律收敛至对应 `…` Popover 菜单中。
+4. **高频外露、低频收拢入 `…` 菜单**：任意顶栏或卡片操作区禁止堆叠超出高频必需数量的图标按钮与纯展示文字胶囊（如内部路径/URL 徽标）；低频操作（刷新列表、节点筛选、网页后退/前进、编辑配置、直连地址复制、新标签打开、关闭标签及危险删除）在桌面端收敛至对应 `…` Popover，在移动端收敛至底栏「操作」或对应应用卡片菜单。
 5. **禁止超大饱和图标按钮**：单图标强调入口一律采用 `.icon-btn.tonal`（`32px–34px`）搭配 `15px–16px` SVG，禁用 `.icon-btn.lg.primary`。
 
 ---
@@ -151,6 +151,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 
 ## 5. 响应式与无障碍约束
 - **断点 `<= 820px`**：采用单栏 `list` / `chat` / `web` 视图切换；`.group-body` 转为卡片式分组；`.session-item` 放开为 `height: auto; padding: 12px 13px`；隐藏 `.s-more-btn` 改为整行点击 / 长按弹出 `.ab-sheet`；`.scroll-bottom-btn` 同样保持底部正中 `28px × 28px`；启用 `visualViewport` 键盘避让与 `env(safe-area-inset-*)`。
+- **移动端底栏**：`#mobileBottomNav` 内置「对话、工作区、应用、操作」四个等宽入口，复用 `ABUI.bottomNavItem()`、现有主题颜色和 SVG 图标。当前页面用 `aria-current` 与单个浅色图标底区标出，操作面板用 `aria-expanded` 表达开关状态。底栏预留安全区与内容高度，并在键盘打开时收起。
 - **交互可及性**：所有仅图标按钮必须提供有意义的 `title` 与 `aria-label`；关键状态点、上下文芯片移除按钮与队列拖拽手柄同样支持 `aria-label` 与 Tooltip。
 
 ---
@@ -158,7 +159,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 ## 6. 工程落地与发版检查清单
 
 1. **组件复用原则**：新增或修改 UI 时，优先扩展并调用 [`static/app/ui.css`](../static/app/ui.css) 与 [`static/app/ui.js`](../static/app/ui.js) 中的 `ABUI.*`，**严禁** 在业务 JS 中散落手写重复 SVG 字符串或绕过 `--menu-item-gap` 使用 `display: block` 菜单容器；新增通用组件须同步补充至 [`static/ui-kit.html`](../static/ui-kit.html) 与本文档。交互层渲染约束须同时遵守 [`INTERACTION_SPEC.md`](INTERACTION_SPEC.md)。
-2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`7.10`**）：
+2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`7.12`**）：
    - [`index.html`](../index.html)（`ui.css`、`theme.css`、品牌图标及 `idb/ui/cards/webhooks/mounts/updater/main.js`）
    - [`static/sw.js`](../static/sw.js)（`CACHE_NAME = 'agent-bridge-shell-vX.Y'` 与 `PRECACHE_URLS`）
    - [`static/app/ui.js`](../static/app/ui.js)（`VERSION = 'X.Y'`）

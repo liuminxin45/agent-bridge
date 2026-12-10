@@ -34,8 +34,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=7.11">
-  <link rel="stylesheet" href="/static/app/theme.css?v=7.11">
+  <link rel="stylesheet" href="/static/app/ui.css?v=7.12">
+  <link rel="stylesheet" href="/static/app/theme.css?v=7.12">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -51,7 +51,7 @@
         <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
           <span class="tab-logo">
             <svg id="qring-agy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/antigravity.svg?v=7.11" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/antigravity.svg?v=7.12" alt="" draggable="false">
             <span id="dot-agy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Antigravity</span>
@@ -59,7 +59,7 @@
         <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
           <span class="tab-logo">
             <svg id="qring-codex" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/codex.png?v=7.11" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/codex.png?v=7.12" alt="" draggable="false">
             <span id="dot-codex" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Codex</span>
@@ -67,17 +67,17 @@
         <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
           <span class="tab-logo">
             <svg id="qring-workbuddy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=7.11" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=7.12" alt="" draggable="false">
             <span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">WorkBuddy</span>
         </button>
       </div>
       <div class="side-top-acts">
-        <button id="webMountsBtn" type="button" class="icon-btn" title="应用" aria-label="应用" onclick="openWebMounts()">
+        <button id="webMountsBtn" type="button" class="icon-btn desktop-only" title="应用" aria-label="应用" onclick="openWebMounts()">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
         </button>
-        <button id="sideMoreBtn" type="button" class="icon-btn" style="position:relative" title="更多操作与未启动 Agent" aria-label="更多操作" onclick="toggleSideMoreMenu(event)">
+        <button id="sideMoreBtn" type="button" class="icon-btn desktop-only" style="position:relative" title="更多操作与未启动 Agent" aria-label="更多操作" onclick="toggleSideMoreMenu(event)">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>
           <span id="updateDot" class="upd-badge-dot"></span>
         </button>
@@ -157,7 +157,7 @@
             <button id="webAddBtn" type="button" class="icon-btn tonal" title="添加应用" aria-label="添加应用" onclick="BridgeMounts.openModal()">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             </button>
-            <button id="webHomeMoreBtn" type="button" class="icon-btn" title="更多操作" aria-label="更多操作" onclick="BridgeMounts.toggleHomeMore(event)">
+            <button id="webHomeMoreBtn" type="button" class="icon-btn desktop-only" title="更多操作" aria-label="更多操作" onclick="BridgeMounts.toggleHomeMore(event)">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>
             </button>
           </div>
@@ -169,7 +169,7 @@
 
       <div id="webViewerView" class="web-viewer">
         <div id="webFrameHost" class="web-frame-host"></div>
-        <div id="webFloatCtrl" class="web-float-ctrl" role="toolbar" aria-label="应用控制">
+        <div id="webFloatCtrl" class="web-float-ctrl desktop-only" role="toolbar" aria-label="应用控制">
           <button id="webViewerHomeBtn" type="button" class="icon-btn sm" title="返回应用列表" aria-label="返回应用列表" onclick="BridgeMounts.showHome()">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
           </button>
@@ -196,7 +196,7 @@
           </div>
         </div>
         <div class="chat-actions">
-          <button id="moreBtn" type="button" class="icon-btn" title="会话信息与更多操作" aria-label="更多操作" onclick="toggleMoreMenu(event)">
+          <button id="moreBtn" type="button" class="icon-btn desktop-only" title="会话信息与更多操作" aria-label="更多操作" onclick="toggleMoreMenu(event)">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
           </button>
         </div>
@@ -320,6 +320,7 @@
       </button>
     </div>
   </aside>
+  <nav id="mobileBottomNav" class="ab-bottom-nav mobile-bottom-nav" aria-label="主要导航"></nav>
 </div>
 
 <!-- ================= Drop Overlay ================= -->
@@ -535,7 +536,7 @@
 </div>
 
 <!-- ================= Mobile Sheets & Lightbox & Toast ================= -->
-<div id="mobileSheet" class="ab-sheet" onclick="if(event.target===this)closeSheet('mobileSheet')">
+<div id="mobileSheet" class="ab-sheet" role="dialog" aria-modal="true" aria-label="更多操作" onclick="if(event.target===this)closeSheet('mobileSheet')">
   <div class="ab-sheet-card">
     <div class="ab-sheet-grip"></div>
     <div id="mobileSheetBody" class="ab-sheet-body"></div>
@@ -561,12 +562,12 @@
 <div id="abNotifStack" class="ab-notif-stack" aria-live="polite"></div>
 
 <script src="/static/marked.min.js" defer></script>
-<script src="/static/app/idb.js?v=7.11" defer></script>
-<script src="/static/app/ui.js?v=7.11" defer></script>
-<script src="/static/app/cards.js?v=7.11" defer></script>
-<script src="/static/app/webhooks.js?v=7.11" defer></script>
-<script src="/static/app/mounts.js?v=7.11" defer></script>
-<script src="/static/app/updater.js?v=7.11" defer></script>
-<script src="/static/app/main.js?v=7.11" defer></script>
+<script src="/static/app/idb.js?v=7.12" defer></script>
+<script src="/static/app/ui.js?v=7.12" defer></script>
+<script src="/static/app/cards.js?v=7.12" defer></script>
+<script src="/static/app/webhooks.js?v=7.12" defer></script>
+<script src="/static/app/mounts.js?v=7.12" defer></script>
+<script src="/static/app/updater.js?v=7.12" defer></script>
+<script src="/static/app/main.js?v=7.12" defer></script>
 </body>
 </html>

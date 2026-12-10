@@ -19,6 +19,8 @@
   function syncDot(avail) {
     const dot = document.getElementById('updateDot');
     if (dot) dot.classList.toggle('on', !!avail);
+    const mobileDot = document.getElementById('mobileUpdateDot');
+    if (mobileDot) mobileDot.hidden = !avail;
   }
 
   function stateLabel(n) {

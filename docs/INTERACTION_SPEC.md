@@ -114,12 +114,12 @@ AI 完成回复、页面刷新、重开软件重进会话或守护进程重启�
 
 1. **单一入口与零重复收敛**：
    - 底部输入舱 `.composer-bar` 独占运行模式（`#compModeBtn`）、快捷工具与持久目标（`#attBtn` -> `#attMenu`）以及模型/思考深度切换（`#hdrModelBtn` 紧邻 `#sendBtn` 左侧，桌面向上展开 `.comp-model-pop`）；
-   - 会话右上角仅保留 `#moreBtn`（撤销独立 `#wsBtn`），其 `#chatMorePop` 与移动端 `#mobileSheet` **仅承接工作区（Git/文件/产物）、分屏、刷新及置顶/归档**，严禁再塞入模型、模式、目标或全局事件入口；
-   - 侧栏列表首行 `.side-new-chat-row` 作为各 Agent 面板固定唯一「新建会话」行入口；归档切换统一收敛至侧栏 `… -> 查看已归档会话`（移除 `.empty-icon-bar` 与 `.side-arch-foot`）。
+   - 桌面端沿用会话右上角 `#moreBtn`。移动端提供全局底栏「对话、工作区、应用、操作」，交互仍由现有会话、工作区及应用模块处理；
+   - 侧栏列表首行 `.side-new-chat-row` 保留「新建会话」。移动端可从底栏「操作」新建，刷新、置顶、归档、通知和应用命令统一在同一底部面板内按当前页面显示。
 2. **移动端零顶部空白与单行顶栏**：
    - 页面 `<meta name="viewport">` 不启用 `viewport-fit=cover`，全站顶栏不使用 `env(safe-area-inset-top)`，防止系统状态栏下方重复预留顶部空白；
    - [`syncMobileViewport()`](../static/app/main.js) 在非键盘弹出态将 `--vvt` 钳位为 `0px` 并重置 `window.scrollTo(0, 0)`，同步更新 `#metaThemeColor` 匹配当前移动端视图（列表 `--bg-sidebar` / 对话与网页 `--bg-app`）；
-   - 单节点模式下 `#agentTabsBar` 与 `.side-top-acts` 在 `.side-top` 同行布局，仅存在多节点时 `.sidebar.has-node-sel` 自动切换为两行。
+   - 移动端保留顶部 Agent 与节点选择。底栏占用独立空间，滚动区、输入舱和工作区抽屉均在其上方结束。键盘打开时收起底栏。点击「工作区」时沿用当前或本次最近打开的同节点、同 Agent 会话。
 
 ---
 
