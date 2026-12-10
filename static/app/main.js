@@ -94,6 +94,7 @@
   let editingQueueId = '';
   let editingQueueSessionKey = '';
   let editingQueuePrevDraft = null;
+  let editingNativeQueueItem = null;
   let queueMutVer = 0;
   let queueDragId = '';
   const busyQueueIds = new Set();
@@ -3062,7 +3063,7 @@
     if (!isSessionRunningState(curLive) && (curLive === 'interrupted' || curInterruptedInfo)) {
       const reason = (curInterruptedInfo && curInterruptedInfo.reason) || window.curInterruptedReason || '';
       const userStopped = Boolean(curInterruptedInfo && curInterruptedInfo.userStopped);
-      const mutableQueued = Array.isArray(curQueuedMsgs) ? curQueuedMsgs.filter((x) => !isNativeQueueItem(x)) : [];
+      const mutableQueued = Array.isArray(curQueuedMsgs) ? curQueuedMsgs.filter(isBridgeQueueItem) : [];
       const hasQueue = mutableQueued.length > 0;
       const queueCount = mutableQueued.length;
       const intSig = `${curTab}|${cur}|${reason}|${userStopped ? 1 : 0}|${hasQueue ? queueCount : 0}`;
@@ -3346,6 +3347,7 @@
       editingQueueId = '';
       editingQueueSessionKey = '';
       editingQueuePrevDraft = null;
+      editingNativeQueueItem = null;
       busyQueueIds.clear();
       window.curInterruptedReason = '';
       liveExtrasSig = '';
@@ -3403,7 +3405,7 @@
     } else if (editingNow) {
       btn.title = '保存修改并放回队列 (Enter)';
       btn.setAttribute('aria-label', '保存并放回队列');
-      btn.disabled = sending || !cur;
+      btn.disabled = sending || !cur || busyQueueIds.has(editingQueueId) || editingNativeQueueItemChanged();
     } else if (isRunning && hasInput) {
       btn.title = '加入待发送队列 (Enter)';
       btn.setAttribute('aria-label', '加入队列');
@@ -3960,6 +3962,7 @@
       editingQueueId = '';
       editingQueueSessionKey = '';
       editingQueuePrevDraft = null;
+      editingNativeQueueItem = null;
       busyQueueIds.clear();
       if (typeof renderComposerEditBar === 'function') renderComposerEditBar();
       window.curInterruptedReason = '';
@@ -6092,11 +6095,58 @@
   };
 
   function isNativeQueueItem(it) {
-    return Boolean(it && (it.readonly || it.source === 'codex-native'));
+    return Boolean(it && it.source === 'codex-native');
+  }
+
+  function isQueueItemReadonly(it) {
+    return Boolean(it && (isNativeQueueItem(it) ? it.readonly !== false : it.readonly));
+  }
+
+  function isBridgeQueueItem(it) {
+    return Boolean(it && !isNativeQueueItem(it) && !isQueueItemReadonly(it));
+  }
+
+  function canSendQueuedItem(it, running = isSessionRunningState(curLive)) {
+    if (isQueueItemReadonly(it)) return false;
+    if (!running) return it.canStart !== false;
+    return it.canSteer !== false && !(curTab === 'codex' && curLiveSource === 'desktop');
+  }
+
+  function currentQueueSession(node, tab, sid) {
+    return curNode === node && curTab === tab && cur === sid;
+  }
+
+  function refreshQueueSession(node, tab, sid) {
+    if (currentQueueSession(node, tab, sid)) loadConv(sid, { silent: true, forceRefresh: true });
+  }
+
+  function postQueueItemAction(nodeId, agent, id, action, it, fields = {}) {
+    return api('/api/queue', {
+      nodeId,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        agent, id, action, itemId: it.id,
+        ...(isNativeQueueItem(it) ? { expectedUpdatedAt: it.updatedAt } : {}),
+        ...fields,
+      }),
+    });
+  }
+
+  function editingNativeQueueItemChanged() {
+    if (!editingNativeQueueItem) return false;
+    const current = curQueuedMsgs.find((it) => it.id === editingNativeQueueItem.id);
+    return !current || current.updatedAt !== editingNativeQueueItem.updatedAt;
+  }
+
+  function queueFailureMessage(result, fallback) {
+    if (result?.code === 'QUEUE_OPERATION_UNKNOWN') return '结果待确认，正在同步队列';
+    if (result?.alreadyGone || result?.code === 'QUEUE_ITEM_GONE') return '该条目已离开队列';
+    return result?.error || fallback;
   }
 
   function hasMutableQueuedMsgs() {
-    return Array.isArray(curQueuedMsgs) && curQueuedMsgs.some((x) => !isNativeQueueItem(x));
+    return Array.isArray(curQueuedMsgs) && curQueuedMsgs.some(isBridgeQueueItem);
   }
 
   function queueItemMetaPillsHtml(it) {
@@ -6131,10 +6181,13 @@
       return;
     }
     const idx = curQueuedMsgs.findIndex((x) => String(x && x.id) === String(editingQueueId));
-    const label = idx >= 0 ? `正在编辑队列 #${idx + 1} · 修改后按发送放回原位置` : '正在编辑排队消息 · 修改后按发送放回队列';
+    const label = editingNativeQueueItemChanged()
+      ? '排队消息已变更，当前修改保留在输入框'
+      : idx >= 0 ? `正在编辑队列 #${idx + 1} · 修改后按发送放回原位置` : '正在编辑排队消息 · 修改后按发送放回队列';
+    const commitBusy = busyQueueIds.has(editingQueueId);
     bar.innerHTML =
       `<div class="comp-edit-bar-left">${ICON_EDIT_SM}<span>${esc(label)}</span></div>` +
-      `<button type="button" class="comp-edit-cancel" onclick="cancelEditQueuedTurn()" title="放弃修改并恢复原队列状态 (Esc)">取消编辑</button>`;
+      `<button type="button" class="comp-edit-cancel" onclick="cancelEditQueuedTurn()" title="放弃修改并恢复原队列状态 (Esc)"${commitBusy ? ' disabled' : ''}>取消编辑</button>`;
     bar.classList.add('on');
   }
 
@@ -6142,16 +6195,18 @@
     if (!editingQueueId) return;
     const qid = editingQueueId;
     const prevDraft = editingQueuePrevDraft;
+    const wasNative = Boolean(editingNativeQueueItem);
     const cidSnap = cur;
     const tabSnap = curTab;
     const nodeSnap = curNode;
+    editingNativeQueueItem = null;
     editingQueueId = '';
     editingQueueSessionKey = '';
     editingQueuePrevDraft = null;
     queueMutVer++;
     if (cidSnap) {
       persistDraftToStorage(nodeSnap, tabSnap, cidSnap, prevDraft || { text: '', atts: [], ctxs: [] });
-      api('/api/queue', {
+      if (!wasNative) api('/api/queue', {
         nodeId: nodeSnap,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -6203,7 +6258,7 @@
     if (!tray) return;
     const recoverCardOn = Boolean(cur && !isSessionRunningState(curLive) && (curLive === 'interrupted' || curInterruptedInfo));
     if (!cur || !Array.isArray(curQueuedMsgs) || !curQueuedMsgs.length) {
-      if (editingQueueId) {
+      if (editingQueueId && !editingNativeQueueItem) {
         editingQueueId = '';
         editingQueueSessionKey = '';
         editingQueuePrevDraft = null;
@@ -6212,10 +6267,12 @@
       }
       tray.classList.remove('on', 'is-busy');
       tray.innerHTML = '';
+      renderComposerEditBar();
+      syncComposerActionBtn();
       if (recoverCardOn && !opt.skipHostSync) renderInteractiveHost();
       return;
     }
-    if (editingQueueId && !curQueuedMsgs.some((x) => String(x.id) === String(editingQueueId))) {
+    if (editingQueueId && !editingNativeQueueItem && !curQueuedMsgs.some((x) => String(x.id) === String(editingQueueId))) {
       editingQueueId = '';
       editingQueueSessionKey = '';
       editingQueuePrevDraft = null;
@@ -6227,49 +6284,52 @@
     const editingNow = isEditingQueueActive();
     const runningNow = isSessionRunningState(curLive);
     const trayBusy = isSessionQueueLocked(curNode, curTab, cur);
-    const mutableItems = curQueuedMsgs.filter((x) => !isNativeQueueItem(x));
-    const allNative = curQueuedMsgs.length > 0 && mutableItems.length === 0;
+    const mutableItems = curQueuedMsgs.filter(isBridgeQueueItem);
+    const hasNative = curQueuedMsgs.some(isNativeQueueItem);
+    const allNative = hasNative && curQueuedMsgs.every(isNativeQueueItem);
     const icoPause = UI.icon('pause', { size: 12 });
     const icoPlay = UI.icon('play', { size: 12 });
     const itemsHtml = curQueuedMsgs.map((it, idx) => {
       const qid = String(it.id || '');
       const isNative = isNativeQueueItem(it);
+      const readOnly = isQueueItemReadonly(it);
       const rawItemText = (it.rawText != null && String(it.rawText) !== '') ? it.rawText : (it.text != null ? it.text : it.content);
       const displayTxt = String(rawItemText || ((it.attCount || (it.attachments && it.attachments.length)) ? '（已添加附件）' : ''));
-      const isEditing = Boolean(!isNative && editingNow && String(editingQueueId) === qid);
+      const isEditing = Boolean(!readOnly && editingNow && String(editingQueueId) === qid);
       const isOpt = Boolean(!isNative && (it._optimistic || qid.startsWith('opt_')));
-      const isBusy = Boolean(!isNative && (trayBusy || isOpt || busyQueueIds.has(qid)));
+      const isBusy = trayBusy || isOpt || busyQueueIds.has(qid);
+      const canSend = canSendQueuedItem(it, runningNow);
+      const editTitle = it.canEdit === false ? '请在 Codex 桌面端编辑这条消息的附件或引用' : '放回输入框编辑';
       const disAttr = isBusy ? ' disabled' : '';
       const steerLabel = isOpt ? '同步中' : (runningNow ? '引导' : '立即发');
-      const steerTitle = isOpt
-        ? '正在同步到服务端队列，请稍候'
-        : (runningNow ? '中断当前步骤并立即执行此消息' : '立即发送此排队消息');
+      let steerTitle = runningNow ? '中断当前步骤并立即执行此消息' : '立即发送此排队消息';
+      if (isOpt) steerTitle = '正在同步到服务端队列，请稍候';
+      if (!canSend) steerTitle = runningNow ? '当前回合由 Codex 执行，结束后可发送' : 'Codex 暂不可启动此消息';
       const bodyHtml = `<div class="qt-body"><span class="qt-text" title="${esc(displayTxt)}">${esc(displayTxt)}</span>${queueItemMetaPillsHtml(it)}</div>`;
-      if (isNative) {
+      if (readOnly) {
         return `<div class="qt-item is-native" data-qid="${esc(qid)}" draggable="false">` +
           `<span class="qt-idx">#${idx + 1}</span>` +
           bodyHtml +
-          `<span class="qt-acts"><span class="qt-state-pill" title="由 Codex 桌面端队列托管，将在桌面端会话就绪后自动执行">桌面端队列</span></span>` +
+          `<span class="qt-acts"><span class="qt-state-pill" title="可在 Codex 桌面端操作这条消息">仅可查看</span></span>` +
           `</div>`;
       }
       const actsHtml = isEditing
         ? `<span class="qt-editing-pill">编辑中</span>` +
           `<button type="button" class="qt-icon-btn" title="取消编辑队列 (Esc)" aria-label="取消编辑" onclick="cancelEditQueuedTurn()"${trayBusy ? ' disabled' : ''}>${ICON_CLOSE_SM}</button>`
-        : `<button type="button" class="qt-steer-btn" title="${esc(steerTitle)}" aria-label="${esc(steerLabel)}" onclick="steerQueuedTurn('${esc(qid)}')"${disAttr}>${esc(steerLabel)}</button>` +
-          `<button type="button" class="qt-icon-btn" title="放回输入框编辑" aria-label="编辑" onclick="startEditQueuedTurn('${esc(qid)}')"${disAttr}>${ICON_EDIT_SM}</button>` +
-          `<button type="button" class="qt-icon-btn danger" title="取消并移除此条排队" aria-label="取消" onclick="removeQueuedTurn('${esc(qid)}')"${disAttr}>${ICON_CLOSE_SM}</button>`;
-      return `<div class="qt-item${isEditing ? ' is-editing' : ''}${isBusy ? ' is-busy' : ''}" data-qid="${esc(qid)}" draggable="${(editingNow || isBusy) ? 'false' : 'true'}">` +
-        `<span class="qt-grip" title="按住拖拽排序" aria-label="拖拽排序">${ICON_GRIP}</span>` +
+        : `<button type="button" class="qt-steer-btn" title="${esc(steerTitle)}" aria-label="${esc(steerLabel)}" onclick="steerQueuedTurn('${esc(qid)}')"${canSend ? disAttr : ' disabled'}>${esc(steerLabel)}</button>` +
+          `<button type="button" class="qt-icon-btn" title="${editTitle}" aria-label="编辑" onclick="startEditQueuedTurn('${esc(qid)}')"${it.canEdit === false ? ' disabled' : disAttr}>${ICON_EDIT_SM}</button>` +
+          `<button type="button" class="qt-icon-btn danger" title="删除这条排队消息" aria-label="删除排队消息" onclick="removeQueuedTurn('${esc(qid)}')"${disAttr}>${ICON_CLOSE_SM}</button>`;
+      return `<div class="qt-item${isEditing ? ' is-editing' : ''}${isBusy ? ' is-busy' : ''}" data-qid="${esc(qid)}" draggable="${(isNative || editingNow || isBusy) ? 'false' : 'true'}">` +
+        (isNative ? '' : `<span class="qt-grip" title="按住拖拽排序" aria-label="拖拽排序">${ICON_GRIP}</span>`) +
         `<span class="qt-idx">#${idx + 1}</span>` +
         bodyHtml +
         `<span class="qt-acts">${actsHtml}</span>` +
         `</div>`;
     }).join('');
-    const headTitle = allNative ? 'Codex 桌面端队列' : '待发送队列';
     const statePillHtml = trayBusy
       ? '<span class="qt-state-pill is-syncing">恢复中…</span>'
       : (allNative
-          ? `<span class="qt-state-pill">${runningNow ? '等待当前回合完成' : '等待桌面端执行'}</span>`
+          ? `<span class="qt-state-pill">${runningNow ? '等待当前回合完成' : '待执行'}</span>`
           : (curQueuePaused ? '<span class="qt-state-pill">已暂停</span>' : ''));
     let pauseCtrlHtml = '';
     if (!trayBusy && mutableItems.length > 0) {
@@ -6283,18 +6343,20 @@
         pauseCtrlHtml = `<button type="button" class="qt-icon-btn" title="立即发送队列中的下一条" aria-label="发送队列" onclick="resumeQueuedTurns()">${icoPlay}</button>`;
       }
     }
+    const clearLabel = hasNative ? '清空工作台排队消息' : '清空排队消息';
     const headRightHtml = mutableItems.length > 0
-      ? `<span class="qt-head-right">${pauseCtrlHtml}<button type="button" class="qt-icon-btn danger" title="清空全部排队" aria-label="清空排队" onclick="clearQueuedTurns()"${trayBusy ? ' disabled' : ''}>${ICON_TRASH_SM}</button></span>`
+      ? `<span class="qt-head-right">${pauseCtrlHtml}<button type="button" class="qt-icon-btn danger" title="${clearLabel}" aria-label="${clearLabel}" onclick="clearQueuedTurns()"${trayBusy ? ' disabled' : ''}>${ICON_TRASH_SM}</button></span>`
       : '';
     tray.innerHTML =
       `<div class="qt-head">` +
-      `<span class="qt-head-left">${ICON_CLOCK_SM}<span>${headTitle}</span>${statePillHtml}</span>` +
+      `<span class="qt-head-left">${ICON_CLOCK_SM}<span>待发送队列</span>${statePillHtml}</span>` +
       headRightHtml +
       `</div>` +
       `<div class="qt-list">${itemsHtml}</div>`;
     tray.classList.add('on');
     tray.classList.toggle('is-busy', trayBusy);
     renderComposerEditBar();
+    syncComposerActionBtn();
     if (recoverCardOn && !opt.skipHostSync) renderInteractiveHost();
   }
 
@@ -6312,17 +6374,16 @@
         nodeId: nodeSnap,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'reorder', order: nextItems.map((x) => x.id) }),
+        body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'reorder', order: nextItems.filter(isBridgeQueueItem).map((x) => x.id) }),
       });
-      if (j && j.ok && Array.isArray(j.queuedMessages) && cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
-        curQueuedMsgs = j.queuedMessages;
-        if (typeof j.queuePaused === 'boolean') curQueuePaused = j.queuePaused;
-        queueMutVer++;
-        syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
-        renderQueuedTray();
+      applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j);
+      if (!j?.ok) {
+        toast(queueFailureMessage(j, '队列排序同步失败'));
+        refreshQueueSession(nodeSnap, tabSnap, cidSnap);
       }
     } catch (e) {
-      toast('队列排序同步失败');
+      toast('队列排序待确认，正在同步');
+      refreshQueueSession(nodeSnap, tabSnap, cidSnap);
     }
   }
 
@@ -6331,7 +6392,7 @@
     const fromIdx = curQueuedMsgs.findIndex((x) => String(x.id) === String(fromId));
     const toIdx = curQueuedMsgs.findIndex((x) => String(x.id) === String(toId));
     if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
-    if (isNativeQueueItem(curQueuedMsgs[fromIdx]) || isNativeQueueItem(curQueuedMsgs[toIdx])) return;
+    if (!isBridgeQueueItem(curQueuedMsgs[fromIdx]) || !isBridgeQueueItem(curQueuedMsgs[toIdx])) return;
     const next = curQueuedMsgs.slice();
     const [moved] = next.splice(fromIdx, 1);
     next.splice(toIdx, 0, moved);
@@ -6420,12 +6481,39 @@
   window.startEditQueuedTurn = async function (itemId) {
     if (!cur || isSessionQueueLocked(curNode, curTab, cur)) return;
     const qid = String(itemId || '');
-    const it = curQueuedMsgs.find((x) => String(x.id) === qid);
-    if (!it || it._optimistic || isNativeQueueItem(it) || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
+    let it = curQueuedMsgs.find((x) => String(x.id) === qid);
+    if (!it || it._optimistic || isQueueItemReadonly(it) || it.canEdit === false || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
+    const native = isNativeQueueItem(it);
+    if (isEditingQueueActive() && (native || editingNativeQueueItem)) return;
     const cidSnap = cur;
     const tabSnap = curTab;
     const nodeSnap = curNode;
     const ta = document.getElementById('inp');
+    if (native) {
+      busyQueueIds.add(qid);
+      renderQueuedTray();
+      try {
+        const j = await postQueueItemAction(nodeSnap, tabSnap, cidSnap, 'edit_start', it);
+        if (!currentQueueSession(nodeSnap, tabSnap, cidSnap)) return;
+        applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j);
+        const fresh = j?.item || curQueuedMsgs.find((item) => item.id === qid);
+        if (!j?.ok || !fresh || isQueueItemReadonly(fresh) || fresh.canEdit === false) {
+          toast(queueFailureMessage(j, '暂时无法编辑这条排队消息'));
+          refreshQueueSession(nodeSnap, tabSnap, cidSnap);
+          return;
+        }
+        if (isEditingQueueActive()) return;
+        it = fresh;
+      } catch (e) {
+        if (currentQueueSession(nodeSnap, tabSnap, cidSnap)) toast('暂时无法读取该条目，正在同步队列');
+        refreshQueueSession(nodeSnap, tabSnap, cidSnap);
+        return;
+      } finally {
+        busyQueueIds.delete(qid);
+        if (currentQueueSession(nodeSnap, tabSnap, cidSnap)) renderQueuedTray();
+      }
+    }
+    editingNativeQueueItem = native ? it : null;
     const prevEditingId = editingQueueId;
     if (!prevEditingId) {
       editingQueuePrevDraft = {
@@ -6459,6 +6547,7 @@
       try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (e) {}
     }
     queueMutVer++;
+    if (native) return;
     try {
       const j = await api('/api/queue', {
         nodeId: nodeSnap,
@@ -6477,10 +6566,13 @@
 
   window.cancelEditQueuedTurn = async function (opt = {}) {
     const qid = editingQueueId;
+    if (busyQueueIds.has(qid)) return;
     const prevDraft = editingQueuePrevDraft;
+    const wasNative = Boolean(editingNativeQueueItem);
     const cidSnap = cur;
     const tabSnap = curTab;
     const nodeSnap = curNode;
+    editingNativeQueueItem = null;
     editingQueueId = '';
     editingQueueSessionKey = '';
     editingQueuePrevDraft = null;
@@ -6497,7 +6589,7 @@
     renderComposerEditBar();
     syncComposerActionBtn();
     if (ta) ta.focus();
-    if (qid && cidSnap && !(opt && opt.skipApi)) {
+    if (qid && cidSnap && !wasNative && !(opt && opt.skipApi)) {
       queueMutVer++;
       try {
         const j = await api('/api/queue', {
@@ -6519,7 +6611,7 @@
   };
 
   window.commitEditQueuedTurn = async function () {
-    if (!cur || !isEditingQueueActive() || sending) return;
+    if (!cur || !isEditingQueueActive() || sending || busyQueueIds.has(editingQueueId)) return;
     if (hasActiveUploadsForSession(getSessionDraftKey())) {
       toast('附件仍在上传中，请稍候');
       return;
@@ -6546,6 +6638,39 @@
     else if (hasPlanRev) parts.push('请按上述引用调整计划');
     const fullContent = parts.join('\n\n').trim() || '（已添加附件）';
     const cleanMetas = sanitizeAttsForDraft(atts);
+    if (editingNativeQueueItem) {
+      if (editingNativeQueueItemChanged()) {
+        toast('排队消息已变更，当前修改保留在输入框');
+        return;
+      }
+      const queuedItem = editingNativeQueueItem;
+      busyQueueIds.add(qid);
+      renderQueuedTray({ force: true });
+      if (ta) ta.readOnly = true;
+      let result;
+      try {
+        result = await postQueueItemAction(nodeSnap, tabSnap, cidSnap, 'edit', queuedItem, {
+          content: fullContent, rawText: rawUserText, contexts: ctxs, attachments: attIds, attMetas: cleanMetas,
+        });
+      } catch (e) {
+        result = { code: 'QUEUE_OPERATION_UNKNOWN' };
+      } finally {
+        busyQueueIds.delete(qid);
+        if (ta) ta.readOnly = false;
+      }
+      if (currentQueueSession(nodeSnap, tabSnap, cidSnap) && editingQueueId === qid) {
+        applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, result);
+        if (result?.ok) {
+          window.cancelEditQueuedTurn({ silent: true, skipApi: true });
+          toast('已更新排队消息');
+        } else {
+          renderQueuedTray({ force: true });
+          toast(queueFailureMessage(result, '更新排队消息失败，已保留修改'));
+          refreshQueueSession(nodeSnap, tabSnap, cidSnap);
+        }
+      }
+      return;
+    }
     const prevQueued = curQueuedMsgs.slice();
 
     editingQueueId = '';
@@ -6650,13 +6775,16 @@
     if (!cur || isSessionQueueLocked(curNode, curTab, cur)) return;
     const qid = String(itemId || '');
     const it = curQueuedMsgs.find((x) => String(x.id) === qid);
-    if (!it || it._optimistic || isNativeQueueItem(it) || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
+    if (!it || it._optimistic || isQueueItemReadonly(it) || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
     if (editingQueueId && String(editingQueueId) === qid) {
       await window.cancelEditQueuedTurn({ silent: true, skipApi: true });
     }
     const cidSnap = cur;
     const tabSnap = curTab;
     const nodeSnap = curNode;
+    if (isNativeQueueItem(it)) {
+      return runNativeQueueItemAction(nodeSnap, tabSnap, cidSnap, 'remove', it);
+    }
     const prev = curQueuedMsgs;
     const prevPaused = curQueuePaused;
     curQueuedMsgs = curQueuedMsgs.filter((x) => String(x.id) !== qid);
@@ -6671,12 +6799,16 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'remove', itemId: qid }),
       });
-      if (j && j.ok && Array.isArray(j.queuedMessages) && cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
-        curQueuedMsgs = j.queuedMessages;
-        if (typeof j.queuePaused === 'boolean') curQueuePaused = j.queuePaused;
+      if (!applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j) && !j?.ok && currentQueueSession(nodeSnap, tabSnap, cidSnap)) {
+        curQueuedMsgs = prev;
+        curQueuePaused = prevPaused;
         queueMutVer++;
         syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
         renderQueuedTray();
+      }
+      if (!j?.ok) {
+        toast(queueFailureMessage(j, '移除失败'));
+        refreshQueueSession(nodeSnap, tabSnap, cidSnap);
       }
     } catch (e) {
       if (cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
@@ -6686,7 +6818,8 @@
         syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
         renderQueuedTray();
       }
-      toast('移除失败');
+      toast('结果待确认，正在同步队列');
+      refreshQueueSession(nodeSnap, tabSnap, cidSnap);
     }
   };
   window.clearQueuedTurns = async function () {
@@ -6699,7 +6832,7 @@
     const nodeSnap = curNode;
     const prev = curQueuedMsgs;
     const prevPaused = curQueuePaused;
-    curQueuedMsgs = curQueuedMsgs.filter((x) => isNativeQueueItem(x));
+    curQueuedMsgs = curQueuedMsgs.filter((x) => !isBridgeQueueItem(x));
     curQueuePaused = false;
     queueMutVer++;
     syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
@@ -6711,12 +6844,16 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'clear' }),
       });
-      if (j && j.ok && Array.isArray(j.queuedMessages) && cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
-        curQueuedMsgs = j.queuedMessages;
-        if (typeof j.queuePaused === 'boolean') curQueuePaused = j.queuePaused;
+      if (!applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j) && !j?.ok && currentQueueSession(nodeSnap, tabSnap, cidSnap)) {
+        curQueuedMsgs = prev;
+        curQueuePaused = prevPaused;
         queueMutVer++;
         syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
         renderQueuedTray();
+      }
+      if (!j?.ok) {
+        toast(queueFailureMessage(j, '清空失败'));
+        refreshQueueSession(nodeSnap, tabSnap, cidSnap);
       }
     } catch (e) {
       if (cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
@@ -6726,7 +6863,8 @@
         syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
         renderQueuedTray();
       }
-      toast('清空失败');
+      toast('结果待确认，正在同步队列');
+      refreshQueueSession(nodeSnap, tabSnap, cidSnap);
     }
   };
   window.recallQueuedTurn = async function (itemId) {
@@ -6734,7 +6872,7 @@
     const qid = String(itemId || '');
     if (busyQueueIds.has(qid) || qid.startsWith('opt_')) return;
     const it = curQueuedMsgs.find((x) => String(x.id) === qid);
-    if (!it || it._optimistic || isNativeQueueItem(it)) return;
+    if (!it || it._optimistic || !isBridgeQueueItem(it)) return;
     const ta = document.getElementById('inp');
     const cidSnap = cur;
     const tabSnap = curTab;
@@ -6903,18 +7041,44 @@
       if (cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) renderQueuedTray();
     }
   };
+  async function runNativeQueueItemAction(node, tab, sid, action, it) {
+    const qid = String(it.id);
+    busyQueueIds.add(qid);
+    renderQueuedTray();
+    try {
+      const j = await postQueueItemAction(node, tab, sid, action, it);
+      if (!currentQueueSession(node, tab, sid)) return;
+      applyQueueSyncFromResponse(node, tab, sid, j);
+      if (j?.ok) {
+        toast(action === 'remove' ? '已删除排队消息' : (j.steered ? '已引导当前回合' : 'Codex 已受理'));
+      } else {
+        toast(queueFailureMessage(j, '队列操作失败'));
+      }
+      refreshQueueSession(node, tab, sid);
+    } catch (e) {
+      if (currentQueueSession(node, tab, sid)) toast('结果待确认，正在同步队列');
+      refreshQueueSession(node, tab, sid);
+    } finally {
+      busyQueueIds.delete(qid);
+      if (currentQueueSession(node, tab, sid)) renderQueuedTray();
+    }
+  }
+
   window.steerQueuedTurn = async function (itemId) {
     if (!cur || isSessionQueueLocked(curNode, curTab, cur)) return;
     const qid = String(itemId || '');
     if (!qid || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
     const it = curQueuedMsgs.find((x) => String(x.id) === qid);
-    if (!it || it._optimistic || isNativeQueueItem(it)) return;
+    if (!it || it._optimistic || !canSendQueuedItem(it)) return;
     if (editingQueueId && String(editingQueueId) === qid) {
       await window.cancelEditQueuedTurn({ silent: true, skipApi: true });
     }
     const cidSnap = cur;
     const tabSnap = curTab;
     const nodeSnap = curNode;
+    if (isNativeQueueItem(it)) {
+      return runNativeQueueItemAction(nodeSnap, tabSnap, cidSnap, 'steer', it);
+    }
     busyQueueIds.add(qid);
     renderQueuedTray();
     try {
@@ -8723,7 +8887,7 @@
       inp.addEventListener('keydown', (e) => {
         if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'ArrowUp' && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && hasMutableQueuedMsgs()) {
-          const lastQ = curQueuedMsgs.slice().reverse().find((x) => x && x.id && !isNativeQueueItem(x));
+          const lastQ = curQueuedMsgs.slice().reverse().find((x) => x && x.id && isBridgeQueueItem(x));
           if (lastQ && lastQ.id) {
             e.preventDefault();
             recallQueuedTurn(lastQ.id);

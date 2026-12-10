@@ -235,14 +235,13 @@ def _queue_state_dict(agent, sid):
 
 
 def _emit_queue_state(agent, sid, ev_type="queue_updated", **extra):
-    q_snap = _turn_q().list_items(agent, sid)
-    q_paused = _turn_q().is_paused(agent, sid)
-    payload = {"type": ev_type, "queuedMessages": q_snap, "queuePaused": q_paused, **extra}
+    snapshot = _queue_state_dict(agent, sid)
+    payload = {"type": ev_type, **snapshot, **extra}
     if agent == "codex":
         _codex_stream_emit(sid, payload)
     elif agent == "agy":
         _agy_stream_emit(sid, payload)
-    return q_snap
+    return snapshot["queuedMessages"]
 
 
 def _is_agent_busy(agent, sid):
@@ -270,7 +269,8 @@ def _dispatch_queued_item(agent, sid, item, steer=False):
     if ag == "agy":
         res = agy_send(sid, text, attachments=atts, interrupt=bool(steer), mid=mid, raw_text=raw_text, contexts=contexts)
     elif ag == "codex":
-        res = codex_send(sid, text, attachments=atts, steer=bool(steer), mid=mid, raw_text=raw_text, contexts=contexts)
+        res = codex_send(sid, text, attachments=atts, steer=bool(steer), mid=mid,
+                         raw_text=raw_text, contexts=contexts, from_queue=True)
     elif ag == "workbuddy":
         import wb_api
         if steer:
@@ -318,9 +318,20 @@ def _ensure_external_queue_watcher(agent, sid):
                             try:
                                 _dispatch_queued_item(ag, sid, nxt, steer=False)
                                 _emit_queue_state(ag, sid, "queued_dispatched", item=_turn_q().to_public(nxt))
-                            except Exception:
+                            except _CodexDesktopLocked:
                                 _turn_q().restore_front(ag, sid, nxt)
                                 _emit_queue_state(ag, sid, "queue_updated")
+                                idle_streak = 0
+                                time.sleep(5)
+                                continue
+                            except Exception:
+                                _turn_q().restore_front(ag, sid, nxt)
+                                _turn_q().set_paused(ag, sid, True)
+                                _emit_queue_state(ag, sid, "queue_updated")
+                        elif _turn_q().list_items(ag, sid):
+                            # The oldest item can be temporarily held by the editor.
+                            time.sleep(0.8)
+                            continue
                         return
                 else:
                     idle_streak = 0
@@ -1808,6 +1819,9 @@ def session_recover(agent, sid, action, prompt=""):
         }
 
     if act == "resume_queue":
+        native_resume = _codex_resume_native_only(agent, sid)
+        if native_resume is not None:
+            return {"ok": True, "id": sid, "agent": agent, "action": act, **native_resume}
         _turn_clear_interrupted(agent, sid)
         _turn_q().set_paused(agent, sid, False)
         if _is_agent_busy(agent, sid):
@@ -6062,29 +6076,8 @@ def _codex_submissions(tid):
         return safe_json_load(CODEX_SUBMISSIONS_PATH, {}).get(tid, [])
 
 
-def _codex_record_submission(tid, mid, text, attachments, fingerprint, submitted_ms, queue_item_id=""):
-    import attachments as att_mod
-    rec = {
-        "mid": mid or uuid.uuid4().hex,
-        "ts": submitted_ms,
-        "text": text,
-        "attachments": [att_mod._compact_meta(meta) for meta in attachments],
-        "queueItemId": queue_item_id,
-        "fingerprint": fingerprint,
-    }
-    with _CODEX_SUBMISSIONS_LOCK:
-        store = safe_json_load(CODEX_SUBMISSIONS_PATH, {})
-        rows = store.get(tid, [])
-        store[tid] = ([r for r in rows if r.get("mid") != rec["mid"]] + [rec])[-80:]
-        try:
-            atomic_json_save(CODEX_SUBMISSIONS_PATH, store)
-        except OSError as ex:
-            diag_log("WARN", "turn", "codex.submission_save_failed", sid=tid, err=str(ex))
-    return _codex_public_submission(rec)
-
-
 def _codex_unconfirmed_submissions(tid, messages):
-    receipts = _codex_submissions(tid)
+    receipts = [rec for rec in _codex_submissions(tid) if not rec.get("cancelled")]
     if not receipts:
         return []
     earliest = min(rec["ts"] for rec in receipts)
@@ -6140,8 +6133,10 @@ def _codex_parse_native_queue_payload(payload_json):
     return text, attached, max(att_count, len(attached))
 
 
-def _codex_native_queue_items(tid):
-    """只读读取 Codex 原生 queue_1.sqlite 中的排队消息（不可在桥接端编辑）。"""
+def _codex_native_queue_items(tid, *, strict=False, include_input=False):
+    """读取原生队列快照。修改须通过 Codex RPC。"""
+    from bridge.codex_native_queue import queued_input
+
     if not tid or not CODEX_QUEUE_DB or not os.path.exists(CODEX_QUEUE_DB):
         return []
     con = None
@@ -6157,7 +6152,20 @@ def _codex_native_queue_items(tid):
             nid = str(r["id"] or "").strip()
             if not nid:
                 continue
-            clean_text, attached, att_count = _codex_parse_native_queue_payload(r["payload_json"])
+            payload_json = r["payload_json"]
+            clean_text, attached, att_count = _codex_parse_native_queue_payload(payload_json)
+            try:
+                content = queued_input(payload_json)
+            except (ValueError, KeyError, TypeError):
+                content = None
+            plain_text = (
+                isinstance(content, list) and len(content) == 1
+                and isinstance(content[0], dict) and content[0].get("type") == "text"
+                and not (content[0].get("text_elements") or content[0].get("textElements"))
+                and not att_count and bool(clean_text)
+                and content[0].get("text", "").strip() == clean_text
+            )
+            expected_input = content if isinstance(content, list) else None
             created_ms = int(r["created_at_ms"] or 0)
             updated_ms = int(r["updated_at_ms"] or created_ms or 0)
             out.append({
@@ -6171,13 +6179,19 @@ def _codex_native_queue_items(tid):
                 "attMetas": attached,
                 "attCount": int(att_count),
                 "editing": False,
-                "readonly": True,
+                "readonly": False,
+                "canEdit": bool(plain_text),
+                "canStart": not out,
+                "canSteer": False,
                 "source": "codex-native",
+                **({"_nativeInput": expected_input} if include_input else {}),
                 "createdAt": created_ms,
                 "updatedAt": updated_ms,
             })
         return out
     except Exception:
+        if strict:
+            raise _NativeQueueActionError("暂时无法读取 Codex 队列，请刷新后重试", "QUEUE_ACTION_UNAVAILABLE")
         return []
     finally:
         if con is not None:
@@ -6185,6 +6199,123 @@ def _codex_native_queue_items(tid):
                 con.close()
             except Exception:
                 pass
+
+
+class _NativeQueueActionError(ValueError):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
+def _codex_change_queue_receipt(tid, item_id, *, text=None, attachments=(), removed=False):
+    """Apply a confirmed native change to the receipt used for transcript matching."""
+    with _CODEX_SUBMISSIONS_LOCK:
+        store = safe_json_load(CODEX_SUBMISSIONS_PATH, {})
+        changed = False
+        for rec in store.get(tid, ()):
+            if rec.get("queueItemId") != item_id:
+                continue
+            if removed:
+                rec["cancelled"] = True
+            else:
+                rec.update(text=text, attachments=attachments,
+                           fingerprint=_codex_submission_fingerprint(text, attachments))
+            changed = True
+        if changed:
+            atomic_json_save(CODEX_SUBMISSIONS_PATH, store)
+
+
+def _codex_native_queue_action(tid, action, data):
+    from bridge.codex_native_queue import QueueRPCError, queue_operation
+
+    item_id = str(data.get("itemId") or "").strip()
+    with _codex_cid_lock(tid):
+        items = _codex_native_queue_items(tid, strict=True, include_input=True)
+        item = next((row for row in items if row["id"] == item_id), None)
+        if action == "edit_cancel":
+            return {"dispatched": False}
+        if not item:
+            raise _NativeQueueActionError("这条消息已发送或已移除，已更新队列", "QUEUE_ITEM_GONE")
+        if action == "recall":
+            raise _NativeQueueActionError("请使用编辑按钮修改这条消息", "QUEUE_ACTION_UNAVAILABLE")
+        if action in ("edit_start", "edit") and not item["canEdit"]:
+            raise _NativeQueueActionError("这条消息包含只能在 Codex 桌面端编辑的附件或引用", "QUEUE_ACTION_UNAVAILABLE")
+        if action == "edit_start":
+            return {"item": {key: value for key, value in item.items() if key != "_nativeInput"}}
+        if action == "edit" and data.get("expectedUpdatedAt") != item["updatedAt"]:
+            raise _NativeQueueActionError("这条消息已在另一端修改，请核对最新内容", "QUEUE_ITEM_CHANGED")
+
+        executable = resolve_codex_exe()
+        try:
+            if action == "remove":
+                queue_operation(executable, tid, "delete", item["nativeId"], expected_input=item["_nativeInput"])
+                _codex_change_queue_receipt(tid, item_id, removed=True)
+            elif action == "edit":
+                content = str(data.get("content") or "").strip()
+                raw_text = str(data.get("rawText", content) or "").strip()
+                attachment_ids = data.get("attachments") or []
+                if not isinstance(attachment_ids, list) or any(not isinstance(value, str) for value in attachment_ids):
+                    raise ValueError("无效附件")
+                if attachment_ids:
+                    import attachments as att_mod
+                    if any(not att_mod.get_attachment(value)[0] for value in attachment_ids):
+                        raise ValueError("附件已失效，请重新上传")
+                blocks, metas, augmented = _codex_build_input_blocks(content, attachment_ids)
+                if not blocks:
+                    raise ValueError("消息内容为空")
+                for block in blocks:
+                    if block.get("type") == "text":
+                        block["text_elements"] = []
+                queue_operation(executable, tid, "update", item["nativeId"],
+                                inputs=blocks, expected_input=item["_nativeInput"])
+                import attachments as att_mod
+                display_text, _ = att_mod.strip_prompt_attachment_scaffolding(augmented, metas)
+                _codex_change_queue_receipt(tid, item_id, text=display_text, attachments=metas)
+                if metas:
+                    att_mod.record_msg_attachments(tid, raw_text, metas)
+            elif action == "steer":
+                if not item["canStart"]:
+                    raise _NativeQueueActionError("请先发送或取消上一条 Codex 消息", "QUEUE_ACTION_UNAVAILABLE")
+                if _is_agent_busy("codex", tid):
+                    raise _NativeQueueActionError("当前 Codex 回合运行中，请在桌面端引导或等待回合完成", "QUEUE_OWNER_BUSY")
+                return _codex_start_native_queue_item(tid, item)
+            else:
+                raise ValueError("未知原生队列操作")
+        except QueueRPCError as exc:
+            if exc.stage == "unknown":
+                raise _NativeQueueActionError("Codex 操作回执尚未确认，请核对队列状态", "QUEUE_OPERATION_UNKNOWN") from exc
+            if exc.stage == "conflict":
+                raise _NativeQueueActionError(str(exc), exc.code) from exc
+            raise _NativeQueueActionError("Codex 暂时无法执行这项操作，请核对当前会话", "QUEUE_ACTION_UNAVAILABLE") from exc
+        except OSError as exc:
+            raise _NativeQueueActionError("队列或回执同步失败，请核对队列状态", "QUEUE_OPERATION_UNKNOWN") from exc
+        finally:
+            _COLLECT_CACHE["ts"] = 0
+    return {"dispatched": False}
+
+
+def _codex_start_native_queue_item(tid, item):
+    """Start the existing native item through the app-server that will drive it."""
+    try:
+        _, turn_id = _codex_start_app_server_turn(
+            tid, "", [], prefs=_codex_prefs_get(tid), native_queue_id=item["nativeId"],
+        )
+    except _CodexDesktopLocked as exc:
+        raise _NativeQueueActionError("Codex 桌面端仍管理此会话，请在桌面端发送或稍后重试", "QUEUE_OWNER_BUSY") from exc
+    _turn_clear_interrupted("codex", tid)
+    return {"dispatched": bool(turn_id), "turn": turn_id}
+
+
+def _codex_resume_native_only(agent, sid):
+    if agent != "codex" or _turn_q().list_items(agent, sid):
+        return None
+    items = _codex_native_queue_items(sid, strict=True)
+    if not items:
+        return None
+    result = _codex_native_queue_action(sid, "steer", {"itemId": items[0]["id"]})
+    _turn_clear_interrupted(agent, sid)
+    _emit_queue_state(agent, sid, "queue_updated")
+    return {**result, **_queue_state_dict(agent, sid)}
 
 
 def _codex_native_queue_summary_map():
@@ -8054,7 +8185,7 @@ def _codex_drive_turn(tid, state):
             threading.Thread(target=_codex_respawn_steer, daemon=True).start()
 
 
-def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=False):
+def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=False, *, native_queue_id=None):
     open_t0 = time.monotonic()
     codex_exe = resolve_codex_exe()
     if not codex_exe:
@@ -8134,6 +8265,7 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
 
         next_id = 2
         thread_model = ""
+        resume_outcome_unknown = False
         if create_new:
             ts_params = {
                 "cwd": cwd or HOME,
@@ -8158,16 +8290,23 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
                 raise RuntimeError("Codex thread/start 未返回线程 ID")
         else:
             real_tid = tid
-            r_res = _call(next_id, "thread/resume", {
-                "threadId": real_tid,
-                "excludeTurns": True,
-                "approvalPolicy": "never",
-                "sandbox": "danger-full-access",
-            }, timeout=25)
+            try:
+                r_res = _call(next_id, "thread/resume", {
+                    "threadId": real_tid,
+                    "excludeTurns": True,
+                    "approvalPolicy": "never",
+                    "sandbox": "danger-full-access",
+                }, timeout=25)
+            except (RuntimeError, OSError):
+                if not native_queue_id:
+                    raise
+                # Resume can itself begin the native queue, even if its reply is lost.
+                r_res = {}
+                resume_outcome_unknown = True
             next_id += 1
             if "error" in r_res:
                 emsg_first = json.dumps(r_res["error"], ensure_ascii=False)
-                if not any(k in emsg_first for k in ("already has an active writer", "thread-writer-locks", "Access is denied")):
+                if not native_queue_id and not any(k in emsg_first for k in ("already has an active writer", "thread-writer-locks", "Access is denied")):
                     r_res = _call(next_id, "thread/resume", {"threadId": real_tid, "excludeTurns": True}, timeout=25)
                     next_id += 1
             if "error" in r_res:
@@ -8178,38 +8317,59 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
             th_res = (r_res.get("result") or {}).get("thread") or {}
             thread_model = str(th_res.get("model") or (r_res.get("result") or {}).get("model") or "")
 
-        turn_params = {
-            "threadId": real_tid,
-            "input": input_blocks,
-            "approvalPolicy": "never",
-            "sandboxPolicy": {"type": "dangerFullAccess"},
-        }
-        if cwd:
-            turn_params["cwd"] = cwd
-        if prefs.get("model"):
-            turn_params["model"] = prefs["model"]
-        if prefs.get("effort"):
-            turn_params["effort"] = prefs["effort"]
-        _codex_apply_mode_to_turn_params(turn_params, prefs, fallback_model=thread_model)
+        start_outcome_unknown = False
+        if native_queue_id:
+            r_turn = {}
+            if not resume_outcome_unknown:
+                try:
+                    r_turn = _call(next_id, "thread/queue/start", {
+                        "threadId": real_tid, "queuedSubmissionId": native_queue_id,
+                    }, timeout=15)
+                except (RuntimeError, OSError):
+                    # Keep reading the original connection for any accepted turn.
+                    start_outcome_unknown = True
+            if "error" in r_turn:
+                if not any(row["nativeId"] == native_queue_id for row in _codex_native_queue_items(real_tid, strict=True)):
+                    # Resume or another owner may already have taken the item.
+                    r_turn = {}
+                    start_outcome_unknown = True
+                else:
+                    raise _NativeQueueActionError("当前无法启动这条消息，已保留排队记录", "QUEUE_ACTION_UNAVAILABLE")
+            turn_id = ((r_turn.get("result") or {}).get("turn") or {}).get("id") or ""
+            start_outcome_unknown = start_outcome_unknown or not turn_id
+        else:
+            turn_params = {
+                "threadId": real_tid,
+                "input": input_blocks,
+                "approvalPolicy": "never",
+                "sandboxPolicy": {"type": "dangerFullAccess"},
+            }
+            if cwd:
+                turn_params["cwd"] = cwd
+            if prefs.get("model"):
+                turn_params["model"] = prefs["model"]
+            if prefs.get("effort"):
+                turn_params["effort"] = prefs["effort"]
+            _codex_apply_mode_to_turn_params(turn_params, prefs, fallback_model=thread_model)
 
-        r_turn = _call(next_id, "turn/start", turn_params, timeout=15)
-        if "error" in r_turn and "collaborationMode" in turn_params:
-            # Older Codex CLI binary might reject experimental collaborationMode; fallback with explicit prefix
-            turn_params.pop("collaborationMode", None)
-            if prefs.get("mode") == "plan" and turn_params.get("input"):
-                b0 = dict(turn_params["input"][0])
-                if b0.get("type") == "text":
-                    b0["text"] = "[PLAN MODE] 请仅探索代码并制定详细实施计划（使用 update_steps / plan 梳理步骤）等待用户确认后再修改文件。\n\n" + b0.get("text", "")
-                    turn_params["input"] = [b0] + list(turn_params["input"][1:])
-            next_id += 1
             r_turn = _call(next_id, "turn/start", turn_params, timeout=15)
-        if "error" in r_turn:
-            emsg = json.dumps(r_turn["error"], ensure_ascii=False)
-            if any(k in emsg for k in ("already has an active writer", "thread-writer-locks", "Access is denied")):
-                raise _CodexDesktopLocked(emsg)
-            raise RuntimeError(f"turn/start 失败: {emsg[:300]}")
-        turn_res = r_turn.get("result") or {}
-        turn_id = ((turn_res.get("turn") or {}).get("id")) or turn_res.get("turnId") or ""
+            if "error" in r_turn and "collaborationMode" in turn_params:
+                # Older Codex CLI binary might reject experimental collaborationMode; fallback with explicit prefix
+                turn_params.pop("collaborationMode", None)
+                if prefs.get("mode") == "plan" and turn_params.get("input"):
+                    b0 = dict(turn_params["input"][0])
+                    if b0.get("type") == "text":
+                        b0["text"] = "[PLAN MODE] 请仅探索代码并制定详细实施计划（使用 update_steps / plan 梳理步骤）等待用户确认后再修改文件。\n\n" + b0.get("text", "")
+                        turn_params["input"] = [b0] + list(turn_params["input"][1:])
+                next_id += 1
+                r_turn = _call(next_id, "turn/start", turn_params, timeout=15)
+            if "error" in r_turn:
+                emsg = json.dumps(r_turn["error"], ensure_ascii=False)
+                if any(k in emsg for k in ("already has an active writer", "thread-writer-locks", "Access is denied")):
+                    raise _CodexDesktopLocked(emsg)
+                raise RuntimeError(f"turn/start 失败: {emsg[:300]}")
+            turn_res = r_turn.get("result") or {}
+            turn_id = ((turn_res.get("turn") or {}).get("id")) or turn_res.get("turnId") or ""
 
         state = {
             "proc": proc,
@@ -8232,7 +8392,6 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
         _wal.update("codex", real_tid, text="", steps=[], plan_steps=[], force=True)
         _turn_mark_active("codex", real_tid)
         threading.Thread(target=_codex_drive_turn, args=(real_tid, state), daemon=True).start()
-        return real_tid, turn_id
     except Exception as e:
         if isinstance(e, _CodexDesktopLocked):
             diag_log(
@@ -8255,6 +8414,10 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
             )
         _codex_close_proc(proc, stdin_lock)
         raise
+    if start_outcome_unknown:
+        raise _NativeQueueActionError("Codex 发送回执尚未确认，正在同步会话状态", "QUEUE_OPERATION_UNKNOWN")
+    return real_tid, turn_id
+
 
 
 def codex_transcript(tid, limit=100, full=False):
@@ -8500,7 +8663,7 @@ def codex_transcript(tid, limit=100, full=False):
         h.close()
 
 
-def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=None, contexts=None):
+def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=None, contexts=None, *, from_queue=False):
     input_blocks, att_metas, augmented = _codex_build_input_blocks(content, attachments)
     if not input_blocks:
         raise RuntimeError("消息内容为空")
@@ -8514,10 +8677,29 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
     with _codex_cid_lock(tid):
         prior = next((r for r in _codex_submissions(tid) if r["mid"] == mid), None) if mid else None
         if prior:
+            if prior.get("cancelled"):
+                raise ValueError("该排队消息已取消")
+            queued = any(item["id"] == prior.get("queueItemId") for item in _codex_native_queue_items(tid))
             return {
-                "id": tid, "transport": "codex-queue", "queued": True,
+                "id": tid, "transport": "codex-queue", "queued": queued,
                 "submission": _codex_public_submission(prior),
+                **_queue_state_dict("codex", tid),
             }
+        if not from_queue:
+            pending = _turn_q().list_items("codex", tid)
+            prior_pending = next((item for item in pending if mid and item.get("mid") == mid), None)
+            if prior_pending:
+                return {"id": tid, "transport": transport, "queued": True,
+                        "queueItem": prior_pending, **_queue_state_dict("codex", tid)}
+            if pending and not steer and not _codex_is_running(tid):
+                queued_item, _ = _turn_q().enqueue(
+                    "codex", tid, text=raw_content, raw_text=raw_text, contexts=contexts,
+                    attachments=attachments, att_metas=att_metas, mid=mid, prefs=_codex_prefs_get(tid),
+                )
+                _ensure_external_queue_watcher("codex", tid)
+                messages = _emit_queue_state("codex", tid, "queue_updated")
+                return {"id": tid, "transport": transport, "queued": True, "queueItem": queued_item,
+                        "queuedMessages": messages, "queuePaused": _turn_q().is_paused("codex", tid)}
         draft = _draft_get("codex", tid)
         if draft:
             cwd = draft["cwd"] if os.path.isdir(draft.get("cwd", "")) else HOME
@@ -8634,7 +8816,6 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
                 if emit_ev == "steered":
                     diag_log("INFO", "turn", "turn.steer", agent="codex", sid=tid)
             if existing is None:
-                _turn_clear_interrupted("codex", tid)
                 cwd = prefs.get("cwd") or ""
                 if not cwd:
                     try:
@@ -8649,48 +8830,23 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
                         pass
                 try:
                     real_tid, turn_id = _codex_start_app_server_turn(tid, cwd or HOME, input_blocks, prefs=prefs, create_new=False)
+                    _turn_clear_interrupted("codex", tid)
                     _COLLECT_CACHE["ts"] = 0
                     diag_log("INFO", "turn", "turn.start", agent="codex", sid=real_tid, mode=prefs.get("mode", ""), new=False, atts=len(att_metas))
                     res = {"id": real_tid, "turn": turn_id, "transport": transport, "accepted": True}
                 except _CodexDesktopLocked:
-                    codex_exe = resolve_codex_exe()
-                    if not codex_exe:
-                        raise RuntimeError("未找到 codex.exe")
-                    submitted_ms = int(time.time() * 1000)
-                    cmd = [codex_exe, "queue", "--resume", "--thread", tid, "--message", augmented]
-                    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=40)
-                    out = (r.stdout or "").strip()
-                    err = (r.stderr or "").strip()
-                    err_low = err.lower()
-                    if r.returncode != 0 and "--resume" in err and ("unexpected" in err_low or "unrecognized" in err_low):
-                        cmd = [codex_exe, "queue", "--thread", tid, "--message", augmented]
-                        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=40)
-                        out = (r.stdout or "").strip()
-                        err = (r.stderr or "").strip()
-                    if r.returncode != 0:
-                        tail = "\n".join(x for x in err.splitlines() if "stale arg0" not in x)
-                        raise RuntimeError((tail or out or "queue 失败")[:400])
-                    _COLLECT_CACHE["ts"] = 0
-                    import attachments as att_mod
-                    sent_text, _ = att_mod.strip_prompt_attachment_scaffolding(augmented, att_metas)
-                    fingerprint = _codex_submission_fingerprint(sent_text, att_metas)
-                    native_q = _codex_native_queue_items(tid)
-                    q_item = next((it for it in native_q if it["createdAt"] >= submitted_ms
-                                   and _codex_submission_fingerprint(it["rawText"], it["attMetas"]) == fingerprint), None)
-                    submission = _codex_record_submission(
-                        tid, mid, str(raw_text or sent_text).strip(),
-                        att_metas, fingerprint, submitted_ms, (q_item or {}).get("id", ""),
+                    if from_queue:
+                        raise
+                    queued_item, _ = _turn_q().enqueue(
+                        "codex", tid, text=raw_content, raw_text=raw_text, contexts=contexts,
+                        attachments=attachments, att_metas=att_metas, mid=mid, prefs=prefs,
                     )
-                    diag_log("INFO", "turn", "codex.queued_native", sid=tid, native_count=len(native_q), atts=len(att_metas))
-                    res = {
-                        "id": tid,
-                        "transport": "codex-queue",
-                        "queued": True,
-                        "queueItem": q_item,
-                        "submission": submission,
-                        "stdout": out[-400:],
-                        "stderr": err[-200:],
-                    }
+                    record_atts_now = False
+                    _ensure_external_queue_watcher("codex", tid)
+                    diag_log("INFO", "turn", "codex.queued_bridge", sid=tid, atts=len(att_metas))
+                    _emit_queue_state("codex", tid, "queue_updated")
+                    res = {"id": tid, "transport": transport, "queued": True,
+                           "queueItem": queued_item, **_queue_state_dict("codex", tid)}
 
     if att_metas and record_atts_now:
         try:
@@ -12499,7 +12655,8 @@ class Handler(BaseHTTPRequestHandler):
                     audit("api_post_error", path=u.path, agent=rec_ag, id=rec_sid, action=rec_act, error=str(r.get("error") or "")[:240])
                 self._json(r)
             except Exception as e:
-                self._queue_err_json(e, agent=rec_ag, sid=rec_sid, path=u.path, action=rec_act)
+                self._queue_err_json(e, agent=rec_ag, sid=rec_sid, path=u.path, action=rec_act,
+                                     code_str=getattr(e, "code", "") if isinstance(e, _NativeQueueActionError) else "")
             return
 
         if u.path == "/api/client/launch":
@@ -12684,10 +12841,16 @@ class Handler(BaseHTTPRequestHandler):
                         )
                         return
                     if chk_iid.startswith("cxq_"):
-                        self._queue_err_json(
-                            ValueError("该消息由 Codex 桌面端队列托管，无法在桥接端修改或取消"),
-                            agent=ag, sid=sid, action=action, code_str="CODEX_NATIVE_QUEUE_READONLY", already_gone=False,
-                        )
+                        if ag != "codex":
+                            raise ValueError("队列条目与会话不匹配")
+                        try:
+                            result = _codex_native_queue_action(sid, action, data)
+                        except _NativeQueueActionError as exc:
+                            self._queue_err_json(exc, agent=ag, sid=sid, action=action,
+                                                 code_str=exc.code, already_gone=exc.code == "QUEUE_ITEM_GONE")
+                            return
+                        _emit_queue_state(ag, sid, "queue_updated")
+                        self._json({"ok": True, **result, **_queue_state_dict(ag, sid)})
                         return
                 if action == "reorder":
                     raw_order = data.get("order") if isinstance(data.get("order"), list) else []
@@ -12720,6 +12883,10 @@ class Handler(BaseHTTPRequestHandler):
                     _emit_queue_state(ag, sid, "queue_updated")
                     self._json({"ok": True, **_queue_state_dict(ag, sid)})
                 elif action == "resume":
+                    native_resume = _codex_resume_native_only(ag, sid)
+                    if native_resume is not None:
+                        self._json({"ok": True, **native_resume})
+                        return
                     _turn_clear_interrupted(ag, sid)
                     _turn_q().set_paused(ag, sid, False)
                     if _is_agent_busy(ag, sid):
@@ -12876,7 +13043,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._queue_err_json(ValueError(f"未知队列操作: {action}"), agent=ag, sid=sid, action=action)
             except Exception as e:
-                self._queue_err_json(e, agent=ag, sid=sid, action=action)
+                self._queue_err_json(e, agent=ag, sid=sid, action=action,
+                                     code_str=e.code if isinstance(e, _NativeQueueActionError) else "")
             return
         # ---- Codex POST ----
         if u.path == "/api/codex/create":
