@@ -5987,7 +5987,7 @@ def codex_collect(visible_only=True, archived_only=False):
 
 
 def _codex_writer_locked_tids():
-    """读取 Codex Desktop/CLI 持有的 thread writer 锁集合（仅只读列目录）。"""
+    """List thread writer lock candidates without probing each lock."""
     out = set()
     if not CODEX_WRITER_LOCKS_DIR or not os.path.isdir(CODEX_WRITER_LOCKS_DIR):
         return out
@@ -5998,6 +5998,52 @@ def _codex_writer_locked_tids():
     except OSError:
         pass
     return out
+
+
+def _codex_writer_lock_held(tid):
+    """Distinguish a live writer from a lock file left behind after exit."""
+    path = os.path.join(CODEX_WRITER_LOCKS_DIR, tid + ".lock")
+    try:
+        if os.name == "nt":
+            class Overlapped(ctypes.Structure):
+                _fields_ = (
+                    ("internal", ctypes.c_size_t), ("internal_high", ctypes.c_size_t),
+                    ("offset", wt.DWORD), ("offset_high", wt.DWORD), ("event", wt.HANDLE),
+                )
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            create_file = kernel.CreateFileW
+            create_file.argtypes = (wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE)
+            create_file.restype = wt.HANDLE
+            lock_file = kernel.LockFileEx
+            lock_file.argtypes = (wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.POINTER(Overlapped))
+            unlock_file = kernel.UnlockFileEx
+            unlock_file.argtypes = (wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.POINTER(Overlapped))
+            close_handle = kernel.CloseHandle
+            close_handle.argtypes = (wt.HANDLE,)
+            # GENERIC_READ, share read/write/delete, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL.
+            handle = create_file(path, 0x80000000, 7, None, 3, 0x80, None)
+            if handle == ctypes.c_void_p(-1).value:
+                return ctypes.get_last_error() in (32, 33)  # sharing or lock violation
+            overlap = Overlapped()
+            try:
+                # Probe an overlapping byte with a shared, nonblocking lock.
+                if not lock_file(handle, 1, 0, 1, 0, ctypes.byref(overlap)):
+                    return ctypes.get_last_error() == 33
+                unlock_file(handle, 0, 1, 0, ctypes.byref(overlap))
+            finally:
+                close_handle(handle)
+        else:
+            import fcntl
+
+            with open(path, "rb") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+    except OSError:
+        pass
+    return False
 
 
 def _codex_parse_native_queue_payload(payload_json):
@@ -6112,108 +6158,112 @@ def _codex_native_queue_summary_map():
                 pass
 
 
-def _codex_rollout_tail_status(rp, max_age_s=ACTIVE_EXEC_WINDOW_S, updated_at_ms=0):
-    """通过 Codex rollout JSONL 尾部事件与实测时间戳判断外部 Codex CLI/App 是否正在主动执行回合。
-
-    Windows NTFS 下 Codex Desktop 长期持有 rollout 句柄写入时 `st_mtime` 会冻结在打开时刻，
-    因此必须结合 JSONL 尾部记录 `timestamp` 与 SQLite `updated_at_ms` 计算真实活跃时间。
-    返回 `(is_running: bool, effective_last_ts_ms: int)`。
-    """
+def _codex_rollout_tail_status(rp, updated_at_ms=0):
+    """Read the latest lifecycle marker and effective progress time from the rollout tail."""
+    eff_ms = int(updated_at_ms or 0)
     if not rp:
-        return False, 0
+        return "", "", 0, eff_ms
     try:
         st = os.stat(rp)
     except OSError:
-        return False, 0
-    if st.st_size <= 0:
-        return False, int(updated_at_ms or 0)
-    mtime_ms = int(st.st_mtime * 1000)
-    upd_ms = int(updated_at_ms or 0)
-    eff_ms = max(mtime_ms, upd_ms)
+        return "", "", 0, eff_ms
+    eff_ms = max(eff_ms, int(st.st_mtime * 1000))
+    activity = None
     for win_bytes in (65536, 524288):
-        read_bytes = min(int(st.st_size), win_bytes)
+        offset = max(0, st.st_size - win_bytes)
         try:
             with open(rp, "rb") as f:
-                if st.st_size > read_bytes:
-                    f.seek(st.st_size - read_bytes)
-                chunk = f.read().decode("utf-8", errors="replace")
+                if offset:
+                    f.seek(offset - 1)
+                    if f.read(1) != b"\n":
+                        f.readline(win_bytes)
+                remaining = st.st_size - f.tell()
+                lines = f.read(remaining).splitlines() if remaining > 0 else ()
         except OSError:
-            return False, eff_ms
-        lines = chunk.splitlines()
-        if st.st_size > read_bytes and len(lines) > 1:
-            lines = lines[1:]
-        parsed = []
-        tail_ts_ms = 0
+            return "", "", 0, eff_ms
         for raw in reversed(lines):
-            raw_s = raw.strip()
-            if not raw_s:
-                continue
             try:
-                o = json.loads(raw_s)
-            except Exception:
+                o = json.loads(raw)
+            except ValueError:
                 continue
             if not isinstance(o, dict):
                 continue
-            if not tail_ts_ms:
-                ts_v = _iso_ms(o.get("timestamp"))
-                if ts_v > 0:
-                    tail_ts_ms = ts_v
-            parsed.append(o)
-        eff_ms = max(eff_ms, tail_ts_ms)
-        if eff_ms <= 0:
-            if st.st_size > read_bytes:
-                continue
-            return False, 0
-        age_s = (time.time() * 1000.0 - eff_ms) / 1000.0
-        if age_s < -60 or age_s > max_age_s:
-            return False, eff_ms
-        for o in parsed:
-            typ = str(o.get("type") or "")
+            ts_ms = _iso_ms(o.get("timestamp"))
+            eff_ms = max(eff_ms, ts_ms)
+            typ = o.get("type")
             p = o.get("payload") if isinstance(o.get("payload"), dict) else {}
-            ptyp = str(p.get("type") or "")
-            prole = str(p.get("role") or "")
-            if typ == "event_msg" and ptyp in ("task_complete", "turn_aborted", "shutdown", "error"):
-                return False, eff_ms
-            if typ == "event_msg" and ptyp in ("task_started", "item_started", "exec_command_begin", "agent_reasoning", "agent_message"):
-                return True, eff_ms
-            if typ == "response_item" and (
+            ptyp = p.get("type")
+            turn_id = p.get("turn_id") or ""
+            if typ == "event_msg" and ptyp in ("task_complete", "turn_aborted", "shutdown"):
+                return "idle", turn_id, ts_ms, eff_ms
+            if typ == "event_msg" and ptyp == "task_started":
+                return "running", turn_id, ts_ms, eff_ms
+            if typ == "event_msg" and ptyp in ("item_started", "item_completed", "exec_command_begin", "agent_reasoning", "agent_message"):
+                activity = activity or (turn_id, ts_ms)
+            elif typ == "response_item" and (
                 ptyp in ("reasoning", "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output", "agent_message")
-                or (ptyp == "message" and prole in ("user", "assistant"))
+                or (ptyp == "message" and p.get("role") in ("user", "assistant"))
             ):
-                return True, eff_ms
-        if st.st_size <= read_bytes:
-            return False, eff_ms
-    return False, eff_ms
+                activity = activity or (turn_id, ts_ms)
+        if not offset:
+            break
+    if activity:
+        return "activity", *activity, eff_ms
+    return "", "", 0, eff_ms
 
 
-def _codex_rollout_tail_running(rp, max_age_s=ACTIVE_EXEC_WINDOW_S, updated_at_ms=0):
-    """通过 Codex rollout JSONL 尾部事件判断外部 Codex CLI/App 是否正在主动执行回合。"""
-    return bool(_codex_rollout_tail_status(rp, max_age_s=max_age_s, updated_at_ms=updated_at_ms)[0])
+def _codex_latest_native_turn(h_conn, tid):
+    return h_conn.execute(
+        "select turn_id, status, started_at, completed_at from thread_turns "
+        "where thread_id=? order by rollout_ordinal desc limit 1", (tid,),
+    ).fetchone()
+
+
+def _codex_desktop_turn_status(tid, rp, updated_at_ms, native_turn, may_have_writer=True):
+    marker, marker_id, marker_ms, progress_ms = _codex_rollout_tail_status(rp, updated_at_ms)
+    native_id, status, started_at, completed_at = tuple(native_turn) if native_turn else ("", "", 0, 0)
+    started_ms = int(started_at or 0) * 1000
+    completed_ms = int(completed_at or 0) * 1000
+    in_progress = status == "inProgress"
+    if marker == "idle" and (not in_progress or marker_id == native_id or (not marker_id and marker_ms >= started_ms)):
+        return False, progress_ms
+    if status in ("completed", "interrupted", "failed", "cancelled", "aborted"):
+        newer_turn = marker == "running" and marker_id != native_id and marker_ms >= (completed_ms or started_ms)
+        if not newer_turn:
+            return False, progress_ms
+    now_ms = int(time.time() * 1000)
+    recent = -60000 <= now_ms - progress_ms <= ACTIVE_EXEC_WINDOW_S * 1000
+    if marker in ("running", "activity") and recent:
+        return True, progress_ms
+    if in_progress:
+        recent_start = -60000 <= now_ms - started_ms <= ACTIVE_EXEC_WINDOW_S * 1000
+        return recent_start or (may_have_writer and _codex_writer_lock_held(tid)), progress_ms
+    return False, progress_ms
+
+
+def _codex_desktop_run_state(tid):
+    """Return None on read failures so a stream can reconnect without claiming completion."""
+    if not os.path.exists(CODEX_STATE):
+        return False
+    try:
+        s, h = codex_conn()
+        try:
+            r = s.execute("select rollout_path, updated_at_ms, updated_at from threads where id=?", (tid,)).fetchone()
+            if not r:
+                return False
+            rp = _norm_path(r["rollout_path"])
+            upd = int(r["updated_at_ms"] or (r["updated_at"] or 0) * 1000)
+            native_turn = _codex_latest_native_turn(h, tid)
+            return _codex_desktop_turn_status(tid, rp, upd, native_turn)[0]
+        finally:
+            s.close()
+            h.close()
+    except (OSError, RuntimeError, sqlite3.Error):
+        return None
 
 
 def _codex_is_externally_running(tid):
-    """判断 Codex 会话是否正在桌面端或外部 CLI 运行中。"""
-    if _codex_is_running(tid):
-        return False
-    if not os.path.exists(CODEX_STATE):
-        return False
-    s, h = codex_conn()
-    try:
-        r = s.execute("select rollout_path, updated_at_ms, updated_at from threads where id=?", (tid,)).fetchone()
-        if not r:
-            return False
-        rp = _norm_path(r["rollout_path"])
-        upd = int(r["updated_at_ms"] or (r["updated_at"] or 0) * 1000)
-        if rp and _codex_rollout_tail_running(rp, max_age_s=ACTIVE_EXEC_WINDOW_S, updated_at_ms=upd):
-            return True
-        trow = h.execute("select status from thread_turns where thread_id=? order by rollout_ordinal desc limit 1", (tid,)).fetchone()
-        st = trow["status"] if trow else ""
-        return bool((not rp or not os.path.exists(rp)) and st == "inProgress" and upd and (int(time.time() * 1000) - upd) <= ACTIVE_EXEC_WINDOW_S * 1000)
-    except Exception:
-        return False
-    finally:
-        s.close()
-        h.close()
+    return not _codex_is_running(tid) and _codex_desktop_run_state(tid) is True
 
 
 def _codex_single_session_meta(tid, t_row, s_conn, h_conn):
@@ -6227,16 +6277,7 @@ def _codex_single_session_meta(tid, t_row, s_conn, h_conn):
                 break
 
     upd = t_row["updated_at_ms"] or (t_row["updated_at"] or 0) * 1000
-    st = ""
-    try:
-        tr = h_conn.execute(
-            "select status from thread_turns where thread_id=? order by rollout_ordinal desc limit 1",
-            (tid,),
-        ).fetchone()
-        if tr:
-            st = tr["status"] or ""
-    except Exception:
-        pass
+    native_turn = _codex_latest_native_turn(h_conn, tid)
 
     pname = cached_project
     if not pname and t_row["project_id"]:
@@ -6273,10 +6314,7 @@ def _codex_single_session_meta(tid, t_row, s_conn, h_conn):
     ext_running = False
     roll_tail_ms = 0
     if not is_bridge_run:
-        if rp and roll_size > 0:
-            ext_running, roll_tail_ms = _codex_rollout_tail_status(rp, max_age_s=ACTIVE_EXEC_WINDOW_S, updated_at_ms=upd)
-        elif (not rp or roll_size == 0) and st == "inProgress" and upd and (int(time.time() * 1000) - upd) <= ACTIVE_EXEC_WINDOW_S * 1000:
-            ext_running = True
+        ext_running, roll_tail_ms = _codex_desktop_turn_status(tid, rp, upd, native_turn)
     lm_ts = _CodexLastMsg(h_conn).get(tid, upd)
     native_q = _codex_native_queue_items(tid)
     nq_cnt = len(native_q)
@@ -6308,9 +6346,9 @@ def _codex_single_session_meta(tid, t_row, s_conn, h_conn):
 
 
 def _codex_collect(visible_only=True, archived_only=False):
+    """List Codex sessions, using the same desktop run state as transcript and SSE."""
     cpins = codex_pins()
     cpin_rank = {x: i for i, x in enumerate(cpins)}
-    """Codex 会话列表：归档/子agent 过滤；inProgress + 近期更新 = running。"""
     s, h = codex_conn()
     try:
         # 子 agent 线程（spawn edge 的 child）不显示
@@ -6319,18 +6357,18 @@ def _codex_collect(visible_only=True, archived_only=False):
         latest = {}
         try:
             for r in h.execute(
-                "select t.thread_id, t.status from thread_turns t "
+                "select t.thread_id, t.turn_id, t.status, t.started_at, t.completed_at from thread_turns t "
                 "join (select thread_id, max(rollout_ordinal) as mx from thread_turns group by thread_id) m "
                 "on t.thread_id=m.thread_id and t.rollout_ordinal=m.mx"
             ):
-                latest[r[0]] = r[1]
+                latest[r[0]] = tuple(r)[1:]
         except Exception:
             for r in h.execute(
-                "select thread_id,status,rollout_ordinal from thread_turns "
+                "select thread_id, turn_id, status, started_at, completed_at from thread_turns "
                 "order by thread_id,rollout_ordinal desc"
             ):
                 if r["thread_id"] not in latest:
-                    latest[r["thread_id"]] = r["status"]
+                    latest[r["thread_id"]] = tuple(r)[1:]
         # 每个线程最后一条模型回复时间（未读判定用）
         last_msg = _CodexLastMsg(h)
         # Codex 的 threads.project_id 全为空，项目归属靠 cwd 反查 project_roots（最长路径优先）
@@ -6375,7 +6413,8 @@ def _codex_collect(visible_only=True, archived_only=False):
                     continue
             elif visible_only and is_arch:
                 continue
-            st = latest.get(tid, "")
+            native_turn = latest.get(tid)
+            st = native_turn[1] if native_turn else ""
             upd = t["updated_at_ms"] or (t["updated_at"] or 0) * 1000
             # Windows NTFS 下桌面端持有 rollout 句柄写入时 st_mtime 可能冻结；
             # 因此结合 thread-writer-locks、SQLite updated_at_ms、文件大小变化与 rollout 尾部真实时间戳联合判定。
@@ -6436,11 +6475,8 @@ def _codex_collect(visible_only=True, archived_only=False):
             inter_info = None
             ext_running = False
             roll_tail_ms = 0
-            if not is_bridge_run:
-                if rp and fresh and roll_size > 0:
-                    ext_running, roll_tail_ms = _codex_rollout_tail_status(rp, max_age_s=ACTIVE_EXEC_WINDOW_S, updated_at_ms=upd)
-                elif (not rp or roll_size == 0) and st == "inProgress" and upd and (now_ms - upd) <= ACTIVE_EXEC_WINDOW_S * 1000:
-                    ext_running = True
+            if not is_bridge_run and fresh:
+                ext_running, roll_tail_ms = _codex_desktop_turn_status(tid, rp, upd, native_turn, tid in locked_tids)
             prog_ts = max(int(live_meta.get("ts") or 0), roll_mtime_ms, roll_tail_ms, int(upd or 0), int(lm_ts or 0), tp_ver_ts, int(nq_ts or 0))
             prog_sig = f"codex:{roll_size}:{upd}:{int(live_meta.get('seq') or 0)}:{live_steps_n}:{tp_ver_ts}:nq{nq_cnt}:{nq_ts}"
             if is_bridge_run or ext_running:
@@ -10848,6 +10884,54 @@ class Handler(BaseHTTPRequestHandler):
             pass
         return "agy"
 
+    def _serve_codex_desktop_sse(self, sid, write_event):
+        last_snapshot = None
+        last_ping = time.monotonic()
+        last_confirmed = last_ping
+        while not _restart_state.get("restarting") and not _codex_is_running(sid):
+            now = time.monotonic()
+            running = _codex_desktop_run_state(sid)
+            if running is False:
+                write_event({"type": "done", "source": "desktop", "live": "idle"})
+                return
+            if running is True:
+                last_confirmed = now
+                try:
+                    transcript = codex_transcript(sid, limit=12, full=False)
+                except (OSError, RuntimeError, sqlite3.Error):
+                    transcript = None
+                if transcript and transcript.get("live") == "running" and transcript.get("liveSource") == "desktop":
+                    steps = transcript.get("liveSteps") or []
+                    snapshot = {
+                        "type": "snapshot",
+                        "source": "desktop",
+                        "live": "running",
+                        "text": "",
+                        "steps": steps,
+                        "stepCount": int(transcript.get("liveStepCount") or len(steps)),
+                        "stepsFromTurnStart": False,
+                        "planSteps": transcript.get("livePlanSteps") or [],
+                        "pendingInteractions": transcript.get("pendingInteractions") or [],
+                        "lastProgressTs": int(transcript.get("lastProgressTs") or 0),
+                        "msgCount": len(transcript.get("allMessages") or ()),
+                        "lastMsgTs": int(transcript.get("lastMsgTs") or 0),
+                        **_queue_state_dict("codex", sid),
+                    }
+                    if snapshot != last_snapshot:
+                        write_event(snapshot)
+                        last_snapshot = snapshot
+                        last_ping = now
+            elif now - last_confirmed >= ACTIVE_EXEC_WINDOW_S:
+                return
+            if now - last_ping >= 12.0:
+                if running is True:
+                    write_event({"type": "heartbeat", "source": "desktop", "live": "running", "ts": int(time.time() * 1000)})
+                else:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                last_ping = now
+            time.sleep(1.0)
+
     def _serve_sse_local(self, sid, agent="", last_event_id=None):
         agent = self._detect_stream_agent(sid, agent)
         self.send_response(200)
@@ -10875,6 +10959,15 @@ class Handler(BaseHTTPRequestHandler):
                 line = (prefix + f"data: {json.dumps(ev, ensure_ascii=False)}\n\n").encode("utf-8")
                 self.wfile.write(line)
                 self.wfile.flush()
+
+            if agent == "codex" and not is_running_fn(sid):
+                # A desktop turn supersedes replay from the previous Bridge-owned turn.
+                desktop_running = _codex_desktop_run_state(sid)
+                if desktop_running is True:
+                    self._serve_codex_desktop_sse(sid, _write_ev)
+                    return
+                if desktop_running is None:
+                    return
 
             can_resume, missed, latest_eid = _sse_buf().replay_since(buf_key, last_event_id)
             if can_resume:
@@ -10932,47 +11025,6 @@ class Handler(BaseHTTPRequestHandler):
                         last_ping = now
                     time.sleep(0.8)
                 return
-            elif agent == "codex" and (not is_running_fn(sid)) and _codex_is_externally_running(sid):
-                last_payload_sig = None
-                last_ping = time.monotonic()
-                deadline = time.monotonic() + float(ACTIVE_EXEC_WINDOW_S)
-                while time.monotonic() < deadline:
-                    if _restart_state.get("restarting") or is_running_fn(sid):
-                        break
-                    try:
-                        d_cx = codex_transcript(sid, limit=12, full=False)
-                        all_cx = d_cx.get("allMessages") or ()
-                        ev_snap = {
-                            "type": "snapshot",
-                            "source": "desktop",
-                            "text": "",
-                            "steps": d_cx.get("liveSteps") or [],
-                            "stepCount": int(d_cx.get("liveStepCount") or len(d_cx.get("liveSteps") or ())),
-                            "stepsFromTurnStart": False,
-                            "planSteps": d_cx.get("livePlanSteps") or [],
-                            "pendingInteractions": d_cx.get("pendingInteractions") or [],
-                            "lastProgressTs": int(d_cx.get("lastProgressTs") or 0),
-                            "msgCount": len(all_cx),
-                            "lastMsgTs": int(d_cx.get("lastMsgTs") or 0),
-                            **_queue_state_dict(agent, sid),
-                        }
-                        psig = json.dumps(ev_snap, ensure_ascii=False, sort_keys=True)
-                        if psig != last_payload_sig:
-                            last_payload_sig = psig
-                            deadline = time.monotonic() + float(ACTIVE_EXEC_WINDOW_S)
-                            _write_ev(ev_snap)
-                    except Exception:
-                        pass
-                    if not _codex_is_externally_running(sid):
-                        _write_ev({"type": "done", "source": "desktop"})
-                        return
-                    now = time.monotonic()
-                    if now - last_ping >= 12.0:
-                        self.wfile.write(b": ping\n\n")
-                        self.wfile.flush()
-                        last_ping = now
-                    time.sleep(1.0)
-                return
             elif is_running_fn(sid) or snap or _ix_mgr().list_pending(session_id=sid, agent=agent) or _turn_q().list_items(agent, sid):
                 snap_turn_ts = int((snap or {}).get("turnTs") or 0)
                 snap_plan = list((snap or {}).get("planSteps") or [])
@@ -11029,6 +11081,13 @@ class Handler(BaseHTTPRequestHandler):
                     if _restart_state.get("restarting"):
                         break
                     if not is_running_fn(sid):
+                        if agent == "codex":
+                            desktop_running = _codex_desktop_run_state(sid)
+                            if desktop_running is True:
+                                self._serve_codex_desktop_sse(sid, _write_ev)
+                                return
+                            if desktop_running is None:
+                                return
                         saw_terminal = False
                         while True:
                             try:

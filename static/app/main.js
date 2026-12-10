@@ -3454,6 +3454,7 @@
       const afterIdx = (canDelta && maxIdx > 2) ? (maxIdx - 2) : -1;
       const extra = afterIdx >= 0 ? `&after_idx=${afterIdx}` : '';
 
+      let startedAt = performance.now();
       const j = await api(buildTranscriptUrl(tab, sid, reqLimit, extra), {
         nodeId: node,
         signal: abortCtl.signal,
@@ -3464,6 +3465,7 @@
       let finalResp = j;
       let merged = j.messages || [];
       if (afterIdx >= 0 && j.delta && j.totalCount != null && Number(j.totalCount) < maxIdx) {
+        startedAt = performance.now();
         finalResp = await api(buildTranscriptUrl(tab, sid, reqLimit, ''), {
           nodeId: node,
           signal: abortCtl.signal,
@@ -3497,7 +3499,7 @@
         model: finalResp.model || (cached && cached.model) || '',
         mode: finalResp.mode || (cached && cached.mode) || 'default',
         live: resolvedLive,
-        liveSource: finalResp.liveSource || (listMeta && listMeta.liveSource) || '',
+        liveSource: finalResp.liveSource ?? (listMeta && listMeta.liveSource) ?? '',
         progressSig: resolvedProgSig,
         lastProgressTs: resolvedProgTs,
         lastMsgTs: resolvedLastMsgTs,
@@ -3519,11 +3521,13 @@
         ts: Date.now(),
       };
 
-      setHotTranscript(node, tab, sid, cacheRec);
-      if (window.BridgeIDB) {
-        await BridgeIDB.saveTranscript(node, tab, sid, cacheRec);
+      if (!isOldCodexDesktopStatus(node, tab, sid, resolvedLive, startedAt)) {
+        setHotTranscript(node, tab, sid, cacheRec);
+        if (window.BridgeIDB) {
+          await BridgeIDB.saveTranscript(node, tab, sid, cacheRec);
+        }
       }
-      return { ok: true, data: cacheRec, aborted: false };
+      return { ok: true, data: cacheRec, startedAt, aborted: false };
     })().catch((e) => {
       if ((e && e.name === 'AbortError') || abortCtl.signal.aborted) return { ok: false, aborted: true };
       return { ok: false, error: e, aborted: false };
@@ -3948,7 +3952,7 @@
         msgData = cached.messages.map((m) => (m ? { ...m } : m));
         if (metaLiveHint && metaLiveHint.live !== undefined) curLive = metaLiveHint.live || '';
         else if (cached.live !== undefined) curLive = cached.live || curLive;
-        if (cached.liveSource !== undefined) curLiveSource = cached.liveSource || '';
+        curLiveSource = (metaLiveHint && metaLiveHint.liveSource) ?? cached.liveSource ?? '';
         if (cached.subagents) curSubagents = cached.subagents;
         if (cached.goal !== undefined) curGoal = cached.goal;
         if (cached.interruptedInfo !== undefined) curInterruptedInfo = cached.interruptedInfo;
@@ -3984,7 +3988,7 @@
     }
 
     const listMeta = findRawSessionMeta(nodeSnap, tabSnap, id);
-    if (!silent && !opt.forceRefresh && fetchLimit <= 12 && cached && cached.messages && cached.messages.length && !isSessionRunningState(listMeta && listMeta.live)) {
+    if (!silent && !opt.forceRefresh && tabSnap !== 'codex' && fetchLimit <= 12 && cached && cached.messages && cached.messages.length && !isSessionRunningState(listMeta && listMeta.live)) {
       const sigMatch = Boolean(listMeta && listMeta.progressSig && cached.progressSig && listMeta.progressSig === cached.progressSig);
       const stampMatch = Boolean(listMeta && cached.syncStamp && cached.syncStamp === sessionSyncStamp(listMeta));
       if ((sigMatch || stampMatch) && (Date.now() - Number(cached.ts || 0)) < 8000) {
@@ -4032,7 +4036,9 @@
         }
         return;
       }
-      applyTranscriptUiState(id, res.data, { silent, qVerSnap });
+      if (!isOldCodexDesktopStatus(nodeSnap, tabSnap, id, res.data.live, res.startedAt)) {
+        applyTranscriptUiState(id, res.data, { silent, qVerSnap });
+      }
     } catch (e) {
       if ((e && e.name === 'AbortError') || epochSnap !== nodeEpoch || id !== cur || tabSnap !== curTab || nodeSnap !== curNode) return;
       if (!silent && !msgData.length) {
@@ -4063,6 +4069,7 @@
   let sseRenderedPlanSteps = false;
   let sseRenderedSteps = false;
   let sseThoughtClosed = false;
+  let sseDesktopRunningAt = 0;
   const sseRenderedIids = new Set();
   const sseRenderedPlanFps = new Set();
   let sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: '', bgSummary: '', desktopMsgSig: '' };
@@ -4088,6 +4095,7 @@
     sseCid = '';
     sseHasReceivedEvent = false;
     sseHandOffPending = false;
+    sseDesktopRunningAt = 0;
     sseStreamRenderedLen = 0;
     sseStreamLastMdTs = 0;
     sseRenderedPlanSteps = false;
@@ -4313,6 +4321,53 @@
     if (wasNear) scrollToBottom(false);
   }
 
+  function isOldCodexDesktopStatus(node, tab, id, live, startedAt) {
+    return tab === 'codex' && node === curNode && tab === curTab && id === cur && id === sseCid &&
+      curLiveSource === 'desktop' && isSessionRunningState(curLive) &&
+      !isSessionRunningState(live) && startedAt < sseDesktopRunningAt;
+  }
+
+  function confirmCodexDesktopRunning() {
+    const changed = curLive !== 'running' || curLiveSource !== 'desktop';
+    sseDesktopRunningAt = performance.now();
+    curLastActivityTs = Date.now();
+    if (changed) {
+      curLive = 'running';
+      curLiveSource = 'desktop';
+      curInterruptedInfo = null;
+      window.curInterruptedReason = '';
+      updateStopAndLiveUI();
+      renderGroups();
+    }
+  }
+
+  function isCodexNativeQueueReply(reply) {
+    return reply.transport === 'codex-queue' || reply.result?.transport === 'codex-queue';
+  }
+
+  function applyCodexNativeQueueStatus(reply, id, startedAt) {
+    const live = reply.live || curLive;
+    if (!isOldCodexDesktopStatus(curNode, curTab, id, live, startedAt)) {
+      curLive = live;
+      curLiveSource = reply.liveSource ?? (isSessionRunningState(curLive) ? 'desktop' : '');
+      if (isSessionRunningState(curLive)) {
+        curLastActivityTs = Date.now();
+        resetSseBackoff();
+        syncSseStream();
+      }
+      updateStopAndLiveUI();
+    }
+    const node = curNode;
+    const tab = curTab;
+    for (const delay of [1200, 3000, 6000]) {
+      setTimeout(() => {
+        if (cur !== id || curNode !== node || curTab !== tab) return;
+        loadConv(id, { silent: true });
+        if (delay !== 1200) loadList({ silent: true, force: true });
+      }, delay);
+    }
+  }
+
   function syncSseStream() {
     if (sseHandOffPending) return;
     if (webMode || !cur || !apiBase().stream || curLive !== 'running') { closeSse({ silent: true }); return; }
@@ -4323,10 +4378,13 @@
     closeSse({ silent: true, preserveDom: sameCidResume, keepRetryTimer: true });
     sseCid = cur;
     const targetId = cur;
+    const targetTab = curTab;
+    const targetNode = curNode;
+    const isCurrentChat = () => targetId === cur && targetTab === curTab && targetNode === curNode && !webMode;
     const es = new EventSource(nodePath(apiBase().stream(targetId, sseLastEid)));
     sseSource = es;
     es.onmessage = (ev) => {
-      if (targetId !== cur) { closeSse(); return; }
+      if (sseSource !== es || !isCurrentChat()) return;
       sseFails = 0;
       sseRetryAfterTs = 0;
       try {
@@ -4336,6 +4394,7 @@
         if (d.type === 'snapshot') {
           sseHasReceivedEvent = true;
           sseState.source = d.source || sseState.source || '';
+          if (targetTab === 'codex' && d.source === 'desktop' && d.live === 'running') confirmCodexDesktopRunning();
           if (d.source) curLiveSource = d.source;
           const hadText = Boolean(sseState.text);
           sseState.text = d.text || '';
@@ -4509,6 +4568,7 @@
           const hadBg = sseState.bgSummary;
           const nextBg = String(d.summary || '').trim();
           const wasShimmer = isLiveExecutionActive();
+          if (targetTab === 'codex' && d.source === 'desktop' && d.live === 'running') confirmCodexDesktopRunning();
           curLastActivityTs = Math.max(curLastActivityTs || 0, Number(d.ts || 0), Date.now());
           sseState.bgSummary = nextBg;
           if (nextBg !== hadBg || !wasShimmer) renderSseStream();
@@ -4521,12 +4581,23 @@
           sseHasReceivedEvent = true;
           sseState.interactions = sseState.interactions.filter((x) => x.interactionId !== d.interactionId);
           renderSseStream();
+        } else if (targetTab === 'codex' && d.type === 'idle') {
+          // An idle stream can mean reconnect replay has no events for the current owner.
+          sseLastEid = 0;
+          sseRetryAfterTs = Date.now() + 1200;
+          closeSse({ silent: true, preserveDom: sseHasReceivedEvent });
+          sseReconnectTimer = setTimeout(() => {
+            sseReconnectTimer = null;
+            if (isCurrentChat()) syncSseStream();
+          }, 1200);
+          loadConv(targetId, { silent: true, forceRefresh: true });
         } else if (d.type === 'done' || d.type === 'error' || d.type === 'idle') {
           sseState.bgSummary = '';
           liveStepsOpenByKey.delete(`${curNode}|${curTab}|${targetId}`);
           if (sseSource) { try { sseSource.close(); } catch (e) {} sseSource = null; }
           if (sseStreamRafId) { cancelAnimationFrame(sseStreamRafId); sseStreamRafId = 0; }
           sseLastEid = 0;
+          sseDesktopRunningAt = 0;
           const snapPlan = (sseState.planSteps && sseState.planSteps.length) ? sseState.planSteps.slice() : curLivePlanSteps.slice();
           if (snapPlan.length) {
             lastTurnCompletedPlan = { cid: targetId, steps: snapPlan, explanation: sseState.planExplanation || '', turnUserTs: getLoadedTurnUserTs(msgData, targetId), ts: Date.now() };
@@ -4537,7 +4608,7 @@
             renderSseStream({ flush: true });
             if (sseHandOffTimer) clearTimeout(sseHandOffTimer);
             sseHandOffTimer = setTimeout(() => {
-              if (sseHandOffPending && cur === targetId) {
+              if (sseHandOffPending && isCurrentChat()) {
                 closeSse();
                 loadConv(targetId, { silent: true, forceRefresh: true });
               }
@@ -4572,17 +4643,21 @@
       } catch (e) {}
     };
     es.onerror = () => {
-      if (sseSource !== es) return;
+      if (sseSource !== es || !isCurrentChat()) return;
       sseFails++;
-      const stillRunning = Boolean(cur && targetId === cur && !webMode && isSessionRunningState(curLive));
-      if (stillRunning) {
+      if (isSessionRunningState(curLive)) {
+        const useDesktopStatus = targetTab === 'codex' && curLiveSource === 'desktop';
         const delay = Math.min(12000, Math.round(1200 * Math.pow(1.8, Math.min(sseFails - 1, 4))));
         sseRetryAfterTs = Date.now() + delay;
         closeSse({ silent: true, preserveDom: true, keepRetryTimer: true });
         if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
-        sseReconnectTimer = setTimeout(() => {
+        sseReconnectTimer = setTimeout(async () => {
           sseReconnectTimer = null;
-          if (cur === targetId && !webMode && isSessionRunningState(curLive)) {
+          if (!isCurrentChat() || !isSessionRunningState(curLive)) return;
+          if (useDesktopStatus) {
+            await loadConv(targetId, { silent: true, forceRefresh: true });
+            if (isCurrentChat() && isSessionRunningState(curLive)) syncSseStream();
+          } else {
             syncSseStream();
             loadConv(targetId, { silent: true });
           }
@@ -5875,6 +5950,7 @@
         let httpStatus = 0;
         const ctl = new AbortController();
         const to = setTimeout(() => ctl.abort(), 35000);
+        const startedAt = performance.now();
         try {
           const r = await fetch(it.url, {
             method: 'POST',
@@ -5895,18 +5971,26 @@
           await BridgeIDB.saveOutbox(q);
           await syncOutboxUI();
           const nextId = (j.id && j.id !== it.cid) ? j.id : it.cid;
+          const nativeQueue = isCodexNativeQueueReply(j);
           if (nextId !== it.cid && cur === it.cid) {
             cur = nextId;
             history.replaceState(makeNavState(navDepth, '', !!(history.state && history.state.fromList)), '', buildHash(curTab, cur, curNode));
           }
-          if (p) { p.cid = nextId; p.done = true; p.queued = false; p.ts = Date.now(); }
-          if (cur === nextId) {
-            curLive = 'running';
-            clearTurnPlanTransientState(nextId);
-            updateStopAndLiveUI();
-            syncSseStream();
+          if (p && nativeQueue) pendingMsgs = pendingMsgs.filter((msg) => msg !== p);
+          else if (p) { p.cid = nextId; p.done = true; p.queued = false; p.ts = Date.now(); }
+          if (cur === nextId && (!nativeQueue || it.url === nodePath(apiBase().send))) {
+            if (nativeQueue) {
+              applyCodexNativeQueueStatus(j, nextId, startedAt);
+              const { queuedMessages, queuePaused } = j;
+              applyQueueSyncFromResponse(curNode, curTab, nextId, { queuedMessages, queuePaused });
+            } else {
+              curLive = 'running';
+              clearTurnPlanTransientState(nextId);
+              updateStopAndLiveUI();
+              syncSseStream();
+              setTimeout(() => loadConv(nextId, { silent: true }), 700);
+            }
             renderMsgs();
-            setTimeout(() => loadConv(nextId, { silent: true }), 700);
           }
           loadList({ silent: true, force: true });
         } else {
@@ -6925,7 +7009,7 @@
     }
 
     try {
-      let j = null, lastErr = null;
+      let j = null, lastErr = null, startedAt = 0;
       for (let attempt = 1; attempt <= 2; attempt++) {
         const ctl = new AbortController();
         const to = setTimeout(() => ctl.abort(), 45000);
@@ -6933,6 +7017,7 @@
           const bodyObj = { id: sendCur, content: text, rawText: rawUserText, contexts: ctxs, mid, attachments: attIds };
           if (wantSteer) bodyObj.steer = true;
           if (wantInterrupt) bodyObj.interrupt = true;
+          startedAt = performance.now();
           j = await api(apiBase().send, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(bodyObj),
@@ -7007,21 +7092,11 @@
             if (cur === nextId) renderMsgs();
           }
         }
-        const isCodexNativeQueue = Boolean((j.transport === 'codex-queue') || (j.result && j.result.transport === 'codex-queue'));
+        const isCodexNativeQueue = isCodexNativeQueueReply(j);
         toast(isCodexNativeQueue ? '已加入 Codex 桌面端队列' : (j.steered ? '已引导当前回合' : (j.queued ? '已加入队列' : (j.interrupted ? '已切换引导指令' : '已发送'))));
         if (cur === nextId) {
           if (isCodexNativeQueue) {
-            curLive = (typeof j.live === 'string' && j.live) ? j.live : curLive;
-            curLiveSource = (typeof j.liveSource === 'string' && j.liveSource) ? j.liveSource : (isSessionRunningState(curLive) ? 'desktop' : '');
-            if (isSessionRunningState(curLive)) {
-              curLastActivityTs = Date.now();
-              resetSseBackoff();
-              syncSseStream();
-            }
-            updateStopAndLiveUI();
-            setTimeout(() => { if (cur === nextId) loadConv(nextId, { silent: true }); }, 1200);
-            setTimeout(() => { if (cur === nextId) { loadConv(nextId, { silent: true }); loadList({ silent: true, force: true }); } }, 3000);
-            setTimeout(() => { if (cur === nextId) { loadConv(nextId, { silent: true }); loadList({ silent: true, force: true }); } }, 6000);
+            applyCodexNativeQueueStatus(j, nextId, startedAt);
           } else {
             curLive = 'running';
             curLiveSource = 'bridge';
