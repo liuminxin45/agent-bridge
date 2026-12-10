@@ -3038,8 +3038,9 @@
     if (!isSessionRunningState(curLive) && (curLive === 'interrupted' || curInterruptedInfo)) {
       const reason = (curInterruptedInfo && curInterruptedInfo.reason) || window.curInterruptedReason || '';
       const userStopped = Boolean(curInterruptedInfo && curInterruptedInfo.userStopped);
-      const hasQueue = Array.isArray(curQueuedMsgs) && curQueuedMsgs.length > 0;
-      const queueCount = hasQueue ? curQueuedMsgs.length : 0;
+      const mutableQueued = Array.isArray(curQueuedMsgs) ? curQueuedMsgs.filter((x) => !isNativeQueueItem(x)) : [];
+      const hasQueue = mutableQueued.length > 0;
+      const queueCount = mutableQueued.length;
       const intSig = `${curTab}|${cur}|${reason}|${userStopped ? 1 : 0}|${hasQueue ? queueCount : 0}`;
       const prevInt = prevMap.get('interrupted');
       if (prevInt && prevInt.dataset.hostSig === intSig) {
@@ -4064,7 +4065,7 @@
   let sseThoughtClosed = false;
   const sseRenderedIids = new Set();
   const sseRenderedPlanFps = new Set();
-  let sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: '', bgSummary: '' };
+  let sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: '', bgSummary: '', desktopMsgSig: '' };
 
   function resetSseBackoff() {
     sseFails = 0;
@@ -4094,7 +4095,7 @@
     sseThoughtClosed = false;
     sseRenderedIids.clear();
     sseRenderedPlanFps.clear();
-    sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: '', bgSummary: '' };
+    sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: '', bgSummary: '', desktopMsgSig: '' };
     const host = document.getElementById('sseStreamHost');
     if (host) host.innerHTML = '';
     if (!opt.silent && cur) renderInteractiveHost();
@@ -4346,7 +4347,20 @@
           sseState.stepsFromTurnStart = Boolean(d.stepsFromTurnStart !== undefined ? d.stepsFromTurnStart : (d.source !== 'desktop'));
           sseState.bgSummary = String(d.bgSummary || '').trim();
           sseThoughtClosed = false;
-          if (sseState.text || sseState.steps.length || d.source === 'bridge') curLastActivityTs = Date.now();
+          const snapProgTs = Number(d.lastProgressTs || 0);
+          if (sseState.text || sseState.steps.length || d.source === 'bridge') {
+            curLastActivityTs = Math.max(curLastActivityTs || 0, snapProgTs, Date.now());
+          } else if (d.source === 'desktop') {
+            curLastActivityTs = Math.max(curLastActivityTs || 0, snapProgTs || Date.now());
+          }
+          if (d.source === 'desktop') {
+            const nextDesktopMsgSig = `${Number(d.msgCount || 0)}:${Number(d.lastMsgTs || 0)}`;
+            const prevDesktopMsgSig = sseState.desktopMsgSig || '';
+            sseState.desktopMsgSig = nextDesktopMsgSig;
+            if (prevDesktopMsgSig && nextDesktopMsgSig !== prevDesktopMsgSig) {
+              loadConv(targetId, { silent: true });
+            }
+          }
           const snapDeduped = dedupeSseAgainstMessages();
           syncHotLiveSteps(targetId, snapDeduped.steps, snapDeduped.stepCount);
           sseState.planSteps = Array.isArray(d.planSteps) ? d.planSteps : [];
@@ -4407,7 +4421,7 @@
           if (sseStreamRafId) { cancelAnimationFrame(sseStreamRafId); sseStreamRafId = 0; }
           sseHandOffPending = false;
           if (sseHandOffTimer) { clearTimeout(sseHandOffTimer); sseHandOffTimer = null; }
-          sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: sseState.source || curLiveSource || 'bridge', bgSummary: '' };
+          sseState = { text: '', steps: [], stepCount: 0, stepsFromTurnStart: false, planSteps: [], planExplanation: '', planReview: null, attachments: [], interactions: [], source: sseState.source || curLiveSource || 'bridge', bgSummary: '', desktopMsgSig: '' };
           sseStreamRenderedLen = 0;
           sseStreamLastMdTs = 0;
           sseRenderedPlanSteps = false;
@@ -5937,6 +5951,14 @@
     openQueueModal();
   };
 
+  function isNativeQueueItem(it) {
+    return Boolean(it && (it.readonly || it.source === 'codex-native'));
+  }
+
+  function hasMutableQueuedMsgs() {
+    return Array.isArray(curQueuedMsgs) && curQueuedMsgs.some((x) => !isNativeQueueItem(x));
+  }
+
   function queueItemMetaPillsHtml(it) {
     if (!it) return '';
     const pills = [];
@@ -6065,21 +6087,31 @@
     const editingNow = isEditingQueueActive();
     const runningNow = isSessionRunningState(curLive);
     const trayBusy = isSessionQueueLocked(curNode, curTab, cur);
+    const mutableItems = curQueuedMsgs.filter((x) => !isNativeQueueItem(x));
+    const allNative = curQueuedMsgs.length > 0 && mutableItems.length === 0;
     const icoPause = UI.icon('pause', { size: 12 });
     const icoPlay = UI.icon('play', { size: 12 });
     const itemsHtml = curQueuedMsgs.map((it, idx) => {
       const qid = String(it.id || '');
+      const isNative = isNativeQueueItem(it);
       const rawItemText = (it.rawText != null && String(it.rawText) !== '') ? it.rawText : (it.text != null ? it.text : it.content);
       const displayTxt = String(rawItemText || ((it.attCount || (it.attachments && it.attachments.length)) ? '（已添加附件）' : ''));
-      const isEditing = Boolean(editingNow && String(editingQueueId) === qid);
-      const isOpt = Boolean(it._optimistic || qid.startsWith('opt_'));
-      const isBusy = Boolean(trayBusy || isOpt || busyQueueIds.has(qid));
+      const isEditing = Boolean(!isNative && editingNow && String(editingQueueId) === qid);
+      const isOpt = Boolean(!isNative && (it._optimistic || qid.startsWith('opt_')));
+      const isBusy = Boolean(!isNative && (trayBusy || isOpt || busyQueueIds.has(qid)));
       const disAttr = isBusy ? ' disabled' : '';
       const steerLabel = isOpt ? '同步中' : (runningNow ? '引导' : '立即发');
       const steerTitle = isOpt
         ? '正在同步到服务端队列，请稍候'
         : (runningNow ? '中断当前步骤并立即执行此消息' : '立即发送此排队消息');
       const bodyHtml = `<div class="qt-body"><span class="qt-text" title="${esc(displayTxt)}">${esc(displayTxt)}</span>${queueItemMetaPillsHtml(it)}</div>`;
+      if (isNative) {
+        return `<div class="qt-item is-native" data-qid="${esc(qid)}" draggable="false">` +
+          `<span class="qt-idx">#${idx + 1}</span>` +
+          bodyHtml +
+          `<span class="qt-acts"><span class="qt-state-pill" title="由 Codex 桌面端队列托管，将在桌面端会话就绪后自动执行">桌面端队列</span></span>` +
+          `</div>`;
+      }
       const actsHtml = isEditing
         ? `<span class="qt-editing-pill">编辑中</span>` +
           `<button type="button" class="qt-icon-btn" title="取消编辑队列 (Esc)" aria-label="取消编辑" onclick="cancelEditQueuedTurn()"${trayBusy ? ' disabled' : ''}>${ICON_CLOSE_SM}</button>`
@@ -6093,11 +6125,14 @@
         `<span class="qt-acts">${actsHtml}</span>` +
         `</div>`;
     }).join('');
+    const headTitle = allNative ? 'Codex 桌面端队列' : '待发送队列';
     const statePillHtml = trayBusy
       ? '<span class="qt-state-pill is-syncing">恢复中…</span>'
-      : (curQueuePaused ? '<span class="qt-state-pill">已暂停</span>' : '');
+      : (allNative
+          ? `<span class="qt-state-pill">${runningNow ? '等待当前回合完成' : '等待桌面端执行'}</span>`
+          : (curQueuePaused ? '<span class="qt-state-pill">已暂停</span>' : ''));
     let pauseCtrlHtml = '';
-    if (!trayBusy) {
+    if (!trayBusy && mutableItems.length > 0) {
       if (curQueuePaused) {
         if (!recoverCardOn) {
           pauseCtrlHtml = `<button type="button" class="qt-icon-btn" title="恢复队列并发送下一条" aria-label="恢复队列" onclick="resumeQueuedTurns()">${icoPlay}</button>`;
@@ -6108,10 +6143,13 @@
         pauseCtrlHtml = `<button type="button" class="qt-icon-btn" title="立即发送队列中的下一条" aria-label="发送队列" onclick="resumeQueuedTurns()">${icoPlay}</button>`;
       }
     }
+    const headRightHtml = mutableItems.length > 0
+      ? `<span class="qt-head-right">${pauseCtrlHtml}<button type="button" class="qt-icon-btn danger" title="清空全部排队" aria-label="清空排队" onclick="clearQueuedTurns()"${trayBusy ? ' disabled' : ''}>${ICON_TRASH_SM}</button></span>`
+      : '';
     tray.innerHTML =
       `<div class="qt-head">` +
-      `<span class="qt-head-left">${ICON_CLOCK_SM}<span>待发送队列</span>${statePillHtml}</span>` +
-      `<span class="qt-head-right">${pauseCtrlHtml}<button type="button" class="qt-icon-btn danger" title="清空全部排队" aria-label="清空排队" onclick="clearQueuedTurns()"${trayBusy ? ' disabled' : ''}>${ICON_TRASH_SM}</button></span>` +
+      `<span class="qt-head-left">${ICON_CLOCK_SM}<span>${headTitle}</span>${statePillHtml}</span>` +
+      headRightHtml +
       `</div>` +
       `<div class="qt-list">${itemsHtml}</div>`;
     tray.classList.add('on');
@@ -6153,6 +6191,7 @@
     const fromIdx = curQueuedMsgs.findIndex((x) => String(x.id) === String(fromId));
     const toIdx = curQueuedMsgs.findIndex((x) => String(x.id) === String(toId));
     if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    if (isNativeQueueItem(curQueuedMsgs[fromIdx]) || isNativeQueueItem(curQueuedMsgs[toIdx])) return;
     const next = curQueuedMsgs.slice();
     const [moved] = next.splice(fromIdx, 1);
     next.splice(toIdx, 0, moved);
@@ -6242,7 +6281,7 @@
     if (!cur || isSessionQueueLocked(curNode, curTab, cur)) return;
     const qid = String(itemId || '');
     const it = curQueuedMsgs.find((x) => String(x.id) === qid);
-    if (!it || it._optimistic || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
+    if (!it || it._optimistic || isNativeQueueItem(it) || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
     const cidSnap = cur;
     const tabSnap = curTab;
     const nodeSnap = curNode;
@@ -6471,7 +6510,7 @@
     if (!cur || isSessionQueueLocked(curNode, curTab, cur)) return;
     const qid = String(itemId || '');
     const it = curQueuedMsgs.find((x) => String(x.id) === qid);
-    if (!it || it._optimistic || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
+    if (!it || it._optimistic || isNativeQueueItem(it) || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
     if (editingQueueId && String(editingQueueId) === qid) {
       await window.cancelEditQueuedTurn({ silent: true, skipApi: true });
     }
@@ -6511,7 +6550,7 @@
     }
   };
   window.clearQueuedTurns = async function () {
-    if (!cur || !curQueuedMsgs.length || isSessionQueueLocked(curNode, curTab, cur)) return;
+    if (!cur || !hasMutableQueuedMsgs() || isSessionQueueLocked(curNode, curTab, cur)) return;
     if (editingQueueId) {
       await window.cancelEditQueuedTurn({ silent: true, skipApi: true });
     }
@@ -6520,7 +6559,7 @@
     const nodeSnap = curNode;
     const prev = curQueuedMsgs;
     const prevPaused = curQueuePaused;
-    curQueuedMsgs = [];
+    curQueuedMsgs = curQueuedMsgs.filter((x) => isNativeQueueItem(x));
     curQueuePaused = false;
     queueMutVer++;
     syncHotTranscriptQueue(nodeSnap, tabSnap, cidSnap, curQueuedMsgs, curQueuePaused);
@@ -6555,7 +6594,7 @@
     const qid = String(itemId || '');
     if (busyQueueIds.has(qid) || qid.startsWith('opt_')) return;
     const it = curQueuedMsgs.find((x) => String(x.id) === qid);
-    if (!it || it._optimistic) return;
+    if (!it || it._optimistic || isNativeQueueItem(it)) return;
     const ta = document.getElementById('inp');
     const cidSnap = cur;
     const tabSnap = curTab;
@@ -6729,7 +6768,7 @@
     const qid = String(itemId || '');
     if (!qid || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
     const it = curQueuedMsgs.find((x) => String(x.id) === qid);
-    if (!it || it._optimistic) return;
+    if (!it || it._optimistic || isNativeQueueItem(it)) return;
     if (editingQueueId && String(editingQueueId) === qid) {
       await window.cancelEditQueuedTurn({ silent: true, skipApi: true });
     }
@@ -6968,14 +7007,29 @@
             if (cur === nextId) renderMsgs();
           }
         }
-        toast(j.steered ? '已引导当前回合' : (j.queued ? '已加入队列' : (j.interrupted ? '已切换引导指令' : '已发送')));
+        const isCodexNativeQueue = Boolean((j.transport === 'codex-queue') || (j.result && j.result.transport === 'codex-queue'));
+        toast(isCodexNativeQueue ? '已加入 Codex 桌面端队列' : (j.steered ? '已引导当前回合' : (j.queued ? '已加入队列' : (j.interrupted ? '已切换引导指令' : '已发送'))));
         if (cur === nextId) {
-          curLive = 'running';
-          curLiveSource = 'bridge';
-          curLastActivityTs = Date.now();
-          resetSseBackoff();
-          updateStopAndLiveUI();
-          syncSseStream();
+          if (isCodexNativeQueue) {
+            curLive = (typeof j.live === 'string' && j.live) ? j.live : curLive;
+            curLiveSource = (typeof j.liveSource === 'string' && j.liveSource) ? j.liveSource : (isSessionRunningState(curLive) ? 'desktop' : '');
+            if (isSessionRunningState(curLive)) {
+              curLastActivityTs = Date.now();
+              resetSseBackoff();
+              syncSseStream();
+            }
+            updateStopAndLiveUI();
+            setTimeout(() => { if (cur === nextId) loadConv(nextId, { silent: true }); }, 1200);
+            setTimeout(() => { if (cur === nextId) { loadConv(nextId, { silent: true }); loadList({ silent: true, force: true }); } }, 3000);
+            setTimeout(() => { if (cur === nextId) { loadConv(nextId, { silent: true }); loadList({ silent: true, force: true }); } }, 6000);
+          } else {
+            curLive = 'running';
+            curLiveSource = 'bridge';
+            curLastActivityTs = Date.now();
+            resetSseBackoff();
+            updateStopAndLiveUI();
+            syncSseStream();
+          }
         }
         setTimeout(() => { if (cur === nextId) loadConv(nextId, { silent: true }); }, 750);
         setTimeout(() => { if (cur === nextId) loadConv(nextId, { silent: true }); loadList({ silent: true, force: true }); }, 2500);
@@ -8530,10 +8584,12 @@
       });
       inp.addEventListener('keydown', (e) => {
         if (e.isComposing || e.keyCode === 229) return;
-        if (e.key === 'ArrowUp' && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && Array.isArray(curQueuedMsgs) && curQueuedMsgs.length) {
-          e.preventDefault();
-          const lastQ = curQueuedMsgs[curQueuedMsgs.length - 1];
-          if (lastQ && lastQ.id) recallQueuedTurn(lastQ.id);
+        if (e.key === 'ArrowUp' && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && hasMutableQueuedMsgs()) {
+          const lastQ = curQueuedMsgs.slice().reverse().find((x) => x && x.id && !isNativeQueueItem(x));
+          if (lastQ && lastQ.id) {
+            e.preventDefault();
+            recallQueuedTurn(lastQ.id);
+          }
           return;
         }
         if (e.key === 'ArrowUp' && !inp.value && !isCoarsePointer()) {
