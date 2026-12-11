@@ -273,6 +273,9 @@
   let hasNewBelow = false;
   let sending = false;
   let navDepth = 0;
+  let navHash = location.hash;
+  let mobileLayerToken = 0;
+  let restoringNav = false;
   const activeUploadsBySession = new Map(); // `${nodeId}|${tab}|${cid}` -> Array<UploadTask>
   let uploadSeq = 0;
   function getSessionDraftKey(nodeId = curNode, tab = curTab, cid = cur) {
@@ -314,7 +317,6 @@
   let splitTarget = null;
   let wsDrawerOpen = false;
   let wsTab = 'git';
-  const recentMobileChats = new Map();
   let wsFileFilter = '';
   let webMode = false;
 
@@ -1557,14 +1559,16 @@
       });
       html += UI.menuDivider('side');
     }
-    if (!inSheet) html += item({ iconHtml: ICON_REFRESH, label: '手动刷新', checkIcon: false, onclick: 'closePopMenus();manualRefresh()' });
-    html += item({
-      iconHtml: showArchived ? ICON_UNARCHIVE : ICON_ARCHIVE,
-      label: showArchived ? '返回常规会话列表' : '查看已归档会话',
-      active: showArchived,
-      checkSlot: true,
-      onclick: inSheet ? 'backToList({ direct: true });toggleArchivedFilter()' : 'closePopMenus();toggleArchivedFilter()',
-    });
+    if (!inSheet) {
+      html += item({ iconHtml: ICON_REFRESH, label: '手动刷新', checkIcon: false, onclick: 'closePopMenus();manualRefresh()' });
+      html += item({
+        iconHtml: showArchived ? ICON_UNARCHIVE : ICON_ARCHIVE,
+        label: showArchived ? '返回常规会话列表' : '查看已归档会话',
+        active: showArchived,
+        checkSlot: true,
+        onclick: 'closePopMenus();toggleArchivedFilter()',
+      });
+    }
     html += item({ iconHtml: ICON_BELL, label: inSheet ? '通知中心' : '通知与 Webhook', checkIcon: false, onclick: 'closePopMenus();openEventsModal()' });
     html += item({
       iconHtml: ICON_DL,
@@ -1648,7 +1652,7 @@
         curTab = nextTab;
         document.querySelectorAll('.agent-tab').forEach((x) => x.classList.remove('active'));
         document.getElementById('tab-' + nextTab)?.classList.add('active');
-        history.replaceState(makeNavState(navDepth, '', false), '', buildHash(curTab, cur, curNode));
+        replaceNavState(buildHash(curTab, cur, curNode));
         syncClientLaunchUI();
       } else {
         switchTab(nextTab);
@@ -2017,7 +2021,7 @@
     const nc = document.getElementById('gaNewChat');
     if (nc) nc.onclick = () => { closeSheet('msgActionSheet'); openNewChatForProject(key.slice(2)); };
     document.getElementById('gaToggle').onclick = () => { closeSheet('msgActionSheet'); toggleGroup(key); };
-    sheet.classList.add('on');
+    openTrackedSheet('msgActionSheet');
   };
 
   window.toggleGroup = function (key) {
@@ -2100,7 +2104,16 @@
   }
 
   function renderNewChatRowHtml(agent = curTab) {
-    return `<button type="button" class="side-new-chat-row" onclick="openNewChatModal({ agent: '${esc(agent)}' })">${UI.icon('newChat', { size: 16, strokeWidth: 1.85 })}<span>新建会话</span></button>`;
+    const create = `<button type="button" class="side-new-chat-row" onclick="openNewChatModal({ agent: '${esc(agent)}' })">${UI.icon('newChat', { size: 16, strokeWidth: 1.85 })}<span>新建会话</span></button>`;
+    const archive = showArchived ? '' : UI.button({
+      className: 'mobile-only-btn side-archive-action',
+      icon: 'archive',
+      label: '已归档',
+      title: '查看已归档会话',
+      ariaLabel: '查看已归档会话',
+      onclick: 'toggleArchivedFilter()',
+    });
+    return `<div class="side-session-tools">${create}${archive}</div>`;
   }
 
   function renderSideSkeletonHtml() {
@@ -2358,7 +2371,7 @@
         if (targetArchived && cur === sid) {
           closeSse();
           cur = ''; resetActiveChatTransientState(); msgSignature = '';
-          history.replaceState(makeNavState(navDepth, '', false), '', buildHash(curTab, '', curNode));
+          replaceNavState(buildHash(curTab, '', curNode));
           syncLayoutState();
         }
         await loadList({ silent: true, force: true });
@@ -2380,13 +2393,27 @@
     const meta = findSessionMeta(sid);
     const nextPinned = !meta.pinned;
     const nextArchived = !meta.archived;
+    const workspacePath = isMobile() ? cleanWsPath(findRawSessionMeta(curNode, curTab, sid)?.ws || '') : '';
     body.innerHTML =
       `<div class="ab-sheet-title">${esc(meta.title)}</div>` +
       UI.sheetItem({ id: 'saPin', iconHtml: ICON_PIN, label: meta.pinned ? '取消置顶' : '置顶会话', chevron: false }) +
-      UI.sheetItem({ id: 'saArch', danger: nextArchived, iconHtml: nextArchived ? ICON_ARCHIVE : ICON_UNARCHIVE, label: nextArchived ? '归档会话' : '恢复到会话列表', chevron: false });
+      UI.sheetItem({ id: 'saArch', danger: nextArchived, iconHtml: nextArchived ? ICON_ARCHIVE : ICON_UNARCHIVE, label: nextArchived ? '归档会话' : '恢复到会话列表', chevron: false }) +
+      (isMobile() ? UI.sheetItem({ id: 'saWorkspace', icon: 'folderClosed', label: '打开工作区', chevron: false }) : '') +
+      (workspacePath ? UI.sheetItem({ id: 'saCopyWs', icon: 'copy', label: '复制工作区路径', chevron: false }) : '');
     document.getElementById('saPin').onclick = () => { closeSheet('msgActionSheet'); performSessionPin(sid, nextPinned); };
     document.getElementById('saArch').onclick = () => { closeSheet('msgActionSheet'); performSessionArchive(sid, nextArchived); };
-    sheet.classList.add('on');
+    const workspace = document.getElementById('saWorkspace');
+    if (workspace) workspace.onclick = () => {
+      closeSheet('msgActionSheet');
+      selectSession(sid, { fromAction: true });
+      if (cur === sid) toggleWsDrawer(true);
+    };
+    const copyWorkspace = document.getElementById('saCopyWs');
+    if (copyWorkspace) copyWorkspace.onclick = () => {
+      closeSheet('msgActionSheet');
+      copyPlainText(workspacePath, '工作区路径已复制');
+    };
+    openTrackedSheet('msgActionSheet');
   };
 
   // ---------- 10. Conversation, Incremental DOM Rendering & Cards ----------
@@ -3213,7 +3240,7 @@
       closeSheet('msgActionSheet');
       addComposerContextChip({ kind: 'quote', title: '引用内容', content: String(text || '') });
     };
-    document.getElementById('msgActionSheet').classList.add('on');
+    openTrackedSheet('msgActionSheet');
   }
 
   function prunePending(incoming, targetCid = cur) {
@@ -3322,7 +3349,6 @@
     const nextView = webMode ? 'web' : (cur ? 'chat' : 'list');
     cancelSideLongPress();
     document.body.setAttribute('data-view', nextView);
-    if (nextView === 'chat' && isMobile()) recentMobileChats.set(`${curNode}|${curTab}`, cur);
     if (nextView !== 'chat' && wsDrawerOpen) toggleWsDrawer(false);
     syncMobileBottomNav();
     syncThemeColorMeta();
@@ -4879,12 +4905,9 @@
     const mdp = document.getElementById('modePop');
     if (mdp && mdp.classList.contains('on')) mdp.innerHTML = renderModePopHtml();
     const ms = document.getElementById('mobileSheet');
-    if (ms && ms.classList.contains('on')) {
+    if (ms?.classList.contains('on') && mobileSheetKind === 'model') {
       const body = document.getElementById('mobileSheetBody');
-      if (body) {
-        if (mobileSheetKind === 'model') body.innerHTML = renderModelPickerHtml();
-        else openMobileSheet();
-      }
+      if (body) body.innerHTML = renderModelPickerHtml();
     }
   }
 
@@ -4993,7 +5016,7 @@
     if (sheet) {
       sheet.dataset.kind = 'model';
       sheet.setAttribute('aria-label', '选择模型');
-      UI.sheet.open('mobileSheet');
+      openTrackedSheet('mobileSheet');
     }
     syncMobileBottomNav();
     if (!getModelCatalog(curTab, curNode)) {
@@ -5163,7 +5186,7 @@
   function syncWebHash(nodeId, mountId, push = true) {
     const h = buildWebHash(nodeId, mountId);
     if (push) pushNavState(h, '', false);
-    else history.replaceState(makeNavState(navDepth, '', false), '', h);
+    else replaceNavState(h);
   }
   window.openWebMounts = function (nodeId = '', mountId = '') {
     const wasWeb = webMode;
@@ -5206,9 +5229,96 @@
   function makeNavState(depth, modal = '', fromList = false) {
     return { abNav: true, depth, web: webMode, node: curNode, tab: curTab, id: cur, modal, fromList };
   }
+  function writeNavState(hash, modal, fromList, replace = false) {
+    const layer = history.state?.layer;
+    // A command that leaves a layer uses its history entry for the destination.
+    if (replace || layer) history.replaceState(makeNavState(navDepth, modal, fromList), '', hash);
+    else history.pushState(makeNavState(++navDepth, modal, fromList), '', hash);
+    navHash = location.hash;
+    if (layer) closeMobileLayer(layer.id);
+  }
+
   function pushNavState(hash, modal = '', fromList = false) {
-    navDepth += 1;
-    history.pushState(makeNavState(navDepth, modal, fromList), '', hash);
+    writeNavState(hash, modal, fromList);
+  }
+
+  function replaceNavState(hash, fromList = false) {
+    writeNavState(hash, '', fromList, true);
+  }
+
+  function openMobileLayer(id) {
+    const panel = document.getElementById(id);
+    if (!isMobile() || restoringNav || !panel || panel.classList.contains('on')) return;
+    const entry = history.state?.abNav ? history.state : makeNavState(navDepth);
+    const layer = { id, token: ++mobileLayerToken };
+    panel.dataset.mobileLayer = String(layer.token);
+    if (entry.layer && !document.getElementById(entry.layer.id)?.classList.contains('on')) {
+      history.replaceState({ ...entry, layer }, '', location.hash);
+    } else {
+      history.pushState({ ...entry, depth: ++navDepth, layer }, '', location.hash);
+    }
+  }
+
+  function openTrackedSheet(id) {
+    openMobileLayer(id);
+    UI.sheet.open(id);
+  }
+
+  function finishMobileLayer(id) {
+    const entry = history.state?.layer;
+    if (restoringNav || entry?.id !== id) return;
+    // A row can close its sheet and synchronously open a dialog or navigate.
+    queueMicrotask(() => {
+      if (history.state?.layer?.token === entry.token && !document.getElementById(id)?.classList.contains('on')) {
+        history.back();
+      }
+    });
+  }
+
+  function closeMobileLayer(id) {
+    const panel = document.getElementById(id);
+    if (!panel?.classList.contains('on')) return;
+    if (id === 'wsDrawer') toggleWsDrawer(false);
+    else if (panel.classList.contains('ab-sheet')) closeSheet(id);
+    else closeModal(id);
+  }
+
+  function restoreMobileLayer(layer) {
+    if (!layer || !isMobile()) return;
+    const panel = document.getElementById(layer.id);
+    if (panel?.dataset.mobileLayer !== String(layer.token) || panel.classList.contains('on')) return;
+    if (layer.id === 'mobileSheet') {
+      const viewer = webMode && document.body.dataset.webView === 'viewer';
+      const trigger = viewer ? document.getElementById('webViewerActionsBtn') : document.querySelector('#mobileBottomNav [data-nav-page="actions"]');
+      if (mobileSheetKind === 'model') openModelSheet();
+      else openMobileSheet(trigger);
+    } else if (layer.id === 'wsDrawer') toggleWsDrawer(true);
+    else if (panel.classList.contains('ab-sheet')) UI.sheet.open(layer.id);
+    else UI.modal.open(layer.id);
+  }
+
+  function dismissMobileLayer() {
+    if (UI.lightbox.isOpen()) {
+      UI.lightbox.close();
+      return true;
+    }
+    const tracked = document.getElementById(history.state?.layer?.id || '');
+    const panel = tracked?.classList.contains('on') ? tracked : document.querySelector('.ab-sheet.on, .ab-modal.on, #wsDrawer.on');
+    if (panel) {
+      if (panel.id === 'eventsModal') closeEventsModal();
+      else closeMobileLayer(panel.id);
+      return true;
+    }
+    if (document.querySelector('.dd-menu.on, .pop-menu.on')) {
+      closePopMenus();
+      window.BridgeMounts?.closeMenus();
+      return true;
+    }
+    if (webMode && window.BridgeMounts && BridgeMounts.isFullscreen()) {
+      BridgeMounts.toggleFullscreen(false);
+      return true;
+    }
+    return false;
   }
 
   window.switchTab = function (t) {
@@ -5244,9 +5354,9 @@
     if (cur) ensureModelCatalog(curNode, t);
   };
 
-  window.selectSession = function (id) {
+  window.selectSession = function (id, { fromAction = false } = {}) {
     if (!id) return;
-    if (window._abSuppressSessionClickUntil && Date.now() < window._abSuppressSessionClickUntil) return;
+    if (!fromAction && window._abSuppressSessionClickUntil && Date.now() < window._abSuppressSessionClickUntil) return;
     cancelSideLongPress();
     closePopMenus();
     closeSheet('msgActionSheet');
@@ -5282,7 +5392,7 @@
     renderGroups();
     const nextHash = buildHash(curTab, id, curNode);
     if (wasEmpty || prevCur !== id) pushNavState(nextHash, '', wasEmpty);
-    else history.replaceState(makeNavState(navDepth, '', !!(history.state && history.state.fromList)), '', nextHash);
+    else replaceNavState(nextHash, !!(history.state && history.state.fromList));
     loadConv(id);
   };
 
@@ -5314,20 +5424,11 @@
     loadList({ silent: true });
   };
 
-  window.addEventListener('popstate', (e) => {
-    if (isMobile() && wsDrawerOpen) toggleWsDrawer(false);
-    const st = (e.state && e.state.abNav) ? e.state : null;
-    navDepth = st ? (st.depth || 0) : 0;
+  function applyRouteFromHistory(st) {
     const parsed = parseHash();
     const targetNode = (st && st.node) || parsed.node || curNode;
     const targetTab = (st && st.tab) || parsed.tab || 'agy';
     const targetId = (st && typeof st.id === 'string') ? st.id : (parsed.id || '');
-    const targetModal = (st && st.modal) || '';
-
-    const evModal = document.getElementById('eventsModal');
-    const evOn = evModal && evModal.classList.contains('on');
-    if (targetModal === 'events' && !evOn && window.openEventsModal) openEventsModal();
-    else if (targetModal !== 'events' && evOn && window.closeEventsModal) closeEventsModal(true);
 
     const targetWeb = Boolean((st && st.web) || parsed.web);
     if (targetWeb) {
@@ -5397,6 +5498,27 @@
       loadConv(cur);
     }
     if (nodeChanged) checkAllHealth({ respectCooldown: true, preferTab: curTab });
+  }
+
+  window.addEventListener('popstate', (e) => {
+    const st = e.state?.abNav ? e.state : null;
+    const pageChanged = !st || navHash !== location.hash;
+    navHash = location.hash;
+    navDepth = st ? (st.depth || 0) : 0;
+    restoringNav = true;
+    try {
+      for (const panel of document.querySelectorAll('.on[data-mobile-layer]')) {
+        if (panel.id !== st?.layer?.id || panel.dataset.mobileLayer !== String(st.layer.token)) closeMobileLayer(panel.id);
+      }
+      if (isMobile() && pageChanged && wsDrawerOpen) toggleWsDrawer(false);
+      const eventsOpen = document.getElementById('eventsModal')?.classList.contains('on');
+      if (st?.modal !== 'events' && eventsOpen) closeEventsModal(true);
+      if (pageChanged) applyRouteFromHistory(st);
+      if (st?.modal === 'events' && !eventsOpen) openEventsModal();
+      restoreMobileLayer(st?.layer);
+    } finally {
+      restoringNav = false;
+    }
   });
 
   // ---------- 14. Composer, Attachments, Drafts, History, Outbox Queue ----------
@@ -6050,7 +6172,7 @@
           const nativeQueue = isCodexNativeQueueReply(j);
           if (nextId !== it.cid && cur === it.cid) {
             cur = nextId;
-            history.replaceState(makeNavState(navDepth, '', !!(history.state && history.state.fromList)), '', buildHash(curTab, cur, curNode));
+            replaceNavState(buildHash(curTab, cur, curNode), !!(history.state && history.state.fromList));
           }
           if (p && nativeQueue) pendingMsgs = pendingMsgs.filter((msg) => msg !== p);
           else if (p) { p.cid = nextId; p.done = true; p.queued = false; p.ts = Date.now(); }
@@ -7289,7 +7411,7 @@
           }
           if (cur === sendCur) {
             cur = nextId;
-            history.replaceState(makeNavState(navDepth, '', !!(history.state && history.state.fromList)), '', buildHash(curTab, cur, curNode));
+            replaceNavState(buildHash(curTab, cur, curNode), !!(history.state && history.state.fromList));
           }
           loadList({ tab: curTab, expandActive: true, silent: true, force: true });
         }
@@ -7899,9 +8021,11 @@
       if (sp && sp.classList.contains('on')) toggleSplitPane(false);
     }
     const dr = document.getElementById('wsDrawer');
+    const wasOpen = dr?.classList.contains('on');
+    if (wsDrawerOpen) openMobileLayer('wsDrawer');
     if (dr) dr.classList.toggle('on', wsDrawerOpen);
     if (wsDrawerOpen) refreshWsDrawer();
-    syncMobileBottomNav();
+    else if (wasOpen) finishMobileLayer('wsDrawer');
   };
   window.switchWsTab = function (t) {
     wsTab = t;
@@ -8583,7 +8707,7 @@
   function syncMobileBottomNav() {
     const nav = document.getElementById('mobileBottomNav');
     if (!nav) return;
-    const page = wsDrawerOpen ? 'workspace' : (webMode ? 'apps' : 'chats');
+    const page = webMode ? 'apps' : 'chats';
     for (const button of nav.querySelectorAll('[data-nav-page]')) {
       if (button.dataset.navPage === page) button.setAttribute('aria-current', 'page');
       else button.removeAttribute('aria-current');
@@ -8594,27 +8718,11 @@
     document.getElementById('webViewerActionsBtn')?.setAttribute('aria-expanded', expanded);
   }
 
-  function openMobileWorkspace() {
-    if (!cur) {
-      const recent = recentMobileChats.get(`${curNode}|${curTab}`);
-      if (recent && findRawSessionMeta(curNode, curTab, recent)) selectSession(recent);
-    } else if (webMode) {
-      selectSession(cur);
-    }
-    if (!cur) {
-      if (webMode) backToList({ direct: true });
-      toast('打开一条对话即可查看工作区');
-      return;
-    }
-    if (!wsDrawerOpen) toggleWsDrawer(true);
-  }
-
   function initMobileBottomNav() {
     const nav = document.getElementById('mobileBottomNav');
     if (!nav) return;
     nav.innerHTML = [
       { id: 'chats', label: '对话', icon: 'quote' },
-      { id: 'workspace', label: '工作区', icon: 'folderClosed' },
       { id: 'apps', label: '应用', icon: 'grid' },
       { id: 'actions', label: '操作', icon: 'sliders', dialogId: 'mobileSheet', indicatorId: 'mobileUpdateDot' },
     ].map(UI.bottomNavItem).join('');
@@ -8637,9 +8745,6 @@
           if (wsDrawerOpen) toggleWsDrawer(false);
           else backToList({ direct: true });
           break;
-        case 'workspace':
-          openMobileWorkspace();
-          break;
         case 'apps':
           if (webMode) BridgeMounts.showHome(Boolean(parseHash().mountId));
           else openWebMounts();
@@ -8659,52 +8764,36 @@
     mobileSheetKind = 'more';
     sheet.dataset.kind = 'actions';
     sheet.setAttribute('aria-label', '操作');
-    const meta = cur && !webMode ? findSessionMeta(cur) : null;
     let html = '<div class="mobile-action-heading"><div class="ab-sheet-title">操作</div>' +
       UI.iconButton({ icon: 'close', title: '关闭操作', onclick: "closeSheet('mobileSheet')" }) + '</div>';
-    if (meta) html += renderSessionMetaBoxHtml();
-    html += UI.sheetItem({
-      icon: 'newChat', label: '新建会话',
-      onclick: "closeSheet('mobileSheet');openNewChatModal({agent: BridgeApp.getCurTab()})",
-    });
-    if (!webMode) {
-      const refreshLabel = wsDrawerOpen ? '刷新工作区' : (cur ? '刷新当前对话' : '刷新会话列表');
-      const refresh = wsDrawerOpen ? 'refreshWsDrawer()' : (cur ? 'BridgeApp.reloadCurrent()' : 'manualRefresh()');
-      html += UI.sheetItem({
-        iconHtml: ICON_REFRESH, label: refreshLabel, chevron: false,
-        onclick: "closeSheet('mobileSheet');" + refresh,
-      });
-    }
-    if (meta) {
-      html += UI.sheetItem({
-        iconHtml: ICON_PIN, label: meta.pinned ? '取消置顶会话' : '置顶此会话', chevron: false,
-        onclick: "closeSheet('mobileSheet');togglePinCurrent()",
-      }) + UI.sheetItem({
-        iconHtml: meta.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, label: meta.archived ? '取消归档' : '归档此会话', chevron: false,
-        onclick: "closeSheet('mobileSheet');toggleArchiveCurrent()",
-      });
-      html += UI.menuDivider();
-    }
     if (webMode && window.BridgeMounts) {
       html += `<div class="mobile-app-actions">${BridgeMounts.renderMoreActions()}</div>` + UI.menuDivider();
     }
     body.innerHTML = html + renderSideMorePopHtml(true);
     body.querySelector('.mobile-app-actions')?.addEventListener('click', (event) => {
       if (event.target.closest('button:not(:disabled)')) closeSheet('mobileSheet');
-    });
-    UI.sheet.open('mobileSheet');
+    }, true);
+    openTrackedSheet('mobileSheet');
     syncMobileBottomNav();
     body.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
   };
 
-  window.openModal = (id) => UI.modal.open(id);
-  window.closeModal = (id) => UI.modal.close(id);
+  window.openModal = (id) => {
+    if (id !== 'filePreviewModal') openMobileLayer(id);
+    UI.modal.open(id);
+  };
+  window.closeModal = (id) => {
+    const wasOpen = document.getElementById(id)?.classList.contains('on');
+    UI.modal.close(id);
+    if (wasOpen) finishMobileLayer(id);
+  };
   window.closeSheet = (id) => {
-    const sheet = id === 'mobileSheet' && document.getElementById(id);
-    const returnFocus = sheet && mobileSheetKind === 'more' &&
-      sheet.classList.contains('on') && sheet.contains(document.activeElement);
+    const sheet = document.getElementById(id);
+    if (!sheet?.classList.contains('on')) return;
+    const returnFocus = id === 'mobileSheet' && mobileSheetKind === 'more' && sheet.contains(document.activeElement);
     UI.sheet.close(id);
-    if (!sheet) return;
+    finishMobileLayer(id);
+    if (id !== 'mobileSheet') return;
     syncMobileBottomNav();
     if (returnFocus) mobileActionsTrigger?.focus({ preventScroll: true });
     mobileActionsTrigger = null;
@@ -8824,7 +8913,9 @@
     openLocalFileLink,
     focusComposerWith: (txt) => insertIntoComposer(txt),
     onPlanApproved: () => { curSessionMode = curTab === 'workbuddy' ? 'craft' : 'default'; updateModeTogglePill(); },
-    pushModalState: (modalName) => pushNavState(location.hash || buildHash(curTab, cur, curNode), modalName, false),
+    pushModalState: (modalName) => {
+      if (history.state?.modal !== modalName) pushNavState(location.hash, modalName);
+    },
     isWeakNetwork: () => isWeakNetwork(),
   };
 
@@ -8934,6 +9025,15 @@
 
   window.addEventListener('DOMContentLoaded', async () => {
     initMobileBottomNav();
+    for (const sheet of document.querySelectorAll('#mobileSheet, #msgActionSheet')) {
+      let pressedBackdrop = false;
+      sheet.addEventListener('pointerdown', (e) => { pressedBackdrop = e.target === sheet; });
+      sheet.addEventListener('pointercancel', () => { pressedBackdrop = false; });
+      sheet.addEventListener('click', (e) => {
+        if (pressedBackdrop && e.target === sheet) closeSheet(sheet.id);
+        pressedBackdrop = false;
+      });
+    }
     const emptyPaneEl = document.getElementById('emptyPane');
     if (emptyPaneEl && !defaultEmptyPaneHtml) defaultEmptyPaneHtml = emptyPaneEl.innerHTML;
     initQueuedTrayEvents();
@@ -8946,7 +9046,7 @@
     if (init.web) {
       webMode = true;
       navDepth = 0;
-      history.replaceState(makeNavState(0, '', false), '', buildWebHash(init.node, init.mountId));
+      replaceNavState(buildWebHash(init.node, init.mountId));
       syncAgentTabsUI({ silentBoot: true });
       syncLayoutState();
     } else {
@@ -8958,7 +9058,7 @@
       }
       cur = init.id || '';
       navDepth = 0;
-      history.replaceState(makeNavState(0, '', false), '', buildHash(curTab, cur, curNode));
+      replaceNavState(buildHash(curTab, cur, curNode));
       syncAgentTabsUI({ silentBoot: true });
       syncLayoutState();
     }
@@ -9125,8 +9225,8 @@
           UI.lightbox.close();
           return;
         }
-        if (mobileSheetKind === 'more' && document.getElementById('mobileSheet')?.classList.contains('on')) {
-          closeSheet('mobileSheet');
+        if (isMobile() && dismissMobileLayer()) {
+          e.preventDefault();
           return;
         }
         closePopMenus();
@@ -9290,22 +9390,33 @@
       }, { passive: true });
     }
 
-    const chatPane = document.getElementById('chatPane');
-    if (chatPane) {
-      let sx = 0, sy = 0, edge = false;
-      chatPane.addEventListener('touchstart', (e) => {
-        const t = e.touches && e.touches[0];
-        if (!t || !isMobile()) { edge = false; return; }
-        edge = t.clientX < 28; sx = t.clientX; sy = t.clientY;
-      }, { passive: true });
-      chatPane.addEventListener('touchend', (e) => {
-        if (!edge || !isMobile()) return;
-        const t = e.changedTouches && e.changedTouches[0];
-        if (!t) return;
-        if (t.clientX - sx > 75 && Math.abs(t.clientY - sy) < 48) backToList();
-        edge = false;
-      }, { passive: true });
-    }
+    let edgeSwipe = null;
+    const clearEdgeSwipe = () => { edgeSwipe = null; };
+    document.addEventListener('touchstart', (e) => {
+      clearEdgeSwipe();
+      if (!isMobile() || e.touches.length !== 1 ||
+          e.target.closest?.('input, textarea, select, [contenteditable], pre, #webFloatCtrl')) return;
+      const touch = e.touches[0];
+      const direction = touch.clientX <= 24 ? 1 : (touch.clientX >= window.innerWidth - 24 ? -1 : 0);
+      if (direction) edgeSwipe = { id: touch.identifier, x: touch.clientX, y: touch.clientY, direction };
+    }, { capture: true, passive: true });
+    document.addEventListener('touchmove', (e) => {
+      if (edgeSwipe && (e.touches.length !== 1 || Math.abs(e.touches[0].clientY - edgeSwipe.y) >= 48)) clearEdgeSwipe();
+    }, { capture: true, passive: true });
+    document.addEventListener('touchcancel', clearEdgeSwipe, { capture: true, passive: true });
+    window.addEventListener('popstate', clearEdgeSwipe);
+    document.addEventListener('touchend', (e) => {
+      const swipe = edgeSwipe;
+      clearEdgeSwipe();
+      if (!swipe) return;
+      const touch = Array.from(e.changedTouches).find((item) => item.identifier === swipe.id);
+      if (!touch || (touch.clientX - swipe.x) * swipe.direction < 76 || Math.abs(touch.clientY - swipe.y) >= 48) return;
+      if (swipe.direction < 0) history.forward();
+      else if (!dismissMobileLayer()) {
+        if (navDepth > 0) history.back();
+        else if (cur || webMode) backToList();
+      }
+    }, { capture: true, passive: true });
 
     // Offline Outbox restore
     if (window.BridgeIDB) {
