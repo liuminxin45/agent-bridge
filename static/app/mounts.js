@@ -623,6 +623,14 @@
       });
       html += ui().menuDivider();
     }
+    if (!window.matchMedia('(max-width: 820px)').matches && document.body.classList.contains('side-collapsed')) {
+      html += ui().menuItem({
+        variant: 'more',
+        icon: 'panelLeftOpen',
+        label: '展开侧边栏',
+        onclick: 'BridgeMounts.closeMenus();toggleSidebarCollapsed(false)',
+      });
+    }
     html += ui().menuItem({
       variant: 'more',
       icon: 'refresh',
@@ -1666,6 +1674,7 @@
     openCardMenuAt,
     closeMenus,
     handleBack,
+    getViewMode: () => viewMode,
     getAllMountsForCmd,
     isFullscreen: () => isFullscreen,
     setFilter: (nid) => { filterNode = nid || 'all'; renderGrid(); },

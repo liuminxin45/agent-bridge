@@ -3357,7 +3357,10 @@
     const wp = document.getElementById('webPane');
     if (wp) wp.classList.toggle('on', webMode);
     const wb = document.getElementById('webMountsBtn');
-    if (wb) wb.classList.toggle('active', webMode);
+    if (wb) {
+      wb.classList.toggle('active', webMode);
+      wb.title = webMode ? '返回对话 / 应用列表' : '应用';
+    }
     if (prevView !== nextView) {
       closePopMenus();
       closeSheet('msgActionSheet');
@@ -5198,6 +5201,21 @@
     syncLayoutState();
     if (!wasWeb || mountId) pushNavState(buildWebHash(nodeId, mountId), '', false);
     if (window.BridgeMounts) BridgeMounts.open(nodeId, mountId, false);
+  };
+  window.toggleWebMountsFromSidebar = function () {
+    if (!webMode) {
+      openWebMounts();
+      return;
+    }
+    if (window.BridgeMounts && BridgeMounts.getViewMode && BridgeMounts.getViewMode() === 'viewer') {
+      BridgeMounts.showHome(true);
+      return;
+    }
+    webMode = false;
+    closePopMenus();
+    if (window.BridgeMounts && BridgeMounts.closeMenus) BridgeMounts.closeMenus();
+    pushNavState(buildHash(curTab, cur, curNode), '', false);
+    syncLayoutState();
   };
   function parseHash() {
     const raw = (location.hash || '').replace(/^#/, '');
@@ -8667,6 +8685,13 @@
     }, []);
     const cmds = [
       ...launchCmds,
+      ...(cur || webMode ? [{ icon: UI.icon('list', { size: 14 }), label: '返回会话列表', sub: 'Navigation', fn: () => { closeModal('cmdPalette'); backToList({ direct: true }); } }] : []),
+      ...(!isMobile() ? [{
+        icon: UI.icon(document.body.classList.contains('side-collapsed') ? 'panelLeftOpen' : 'panelLeftClose', { size: 14 }),
+        label: document.body.classList.contains('side-collapsed') ? '展开侧边栏' : '收起侧边栏',
+        sub: 'Ctrl+B',
+        fn: () => { closeModal('cmdPalette'); toggleSidebarCollapsed(); },
+      }] : []),
       { icon: ICON_GRID, label: '应用', sub: 'Action', fn: () => { closeModal('cmdPalette'); openWebMounts(); } },
       { icon: ICON_REFRESH, label: '检查更新与版本管理', sub: 'Action', fn: () => { closeModal('cmdPalette'); openUpdateModal(); } },
       { icon: ICON_NEW_CHAT, label: '新建会话', sub: 'Action', fn: () => { closeModal('cmdPalette'); openNewChatModal(); } },
@@ -8711,6 +8736,12 @@
     for (const button of nav.querySelectorAll('[data-nav-page]')) {
       if (button.dataset.navPage === page) button.setAttribute('aria-current', 'page');
       else button.removeAttribute('aria-current');
+    }
+    const chatsBtn = nav.querySelector('[data-nav-page="chats"]');
+    if (chatsBtn) {
+      const backLabel = (cur || webMode || wsDrawerOpen) ? '返回会话列表' : '对话';
+      chatsBtn.title = backLabel;
+      chatsBtn.setAttribute('aria-label', backLabel);
     }
     const sheetOpen = mobileSheetKind === 'more' && document.getElementById('mobileSheet')?.classList.contains('on');
     const expanded = String(Boolean(sheetOpen));
@@ -9220,7 +9251,17 @@
 
     window.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCmdPalette(); }
-      else if (e.key === 'Escape') {
+      else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
+        if (e.target && e.target.closest && e.target.closest('input, textarea, select, [contenteditable]')) return;
+        if (!isMobile()) {
+          e.preventDefault();
+          toggleSidebarCollapsed();
+        } else if (cur || webMode || wsDrawerOpen) {
+          e.preventDefault();
+          if (wsDrawerOpen) toggleWsDrawer(false);
+          else backToList({ direct: true });
+        }
+      } else if (e.key === 'Escape') {
         if (UI.lightbox && UI.lightbox.isOpen && UI.lightbox.isOpen()) {
           UI.lightbox.close();
           return;
@@ -9395,9 +9436,9 @@
     document.addEventListener('touchstart', (e) => {
       clearEdgeSwipe();
       if (!isMobile() || e.touches.length !== 1 ||
-          e.target.closest?.('input, textarea, select, [contenteditable], pre, #webFloatCtrl')) return;
+          e.target.closest?.('input, textarea, select, [contenteditable], pre, .att-preview, .table-wrap, table, .qt-grip, #webFloatCtrl')) return;
       const touch = e.touches[0];
-      const direction = touch.clientX <= 24 ? 1 : (touch.clientX >= window.innerWidth - 24 ? -1 : 0);
+      const direction = touch.clientX <= 36 ? 1 : (touch.clientX >= window.innerWidth - 36 ? -1 : 0);
       if (direction) edgeSwipe = { id: touch.identifier, x: touch.clientX, y: touch.clientY, direction };
     }, { capture: true, passive: true });
     document.addEventListener('touchmove', (e) => {
@@ -9410,7 +9451,10 @@
       clearEdgeSwipe();
       if (!swipe) return;
       const touch = Array.from(e.changedTouches).find((item) => item.identifier === swipe.id);
-      if (!touch || (touch.clientX - swipe.x) * swipe.direction < 76 || Math.abs(touch.clientY - swipe.y) >= 48) return;
+      if (!touch) return;
+      const dx = (touch.clientX - swipe.x) * swipe.direction;
+      const dy = Math.abs(touch.clientY - swipe.y);
+      if (dx < 64 || dy >= 48 || dx < dy * 1.5) return;
       if (swipe.direction < 0) history.forward();
       else if (!dismissMobileLayer()) {
         if (navDepth > 0) history.back();
