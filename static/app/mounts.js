@@ -342,6 +342,7 @@
     const home = document.getElementById('webHomeView');
     const viewer = document.getElementById('webViewerView');
     const pane = document.getElementById('webPane');
+    document.body.dataset.webView = viewMode;
     if (home) home.style.display = viewMode === 'home' ? 'flex' : 'none';
     if (viewer) viewer.style.display = viewMode === 'viewer' ? 'flex' : 'none';
     if (pane) pane.classList.toggle('fullscreen', isFullscreen && viewMode === 'viewer');

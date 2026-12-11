@@ -364,6 +364,7 @@
   let curModelId = '';
   let curEffortVal = '';
   let mobileSheetKind = 'more';
+  let mobileActionsTrigger = null;
 
   const fullTextByKey = new Map();
   let codeBlockSeq = 0;
@@ -8588,7 +8589,9 @@
       else button.removeAttribute('aria-current');
     }
     const sheetOpen = mobileSheetKind === 'more' && document.getElementById('mobileSheet')?.classList.contains('on');
-    nav.querySelector('[data-nav-page="actions"]')?.setAttribute('aria-expanded', String(Boolean(sheetOpen)));
+    const expanded = String(Boolean(sheetOpen));
+    nav.querySelector('[data-nav-page="actions"]')?.setAttribute('aria-expanded', expanded);
+    document.getElementById('webViewerActionsBtn')?.setAttribute('aria-expanded', expanded);
   }
 
   function openMobileWorkspace() {
@@ -8615,6 +8618,15 @@
       { id: 'apps', label: '应用', icon: 'grid' },
       { id: 'actions', label: '操作', icon: 'sliders', dialogId: 'mobileSheet', indicatorId: 'mobileUpdateDot' },
     ].map(UI.bottomNavItem).join('');
+    document.getElementById('webViewerMoreBtn')?.insertAdjacentHTML('afterend', UI.iconButton({
+      id: 'webViewerActionsBtn',
+      size: 'sm',
+      className: 'mobile-only-btn',
+      icon: 'sliders',
+      title: '应用操作',
+      attrs: 'aria-haspopup="dialog" aria-controls="mobileSheet" aria-expanded="false"',
+      onclick: 'openMobileSheet(this)',
+    }));
     syncMobileBottomNav();
     nav.addEventListener('click', (event) => {
       const button = event.target.closest('[data-nav-page]');
@@ -8633,16 +8645,17 @@
           else openWebMounts();
           break;
         case 'actions':
-          openMobileSheet();
+          openMobileSheet(button);
           break;
       }
     });
   }
 
-  window.openMobileSheet = function () {
+  window.openMobileSheet = function (trigger = document.activeElement) {
     const sheet = document.getElementById('mobileSheet');
     const body = document.getElementById('mobileSheetBody');
     if (!sheet || !body) return;
+    if (!sheet.classList.contains('on') || mobileSheetKind !== 'more') mobileActionsTrigger = trigger;
     mobileSheetKind = 'more';
     sheet.dataset.kind = 'actions';
     sheet.setAttribute('aria-label', '操作');
@@ -8691,8 +8704,10 @@
     const returnFocus = sheet && mobileSheetKind === 'more' &&
       sheet.classList.contains('on') && sheet.contains(document.activeElement);
     UI.sheet.close(id);
-    if (sheet) syncMobileBottomNav();
-    if (returnFocus) document.querySelector('#mobileBottomNav [data-nav-page="actions"]')?.focus({ preventScroll: true });
+    if (!sheet) return;
+    syncMobileBottomNav();
+    if (returnFocus) mobileActionsTrigger?.focus({ preventScroll: true });
+    mobileActionsTrigger = null;
   };
   window.openLightbox = function (src, opt) {
     const o = Object.assign({}, opt || {});

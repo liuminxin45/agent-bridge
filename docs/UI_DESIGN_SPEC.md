@@ -80,7 +80,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
    - 运行模式切换（`执行 / Plan`）、`+`（含 `设为持久目标`）与 **模型/思考深度选择器 `.comp-model-btn`** 统一收敛至底部输入舱 `.composer-bar` 两侧（模型按钮紧邻单槽位 `#sendBtn` 发送/停止主钮左侧，桌面端向上弹出 `.comp-model-pop`），执行模式、模型切换与设为目标统一由输入舱控件承接；
    - 桌面端沿用侧栏归档和应用菜单。移动端从底栏「操作」打开归档列表、应用节点筛选及当前页面的动作。
 3. **仅关键确认操作保留简短胶囊按钮（`.ab-btn.primary` / `.ab-btn.tonal` / `.ab-btn-primary` / `.qt-steer-btn`）**：新建会话「**创建**」、编辑应用/更新设置/Webhook「**保存**」、提问卡「**提交**」、实施计划「**批准**」、排队发送后的上下文自适应行内操作（`.qt-steer-btn`：运行态为「**引导**」、空闲/中断态为「**立即发**」、乐观入队同步中为禁用态「**同步中**」）以及恢复/暂停卡「**继续当前任务** / **继续生成** / **发送排队消息**」。
-4. **高频外露、低频收拢入 `…` 菜单**：任意顶栏或卡片操作区禁止堆叠超出高频必需数量的图标按钮与纯展示文字胶囊（如内部路径/URL 徽标）；低频操作（刷新列表、节点筛选、网页后退/前进、编辑配置、直连地址复制、新标签打开、关闭标签及危险删除）在桌面端收敛至对应 `…` Popover，在移动端收敛至底栏「操作」或对应应用卡片菜单。
+4. **高频外露、低频收拢入 `…` 菜单**：任意顶栏或卡片操作区禁止堆叠超出高频必需数量的图标按钮与纯展示文字胶囊（如内部路径/URL 徽标）；低频操作（刷新列表、节点筛选、网页后退/前进、编辑配置、直连地址复制、新标签打开、关闭标签及危险删除）在桌面端收敛至对应 `…` Popover，在移动端收敛至「操作」面板或对应应用卡片菜单。
 5. **禁止超大饱和图标按钮**：单图标强调入口一律采用 `.icon-btn.tonal`（`32px–34px`）搭配 `15px–16px` SVG，禁用 `.icon-btn.lg.primary`。
 
 ---
@@ -140,7 +140,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 - Markdown 内联与本地链接样式：`.bubble a.ab-local-link`、`.bubble img.md-inline-img`、`.bubble video.md-inline-video`。
 
 ### 4.10 Feedback, Translucent Header & Queued Turns Tray
-- **无边界渐变顶栏 & 无顶栏直连应用查看器**：`.chat-header`（`position: absolute; border-bottom: none;` + `linear-gradient` + `backdrop-filter: blur(10px)` + `mask-image` 底部羽化，右侧仅保留单颗 `#moreBtn`）与单行 `.web-home-head`（常规态仅保留可折叠搜索图标、Tonal `+`、与 `…` 更多菜单三枚纯 SVG 按钮）。打开应用后的 `#webViewerView` **彻底取消顶部 `.web-bar` 标题栏**，由 `#webFrameHost` 占满 `100%` 视口高度，并在右上角渲染可纵向拖拽的半透明悬浮胶囊 `.web-float-ctrl`（仅「返回应用列表」`grid` + `…` `moreH` 两个 `28px` 纯 SVG 按钮）；运行中标签切换、模式标签 `.web-mode-badge`（「直连 / 兼容反代 / HTTPS 兼容反代 / 远端反代」）、一键模式切换、刷新、全屏、同源后退/前进、直连 URL 复制、新标签打开、编辑配置与关闭应用统一收敛至 `#webViewerMorePop`。`.web-mount-modal` 包含「地址」「名称」「打开方式」分段器（`.mp-seg`：`直连渲染` / `兼容反代`；直连态隐藏代理专用复选框）以及折叠「更多选项」`.wm-adv`，直连超时兜底提示由 `.web-direct-hint` 承接（移动端 `.web-direct-hint-txt` 与操作钮分两行横排，检测到本机防火墙阻断时追加「复制放行命令」）。`.msg-container` 顶部留白避让（Desktop `62px` / Mobile `50px`）。
+- **无边界渐变顶栏 & 无顶栏直连应用查看器**：`.chat-header`（`position: absolute; border-bottom: none;` + `linear-gradient` + `backdrop-filter: blur(10px)` + `mask-image` 底部羽化，右侧仅保留单颗 `#moreBtn`）与单行 `.web-home-head`（常规态仅保留可折叠搜索图标、Tonal `+`、与 `…` 更多菜单三枚纯 SVG 按钮）。嵌入式查看器的 `#webFrameHost` 占满可用高度。可纵向拖拽的 `.web-float-ctrl` 提供「返回应用列表」与应用操作。桌面端浮在右上角，移动端默认靠右停在应用底栏上方，使用 `44px` 点击区与 `sliders` 操作图标。运行中标签切换、模式标签 `.web-mode-badge`（「直连 / 兼容反代 / HTTPS 兼容反代 / 远端反代」）、一键模式切换、刷新、全屏、同源后退/前进、直连 URL 复制、新标签打开、编辑配置与关闭应用统一由桌面的 `#webViewerMorePop` 与移动端操作面板承接。`.web-mount-modal` 包含「地址」「名称」「打开方式」分段器（`.mp-seg`：`直连渲染` / `兼容反代`；直连态隐藏代理专用复选框）以及折叠「更多选项」`.wm-adv`，直连超时兜底提示由 `.web-direct-hint` 承接（移动端 `.web-direct-hint-txt` 与操作钮分两行横排，检测到本机防火墙阻断时追加「复制放行命令」）。`.msg-container` 顶部留白避让（Desktop `62px` / Mobile `50px`）。
 - **消息生成图 & 上传进度芯片**：AI 消息内生成的图片统一使用 `.msg-att-media` 包裹 `.msg-att-img`（`object-fit: contain`）与可点击图片超链接 `.msg-att-link`（左键打开 `ABUI.lightbox.open` 预览，工具栏含下载原图与复制路径；中键/Ctrl+Click 支持浏览器新标签直开）；`.comp-edit-bar` 在队列编辑态提示当前编辑序号并提供「取消编辑」；`.att-item.is-uploading` / `.is-error` 展示图片本地 `blob:` 缩略图（`.att-thumb-wrap`）、`2.5px` 进度条（`.att-progress-track` / `.att-progress-fill` 及 `.is-indeterminate` `@keyframes abAttIndeterminate` 滑动进度条用于「传输中… / 同步至远端节点… / 服务器保存中…」阶段）与取消/重试按钮（`.att-retry`）。
 - **零顶部空白移动端视口契约**：禁用 `viewport-fit=cover` 与顶栏 `env(safe-area-inset-top)` 虚假留白，避免系统状态栏下再空出一截；非键盘态下将 `--vvt` 锁为 `0px`，并随 `data-view`（`list` / `chat` / `web`）动态同步 `#metaThemeColor` 匹配顶栏底色。
 - **排队托盘（Queued Turns Tray）**：`.queued-tray`（含恢复锁定态 `.is-busy`）> `.qt-head`（`.qt-head-left` 含暂停徽章 `.qt-state-pill` 与恢复同步态 `.qt-state-pill.is-syncing`「恢复中…」，当全部条目为 Codex 桌面端只读队列时标题显示「Codex 桌面端队列」配「等待当前回合完成 / 等待桌面端执行」胶囊并隐藏桥接操作钮；`.qt-head-right` 含暂停/恢复队列及清空 `.qt-icon-btn`；当上方 `.ab-recover-card` 可见时不重复渲染播放钮）+ `.qt-list`（`gap: 2px; max-height: 224px; overflow-y: auto;`）> `.qt-item`（含 `.is-busy` / `.is-editing` / `.is-native` 与 `.qt-editing-pill`「编辑中」状态、`.qt-body` 展示 2 行 `.qt-text` 与 `.qt-meta-pills`/`.qt-meta-pill` 上下文/附件微徽章，点击编辑回到主输入框 `.composer` 并由 `.comp-edit-bar` 提示，以及上下文自适应 `.qt-steer-btn`（运行中「引导」/ 空闲或中断「立即发」/ 乐观同步禁用态「同步中」；桌面端只读项显示「桌面端队列」状态徽章并省略拖拽与改删钮）与编辑 `edit`、取消 `close` 纯 SVG 操作）。
@@ -151,7 +151,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 
 ## 5. 响应式与无障碍约束
 - **断点 `<= 820px`**：采用单栏 `list` / `chat` / `web` 视图切换；`.group-body` 转为卡片式分组；`.session-item` 放开为 `height: auto; padding: 12px 13px`；隐藏 `.s-more-btn` 改为整行点击 / 长按弹出 `.ab-sheet`；`.scroll-bottom-btn` 同样保持底部正中 `28px × 28px`；启用 `visualViewport` 键盘避让与 `env(safe-area-inset-*)`。
-- **移动端底栏**：`#mobileBottomNav` 内置「对话、工作区、应用、操作」四个等宽入口，复用 `ABUI.bottomNavItem()`、现有主题颜色和 SVG 图标。当前页面用 `aria-current` 与单个浅色图标底区标出，操作面板用 `aria-expanded` 表达开关状态。底栏预留安全区与内容高度，并在键盘打开时收起。
+- **移动端底栏**：`#mobileBottomNav` 内置「对话、工作区、应用、操作」四个等宽入口，复用 `ABUI.bottomNavItem()`、现有主题颜色和 SVG 图标。当前页面用 `aria-current` 与单个浅色图标底区标出，操作面板用 `aria-expanded` 表达开关状态。会话、工作区与应用列表预留底栏安全区及内容高度。键盘打开或进入嵌入式应用时收起桥的底栏。退出查看器时恢复底栏。
 - **交互可及性**：所有仅图标按钮必须提供有意义的 `title` 与 `aria-label`；关键状态点、上下文芯片移除按钮与队列拖拽手柄同样支持 `aria-label` 与 Tooltip。
 
 ---
@@ -159,7 +159,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 ## 6. 工程落地与发版检查清单
 
 1. **组件复用原则**：新增或修改 UI 时，优先扩展并调用 [`static/app/ui.css`](../static/app/ui.css) 与 [`static/app/ui.js`](../static/app/ui.js) 中的 `ABUI.*`，**严禁** 在业务 JS 中散落手写重复 SVG 字符串或绕过 `--menu-item-gap` 使用 `display: block` 菜单容器；新增通用组件须同步补充至 [`static/ui-kit.html`](../static/ui-kit.html) 与本文档。交互层渲染约束须同时遵守 [`INTERACTION_SPEC.md`](INTERACTION_SPEC.md)。
-2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`7.12`**）：
+2. **静态资源缓存版本同步 `?v=X.Y`**：每次改动 `index.html`、`static/app/*` 或 `static/brands/*` 后，必须同步递增（当前基线 **`7.13`**）：
    - [`index.html`](../index.html)（`ui.css`、`theme.css`、品牌图标及 `idb/ui/cards/webhooks/mounts/updater/main.js`）
    - [`static/sw.js`](../static/sw.js)（`CACHE_NAME = 'agent-bridge-shell-vX.Y'` 与 `PRECACHE_URLS`）
    - [`static/app/ui.js`](../static/app/ui.js)（`VERSION = 'X.Y'`）
