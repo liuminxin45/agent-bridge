@@ -189,4 +189,5 @@ AI 完成回复、页面刷新、重开软件重进会话或守护进程重启�
 2. **`:8443` HTTPS 混合内容自动守护与兼容反代优化**：
    - 不硬编码端口：远端反代直连直接使用 `${node.url}/p/<mountId>/...`（同时兼容 `http://...:8765` 与 `https://...:8443`）。
    - `resolveEmbedPlan()` 在 `https://` 入口访问纯 `http://` 目标（或纯 `http://` 远端节点）时，自动安全退回同源 HTTPS 反代（`/p/<id>` 或 `/n/<nid>/p/<id>`）防止浏览器 Mixed Content 拦截；当目标与当前入口同为 `https://` 时直接零中转/去本机中继。
-   - 跨域直连模式下隐藏无效的前进/后退菜单项、修复跨域 SPA `#hash` 重载，并提供 `4.5s` 超时浮层 `.web-direct-hint` 与右上角 `…` 菜单一键「直连 ↔ 反代」热切换；`probe_mount_url` 自动识别 `X-Frame-Options` / `CSP frame-ancestors` 及 Windows 本机端口监听进程的 Defender 防火墙入站 `Block` 规则（返回 `firewallBlocked`、`firewallExe`、`firewallFixCmd`），在连通测试弹窗与直连超时浮层中提供「复制放行命令」并保留反代回退路径；兼容反代通道对 `> 1MB` 上传请求体采用 `_LimitedBodyReader` 64KB 流式直发上游。
+   - 跨域直连模式下隐藏无效的前进/后退菜单项、修复跨域 SPA `#hash` 重载。直连等待 4.5 秒后先撤下幕布，10 秒仍未完成加载才显示 `.web-direct-hint` 并发起连通性检测。慢加载不会自动切换或重载。「临时用反代」只对当前标签生效，关闭后重新打开仍按原设置连接。通过右上角 `…` 菜单手动切换才持久保存，临时反代设为默认时保留当前页面。用安装了 Playwright 和 Edge 的环境执行 `python tests/mount_retry_browser.py` 可验证以上行为。
+   - `probe_mount_url` 自动识别 `X-Frame-Options` / `CSP frame-ancestors` 及 Windows 本机端口监听进程的 Defender 防火墙入站 `Block` 规则（返回 `firewallBlocked`、`firewallExe`、`firewallFixCmd`），在连通测试弹窗与直连超时浮层中提供「复制放行命令」并保留反代回退路径；兼容反代通道对 `> 1MB` 上传请求体采用 `_LimitedBodyReader` 64KB 流式直发上游。

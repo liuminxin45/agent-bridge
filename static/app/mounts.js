@@ -578,7 +578,7 @@
     const title = active.liveTitle || active.mount.name || active.mount.id;
     const headTitle = nodesData.length > 1 ? `${active.nodeName} · ${title}` : title;
     const directUrl = directNodeUrl(active.nodeId, active.mount, active.livePath);
-    const modeLabel = active.effectiveMode === 'direct'
+    const modeLabel = active.temporaryProxy ? '临时反代' : active.effectiveMode === 'direct'
       ? '直连'
       : (active.mixedFallback ? 'HTTPS 兼容反代' : (active.remoteDirectProxy ? '远端反代' : '反代'));
     const modeCls = active.effectiveMode === 'direct' ? ' direct' : '';
@@ -666,7 +666,7 @@
     html += ui().menuItem({
       variant: 'more',
       icon: 'sliders',
-      label: getMountOpenMode(active.mount) === 'proxy' ? '切换为直连模式' : '切换为反代模式',
+      label: active.temporaryProxy ? '设为默认反代' : getMountOpenMode(active.mount) === 'proxy' ? '切换为直连模式' : '切换为反代模式',
       onclick: 'BridgeMounts.closeMenus();BridgeMounts.toggleActiveMode()',
     });
     html += ui().menuDivider();
@@ -842,7 +842,7 @@
       if (hintEl) hintEl.style.display = 'none';
       return;
     }
-    const hintMsg = tab.directHintText || '直连加载较慢或目标禁止内嵌渲染';
+    const hintMsg = tab.directHintText || '页面仍在加载，可以继续等待。';
     const hasFixCmd = Boolean(tab.directFixCmd);
     if (!hintEl) {
       hintEl = document.createElement('div');
@@ -851,7 +851,7 @@
       hintEl.innerHTML =
         `<div class="web-direct-hint-txt">${esc(hintMsg)}</div>` +
         `<div class="web-direct-hint-acts">` +
-        `<button type="button" class="wm-test-act" onclick="BridgeMounts.toggleActiveMode('proxy')">切反代重试</button>` +
+        `<button type="button" class="wm-test-act" onclick="BridgeMounts.retryViaProxy()">临时用反代</button>` +
         `<button type="button" id="webDirectFixBtn" class="wm-test-act" style="display:none" onclick="BridgeMounts.copyDirectFixCmd()">复制放行命令</button>` +
         `<button type="button" class="wm-test-act" onclick="BridgeMounts.openExternal()">新标签打开</button>` +
         `<button type="button" class="qt-icon-btn" title="关闭提示" aria-label="关闭提示" onclick="BridgeMounts.dismissDirectHint()">${ui().icon('close', { size: 12 })}</button>` +
@@ -868,7 +868,8 @@
 
   async function probeSlowDirectTab(tab) {
     if (!tab || tab.loaded || tab.probingDirect || !tab.mount || !tab.mount.url) return;
-    tab.probingDirect = true;
+    const probe = {};
+    tab.probingDirect = probe;
     try {
       const r = await fetch(`${nodeApiPrefix(tab.nodeId)}/mounts/test`, {
         method: 'POST',
@@ -882,7 +883,7 @@
         }),
       });
       const j = await r.json();
-      if (!j || tab.loaded || !tab.showDirectHint) return;
+      if (!j || tab.probingDirect !== probe || tab.loaded || !tab.showDirectHint) return;
       tab.directFixCmd = j.firewallFixCmd || '';
       if (j.frameBlocked) {
         tab.directHintText = `目标禁止直连嵌入（${j.frameBlockReason || '防嵌套策略'}），可切反代重试`;
@@ -894,24 +895,29 @@
       if (tab.key === activeTabKey) renderDirectHint();
     } catch (e) {}
     finally {
-      tab.probingDirect = false;
+      if (tab.probingDirect === probe) tab.probingDirect = false;
     }
   }
 
   function startTabSlowTimer(tab) {
     clearTabSlowTimer(tab);
     if (!tab || tab.effectiveMode !== 'direct') return;
+    tab.uncovered = false;
     tab.slowTimer = setTimeout(() => {
-      tab.slowTimer = null;
       if (tab.loaded || tab.effectiveMode !== 'direct') return;
-      if (!tab.directHintText) tab.directHintText = '直连加载较慢或目标禁止内嵌渲染';
-      tab.showDirectHint = true;
+      // Let partially rendered content through while the browser fetches assets.
+      tab.uncovered = true;
       if (tab.key === activeTabKey) {
         const curtain = ensureFrameCurtain(document.getElementById('webFrameHost'));
         if (curtain) curtain.classList.add('hidden');
       }
-      renderDirectHint();
-      probeSlowDirectTab(tab);
+      tab.slowTimer = setTimeout(() => {
+        tab.slowTimer = null;
+        if (tab.loaded || tab.effectiveMode !== 'direct') return;
+        tab.showDirectHint = true;
+        renderDirectHint();
+        probeSlowDirectTab(tab);
+      }, 5500);
     }, 4500);
   }
 
@@ -933,7 +939,7 @@
       if (t.iframe) t.iframe.classList.toggle('active', k === key);
     });
     const curtain = ensureFrameCurtain(document.getElementById('webFrameHost'));
-    if (curtain) curtain.classList.toggle('hidden', !!tab.loaded || !!tab.showDirectHint);
+    if (curtain) curtain.classList.toggle('hidden', !!tab.loaded || !!tab.uncovered);
 
     syncViews();
     renderDirectHint();
@@ -1032,6 +1038,7 @@
         lastUsed: Date.now(),
       };
       iframe.addEventListener('load', () => {
+        if (iframe.src === 'about:blank') return;
         tab.loaded = true;
         tab.showDirectHint = false;
         clearTabSlowTimer(tab);
@@ -1183,20 +1190,35 @@
     refreshModalModeHint();
   }
 
-  function applyMountUpdateToTab(nid, saved) {
+  function retryViaProxy() {
+    const tab = openTabs.get(activeTabKey);
+    if (!tab || !tab.showDirectHint || tab.loaded || tab.effectiveMode !== 'direct') return;
+    applyMountUpdateToTab(tab.nodeId, tab.mount, true);
+  }
+
+  function applyMountUpdateToTab(nid, saved, temporaryProxy = false) {
     const key = tabKey(nid, saved.id);
     const tab = openTabs.get(key);
     if (!tab) return;
     clearTabSlowTimer(tab);
+    const plan = resolveEmbedPlan(nid, temporaryProxy ? { ...saved, openMode: 'proxy' } : saved);
+    // Saving the same route after a temporary switch must not reload a draft.
+    const keepFrame = tab.temporaryProxy && !temporaryProxy && plan.effectiveMode === 'proxy'
+      && plan.src === tab.src && saved.url === tab.mount.url;
     tab.mount = saved;
-    const plan = resolveEmbedPlan(nid, saved);
+    tab.temporaryProxy = temporaryProxy;
+    tab.configuredMode = getMountOpenMode(saved);
+    if (keepFrame) {
+      renderViewerBar();
+      return;
+    }
     tab.src = plan.src;
-    tab.configuredMode = plan.configuredMode;
     tab.effectiveMode = plan.effectiveMode;
     tab.mixedFallback = plan.mixedFallback;
     tab.remoteDirectProxy = plan.remoteDirectProxy;
     tab.isCrossOrigin = plan.isCrossOrigin;
     tab.loaded = false;
+    tab.uncovered = false;
     tab.showDirectHint = false;
     tab.directHintText = '';
     tab.directFixCmd = '';
@@ -1656,6 +1678,7 @@
     testModalUrl,
     saveModal,
     toggleActiveMode,
+    retryViaProxy,
     dismissDirectHint,
     copyDirectFixCmd,
     copyModalFixCmd,
