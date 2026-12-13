@@ -1648,11 +1648,13 @@
     }
     if (!visible.includes(curTab) && (opt.forceSwitch || !cur)) {
       const nextTab = visible[0];
-      if (opt.silentBoot) {
+      // Health responses may arrive after a web app is already on screen.
+      // Keep the background agent selection valid without leaving that app.
+      if (opt.silentBoot || webMode) {
         curTab = nextTab;
         document.querySelectorAll('.agent-tab').forEach((x) => x.classList.remove('active'));
         document.getElementById('tab-' + nextTab)?.classList.add('active');
-        replaceNavState(buildHash(curTab, cur, curNode));
+        if (!webMode) replaceNavState(buildHash(curTab, cur, curNode));
         syncClientLaunchUI();
       } else {
         switchTab(nextTab);

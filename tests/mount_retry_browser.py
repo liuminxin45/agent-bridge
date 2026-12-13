@@ -1,5 +1,6 @@
 """Run with Python + Playwright and Edge. All requests are fulfilled by the test."""
 import asyncio
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,6 +18,7 @@ async def verify(browser, width, theme):
     mount = {"name": "Test", "id": "app", "url": "http://127.0.0.1:3000/", "openMode": "direct"}
     requests, errors = [], []
     release = asyncio.Event()
+    health = asyncio.Event()
     page.on("pageerror", lambda e: errors.append(str(e)))
 
     async def serve(route):
@@ -39,6 +41,10 @@ async def verify(browser, width, theme):
         if u.path == "/api/mounts/test":
             requests.append("probe")
             return await route.fulfill(json={"ok": True, "reachable": True})
+        if u.path in ("/api/health", "/api/codex/health", "/api/workbuddy/health"):
+            await health.wait()
+            installed = u.path == "/api/codex/health"
+            return await route.fulfill(json={"installed": installed, "ok": installed})
         if request.method == "PATCH":
             requests.append("save")
             mount.update(request.post_data_json)
@@ -48,12 +54,14 @@ async def verify(browser, width, theme):
     await page.route("**/*", serve)
     await page.goto("http://bridge.test/static/ui-kit.html")
     assert await page.evaluate("!!window.ABUI")
-    await page.goto("http://bridge.test/#web", wait_until="domcontentloaded")
-    await expect(page.locator("#webMountsGrid .web-card")).to_have_count(1)
     await page.clock.install()
-    await page.evaluate("BridgeMounts.openTab('local','app')")
+    await page.goto("http://bridge.test/#web/local/app", wait_until="domcontentloaded")
     frame = page.locator("#webFrameHost iframe")
     await expect(frame).to_have_attribute("src", "http://bridge.test:3000/")
+    health.set()
+    await expect(page.locator("#tab-codex")).to_have_class(re.compile(r'\bactive\b'))
+    await expect(frame).to_be_visible()
+    assert page.url.endswith("#web/local/app"), page.url
     await page.evaluate("document.documentElement.dataset.theme = " + repr(theme))
     hint = page.locator("#webDirectHint")
     await page.clock.fast_forward(4600)
