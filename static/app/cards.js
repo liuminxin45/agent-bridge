@@ -180,7 +180,7 @@
             } else if (action === 'retry') {
               msg = '已重新发送上一条指令';
             }
-            if (a.toast) a.toast(msg);
+            if (a.toast) a.toast(a.queueDeliveryNotice?.(j, agent) || msg);
             if (action !== 'dismiss' && a.onRecoverStarted) a.onRecoverStarted(sid, action, j);
             if (a.reloadCurrentSilent) a.reloadCurrentSilent();
             else if (a.reloadCurrent) a.reloadCurrent();

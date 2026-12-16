@@ -89,6 +89,7 @@
   let liveExtrasSig = '';
   let showArchived = false;
   let curQueuedMsgs = [];
+  let queueRefreshGeneration = 0;
   let curPendingUserMessages = [];
   let curQueuePaused = false;
   let editingQueueId = '';
@@ -2601,6 +2602,7 @@
     const qSt = m.questionCard ? `${m.questionCard.interactionId}:${m.questionCard.status}:${m.questionCard.answered ? 1 : 0}` : '';
     const pSt = m.planReview ? `${m.planReview.interactionId || ''}:${m.planReview.status || ''}:${m.planReview.approved ? 1 : 0}:${(m.planReview.plan || '').length}` : '';
     const kind = isSystemNoticeMsg(m) ? 'notice' : (m.type || '');
+    const delivery = m.type === 'pendingUserMessage' && m.deliveryUnknown === false ? ':received' : '';
     const isStoppedPartial = Boolean(m.userStopped || (curInterruptedInfo && curInterruptedInfo.userStopped && msgData && msgData.length && msgData[msgData.length - 1] === m));
     const partSt = m.interruptedPartial ? (isStoppedPartial ? 'paused' : 'partial') : '';
     const stepsN = Math.max(Number(m.stepCount || 0), (m.steps || []).length);
@@ -2610,7 +2612,7 @@
     const isMsgLive = Boolean(m.role !== 'user' && m.status === 'inProgress' && isLiveExecutionActive() && msgData && msgData.length && msgData[msgData.length - 1] === m);
     const hasAtts = Boolean(m.attachments && m.attachments.length);
     const dispLen = m.role === 'user' ? cleanUserDisplayText(m.text || '', hasAtts).length : (m.text || '').length;
-    return `${m.role}|${kind}|${m.ts}|${dispLen}|${full.length}|${m.truncated ? 1 : 0}|${stepsN}|${stSum}|${isMsgLive ? 1 : 0}|${qSt}|${pSt}|${attSig}|${partSt}`;
+    return `${m.role}|${kind}${delivery}|${m.ts}|${dispLen}|${full.length}|${m.truncated ? 1 : 0}|${stepsN}|${stSum}|${isMsgLive ? 1 : 0}|${qSt}|${pSt}|${attSig}|${partSt}`;
   }
 
   function msgPlanSig(m, allowPlanSteps = true) {
@@ -2894,7 +2896,8 @@
       ts: m.ts || 0,
       showCopy: !!rawText,
       showQuote: !!rawText,
-      statusHtml: m.type === 'pendingUserMessage' ? '<span class="tag warn">待 Codex 确认</span>' :
+      statusHtml: m.type === 'pendingUserMessage'
+        ? (m.deliveryUnknown === false ? '<span class="tag sub">Codex 已接收</span>' : '<span class="tag warn">待 Codex 确认</span>') :
         (m.interruptedPartial ? (isStoppedPartial ? '<span class="tag sub">已暂停</span>' : '<span class="tag warn">中断保留</span>') : ''),
     });
     if (footerHtml) {
@@ -2934,7 +2937,8 @@
     const pendSlice = pendingMsgs.filter((p) => p.cid === cur);
     if (curTab === 'codex' && curPendingUserMessages.length) {
       const queuedIds = new Set(curQueuedMsgs.map((item) => item.id));
-      const seenMids = new Set([...pendSlice.map((p) => p.mid), ...visibleData.map((m) => m.submissionMid)]);
+      const seenMids = new Set([...pendSlice.map((p) => p.mid), ...visibleData.map((m) => m.submissionMid),
+        ...curQueuedMsgs.map((item) => item.mid)]);
       for (const submission of curPendingUserMessages) {
         if (queuedIds.has(submission.queueItemId) || seenMids.has(submission.mid)) continue;
         const entry = { ...submission, submissionMid: submission.mid, role: 'user', type: 'pendingUserMessage' };
@@ -3446,7 +3450,7 @@
       btn.title = '保存修改并放回队列 (Enter)';
       btn.setAttribute('aria-label', '保存并放回队列');
       btn.disabled = sending || !cur || busyQueueIds.has(editingQueueId) || editingNativeQueueItemChanged();
-    } else if (isRunning && hasInput) {
+    } else if ((isRunning || hasWaitingCodexMessages()) && hasInput) {
       btn.title = '加入待发送队列 (Enter)';
       btn.setAttribute('aria-label', '加入队列');
       btn.disabled = sending || !cur;
@@ -4428,35 +4432,66 @@
     }
   }
 
-  function isCodexNativeQueueReply(reply) {
-    return reply.transport === 'codex-queue' || reply.result?.transport === 'codex-queue';
+  // Sending, dispatching an existing item and recovering a turn wrap the
+  // delivery receipt differently. A queue receipt never proves a turn started.
+  function queueDeliveryNotice(reply, tab = curTab) {
+    const result = reply?.sendResult || reply?.result || reply;
+    if (reply?.deliveryUnknown || result?.deliveryUnknown) return '等待 Codex 确认，请勿重复发送';
+    if (reply?.transport === 'codex-queue' || result?.transport === 'codex-queue') {
+      return (reply.queued ?? result.queued) ? 'Codex 已接收，等待执行' : 'Codex 已接收';
+    }
+    if (reply?.queued || result?.queued) return tab === 'codex' ? '已加入桥接队列，等待投递' : '已加入队列';
+    return '';
   }
 
-  function applyCodexNativeQueueStatus(reply, id, startedAt) {
-    const submission = reply.submission || reply.result?.submission;
+  function applyQueuedDelivery(reply, id, startedAt = 0) {
+    const result = reply.sendResult || reply.result || reply;
+    const submission = reply.submission || result.submission;
     if (submission?.mid && !curPendingUserMessages.some((m) => m.mid === submission.mid)) {
       curPendingUserMessages = [...curPendingUserMessages, submission].sort((a, b) => a.ts - b.ts);
     }
-    const live = reply.live || curLive;
+    const live = reply.live || result.live || (curLive === 'interrupted' ? 'idle' : curLive);
     if (!isOldCodexDesktopStatus(curNode, curTab, id, live, startedAt)) {
+      const wasRunning = isSessionRunningState(curLive);
       curLive = live;
-      curLiveSource = reply.liveSource ?? (isSessionRunningState(curLive) ? 'desktop' : '');
+      curLiveSource = reply.liveSource ?? result.liveSource ?? (isSessionRunningState(live) ? curLiveSource : '');
+      curInterruptedInfo = null;
+      window.curInterruptedReason = '';
       if (isSessionRunningState(curLive)) {
-        curLastActivityTs = Date.now();
+        if (!wasRunning) curLastActivityTs = Date.now();
         resetSseBackoff();
         syncSseStream();
       }
       updateStopAndLiveUI();
     }
+    const queuedMessages = reply.queuedMessages || result.queuedMessages;
+    const queuePaused = reply.queuePaused ?? result.queuePaused;
+    applyQueueSyncFromResponse(curNode, curTab, id, { queuedMessages, queuePaused });
+    renderMsgs();
     const node = curNode;
     const tab = curTab;
-    for (const delay of [1200, 3000, 6000]) {
+    const generation = ++queueRefreshGeneration;
+    // A desktop writer can pick up a native item several seconds after add.
+    // Follow this burst with normal polling, coalescing consecutive sends.
+    for (const delay of tab === 'codex' ? [750, 2500, 6000, 10000, 15000] : [750, 2500]) {
       setTimeout(() => {
-        if (cur !== id || curNode !== node || curTab !== tab) return;
+        if (generation !== queueRefreshGeneration || !currentQueueSession(node, tab, id) || document.hidden || webMode) return;
+        if (delay > 2500 && (isSessionRunningState(curLive) || curQueuePaused ||
+            (!curQueuedMsgs.length && !curPendingUserMessages.length))) return;
         loadConv(id, { silent: true });
-        if (delay !== 1200) loadList({ silent: true, force: true });
+        if (delay === 2500) loadList({ silent: true, force: true });
       }, delay);
     }
+  }
+
+  function handleQueuedDispatch(node, tab, id, reply) {
+    const notice = queueDeliveryNotice(reply, tab);
+    if (!notice) return false;
+    if (currentQueueSession(node, tab, id)) {
+      applyQueuedDelivery(reply, id);
+      toast(notice);
+    }
+    return true;
   }
 
   function syncSseStream() {
@@ -5664,14 +5699,15 @@
   function updateComposerHint() {
     const ta = document.getElementById('inp');
     if (!ta) return;
+    const queueNext = cur && (isSessionRunningState(curLive) || hasWaitingCodexMessages());
     const editingNow = (typeof isEditingQueueActive === 'function' && isEditingQueueActive());
     if (editingNow) {
       ta.placeholder = (isMobile() || isCoarsePointer())
         ? '编辑排队消息…'
         : '编辑排队消息… (Enter 保存并放回队列，Esc 取消)';
     } else if (isMobile() || isCoarsePointer()) {
-      ta.placeholder = (cur && isSessionRunningState(curLive)) ? '输入排队消息…' : '输入指令…';
-    } else if (cur && isSessionRunningState(curLive)) {
+      ta.placeholder = queueNext ? '输入排队消息…' : '输入指令…';
+    } else if (queueNext) {
       ta.placeholder = '输入排队消息… (Enter 加入队列，Shift+Enter 换行)';
     } else {
       ta.placeholder = '输入指令… (Enter 发送，Shift+Enter 换行)';
@@ -6189,26 +6225,24 @@
           await BridgeIDB.saveOutbox(q);
           await syncOutboxUI();
           const nextId = (j.id && j.id !== it.cid) ? j.id : it.cid;
-          const nativeQueue = isCodexNativeQueueReply(j);
-          if (nextId !== it.cid && cur === it.cid) {
+          const queued = queueDeliveryNotice(j);
+          if (nextId !== it.cid && cur === it.cid && it.url === nodePath(apiBase().send)) {
             cur = nextId;
             replaceNavState(buildHash(curTab, cur, curNode), !!(history.state && history.state.fromList));
           }
-          if (p && nativeQueue) pendingMsgs = pendingMsgs.filter((msg) => msg !== p);
+          if (p && queued) pendingMsgs = pendingMsgs.filter((msg) => msg !== p);
           else if (p) { p.cid = nextId; p.done = true; p.queued = false; p.ts = Date.now(); }
-          if (cur === nextId && (!nativeQueue || it.url === nodePath(apiBase().send))) {
-            if (nativeQueue) {
-              applyCodexNativeQueueStatus(j, nextId, startedAt);
-              const { queuedMessages, queuePaused } = j;
-              applyQueueSyncFromResponse(curNode, curTab, nextId, { queuedMessages, queuePaused });
+          if (cur === nextId && it.url === nodePath(apiBase().send)) {
+            if (queued) {
+              applyQueuedDelivery(j, nextId, startedAt);
             } else {
               curLive = 'running';
               clearTurnPlanTransientState(nextId);
               updateStopAndLiveUI();
               syncSseStream();
               setTimeout(() => loadConv(nextId, { silent: true }), 700);
+              renderMsgs();
             }
-            renderMsgs();
           }
           loadList({ silent: true, force: true });
         } else {
@@ -6255,6 +6289,22 @@
 
   function isNativeQueueItem(it) {
     return Boolean(it && it.source === 'codex-native');
+  }
+
+  function hasWaitingCodexMessages() {
+    return curTab === 'codex' && curQueuedMsgs.length > 0;
+  }
+
+  function pendingCodexDuplicate(text, attachmentIds) {
+    if (curTab !== 'codex') return false;
+    const matches = (item) => {
+      if (String(item.text || '').trim() !== text) return false;
+      const atts = item.attMetas?.length ? item.attMetas : (item.attachments || []);
+      return (item.attCount || atts.length) === attachmentIds.length &&
+        atts.every((a, i) => (a.id || a) === attachmentIds[i]);
+    };
+    return curPendingUserMessages.some((m) => m.deliveryUnknown && matches(m)) ||
+      curQueuedMsgs.some((item) => item.mid && item.canStart === false && matches(item));
   }
 
   function isQueueItemReadonly(it) {
@@ -6308,9 +6358,12 @@
     return Array.isArray(curQueuedMsgs) && curQueuedMsgs.some(isBridgeQueueItem);
   }
 
-  function queueItemMetaPillsHtml(it) {
+  function queueItemMetaPillsHtml(it, mixedQueue) {
     if (!it) return '';
     const pills = [];
+    if (mixedQueue) {
+      pills.push(`<span class="qt-meta-pill">${isNativeQueueItem(it) ? 'Codex 已接收' : '等待投递'}</span>`);
+    }
     const ctxs = Array.isArray(it.contexts) ? it.contexts : [];
     const icoAt = UI.icon('at', { size: 10 });
     const icoClip = UI.icon('clip', { size: 10 });
@@ -6446,6 +6499,8 @@
     const mutableItems = curQueuedMsgs.filter(isBridgeQueueItem);
     const hasNative = curQueuedMsgs.some(isNativeQueueItem);
     const allNative = hasNative && curQueuedMsgs.every(isNativeQueueItem);
+    const bridgeOnly = curTab === 'codex' && !hasNative;
+    const waitingForOwner = curTab === 'codex' && mutableItems[0]?.canStart === false;
     const icoPause = UI.icon('pause', { size: 12 });
     const icoPlay = UI.icon('play', { size: 12 });
     const itemsHtml = curQueuedMsgs.map((it, idx) => {
@@ -6464,7 +6519,7 @@
       let steerTitle = runningNow ? '中断当前步骤并立即执行此消息' : '立即发送此排队消息';
       if (isOpt) steerTitle = '正在同步到服务端队列，请稍候';
       if (!canSend) steerTitle = runningNow ? '当前回合由 Codex 执行，结束后可发送' : 'Codex 暂不可启动此消息';
-      const bodyHtml = `<div class="qt-body"><span class="qt-text" title="${esc(displayTxt)}">${esc(displayTxt)}</span>${queueItemMetaPillsHtml(it)}</div>`;
+      const bodyHtml = `<div class="qt-body"><span class="qt-text" title="${esc(displayTxt)}">${esc(displayTxt)}</span>${queueItemMetaPillsHtml(it, hasNative && !allNative)}</div>`;
       if (readOnly) {
         return `<div class="qt-item is-native" data-qid="${esc(qid)}" draggable="false">` +
           `<span class="qt-idx">#${idx + 1}</span>` +
@@ -6485,18 +6540,20 @@
         `<span class="qt-acts">${actsHtml}</span>` +
         `</div>`;
     }).join('');
-    const statePillHtml = trayBusy
-      ? '<span class="qt-state-pill is-syncing">恢复中…</span>'
-      : (allNative
-          ? `<span class="qt-state-pill">${runningNow ? '等待当前回合完成' : '待执行'}</span>`
-          : (curQueuePaused ? '<span class="qt-state-pill">已暂停</span>' : ''));
+    const title = allNative ? 'Codex 已接收' : (hasNative ? '排队消息' : (bridgeOnly ? '桥接队列' : '待发送队列'));
+    let state = '';
+    if (trayBusy) state = '恢复中…';
+    else if (allNative) state = runningNow ? '等待当前回合完成' : '等待执行';
+    else if (curQueuePaused) state = hasNative ? '桥接已暂停' : '已暂停';
+    else if (bridgeOnly) state = waitingForOwner ? '等待桌面端释放会话' : '等待投递';
+    const statePillHtml = state ? `<span class="qt-state-pill${trayBusy ? ' is-syncing' : ''}">${state}</span>` : '';
     let pauseCtrlHtml = '';
     if (!trayBusy && mutableItems.length > 0) {
       if (curQueuePaused) {
         if (!recoverCardOn) {
           pauseCtrlHtml = `<button type="button" class="qt-icon-btn" title="恢复队列并发送下一条" aria-label="恢复队列" onclick="resumeQueuedTurns()">${icoPlay}</button>`;
         }
-      } else if (runningNow) {
+      } else if (runningNow || waitingForOwner) {
         pauseCtrlHtml = `<button type="button" class="qt-icon-btn" title="暂停队列自动发送" aria-label="暂停队列" onclick="pauseQueuedTurns()">${icoPause}</button>`;
       } else if (!recoverCardOn) {
         pauseCtrlHtml = `<button type="button" class="qt-icon-btn" title="立即发送队列中的下一条" aria-label="发送队列" onclick="resumeQueuedTurns()">${icoPlay}</button>`;
@@ -6508,7 +6565,7 @@
       : '';
     tray.innerHTML =
       `<div class="qt-head">` +
-      `<span class="qt-head-left">${ICON_CLOCK_SM}<span>待发送队列</span>${statePillHtml}</span>` +
+      `<span class="qt-head-left" role="status">${ICON_CLOCK_SM}<span>${title}</span>${statePillHtml}</span>` +
       headRightHtml +
       `</div>` +
       `<div class="qt-list">${itemsHtml}</div>`;
@@ -6880,6 +6937,7 @@
         }),
       });
       if (j && j.ok) {
+        if (handleQueuedDispatch(nodeSnap, tabSnap, cidSnap, j)) return;
         if (cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
           if (Array.isArray(j.queuedMessages)) curQueuedMsgs = j.queuedMessages;
           if (typeof j.queuePaused === 'boolean') curQueuePaused = j.queuePaused;
@@ -7158,6 +7216,7 @@
         body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'resume' }),
       });
       if (j && j.ok) {
+        if (handleQueuedDispatch(nodeSnap, tabSnap, cidSnap, j)) return;
         const dItem = j.dispatchedItem || (j.dispatched ? j.item : null);
         if (cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
           if (Array.isArray(j.queuedMessages)) curQueuedMsgs = j.queuedMessages;
@@ -7207,6 +7266,7 @@
     try {
       const j = await postQueueItemAction(node, tab, sid, action, it);
       if (!currentQueueSession(node, tab, sid)) return;
+      if (j?.ok && handleQueuedDispatch(node, tab, sid, j)) return;
       applyQueueSyncFromResponse(node, tab, sid, j);
       if (j?.ok) {
         toast(action === 'remove' ? '已删除排队消息' : (j.steered ? '已引导当前回合' : 'Codex 已受理'));
@@ -7248,6 +7308,7 @@
         body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'steer', itemId: qid }),
       });
       if (j && j.ok) {
+        if (handleQueuedDispatch(nodeSnap, tabSnap, cidSnap, j)) return;
         if (cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
           if (typeof j.queuePaused === 'boolean') curQueuePaused = j.queuePaused;
           if (Array.isArray(j.queuedMessages)) curQueuedMsgs = j.queuedMessages;
@@ -7326,6 +7387,10 @@
     if (rawUserText) combinedParts.push(rawUserText);
     else if (hasPlanRev) combinedParts.push('请按上述引用调整计划');
     const text = combinedParts.join('\n\n').trim();
+    if (pendingCodexDuplicate(text, attIds)) {
+      toast('这条消息仍在等待处理，未重复发送');
+      return;
+    }
 
     closePopMenus();
     sending = true;
@@ -7334,7 +7399,8 @@
     window.curInterruptedReason = '';
     const sendCur = cur;
     const sendNode = curNode;
-    const isQueueCandidate = Boolean(isSessionRunningState(curLive) && !wantSteer && !wantInterrupt);
+    const sendTab = curTab;
+    const isQueueCandidate = Boolean((isSessionRunningState(curLive) || hasWaitingCodexMessages()) && !wantSteer && !wantInterrupt);
     const btn = document.getElementById('sendBtn');
     if (btn && !isQueueCandidate) btn.disabled = true;
     ta.value = '';
@@ -7399,7 +7465,8 @@
           if (wantSteer) bodyObj.steer = true;
           if (wantInterrupt) bodyObj.interrupt = true;
           startedAt = performance.now();
-          j = await api(apiBase().send, {
+          j = await api(AGENTS[sendTab].send, {
+            nodeId: sendNode,
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(bodyObj),
             signal: ctl.signal,
@@ -7418,9 +7485,9 @@
         const nextId = (j.id && j.id !== sendCur) ? j.id : sendCur;
         if (nextId !== sendCur) {
           pend.cid = nextId;
-          try { localStorage.removeItem(draftKey(sendCur)); } catch (e) {}
-          const oldSessKey = getSessionDraftKey(curNode, curTab, sendCur);
-          const newSessKey = getSessionDraftKey(curNode, curTab, nextId);
+          try { localStorage.removeItem(draftStorageKey(sendNode, sendTab, sendCur)); } catch (e) {}
+          const oldSessKey = getSessionDraftKey(sendNode, sendTab, sendCur);
+          const newSessKey = getSessionDraftKey(sendNode, sendTab, nextId);
           if (activeUploadsBySession.has(oldSessKey)) {
             const movedTasks = activeUploadsBySession.get(oldSessKey) || [];
             activeUploadsBySession.delete(oldSessKey);
@@ -7429,7 +7496,7 @@
               activeUploadsBySession.set(newSessKey, (activeUploadsBySession.get(newSessKey) || []).concat(movedTasks));
             }
           }
-          if (cur === sendCur) {
+          if (currentQueueSession(sendNode, sendTab, sendCur)) {
             cur = nextId;
             replaceNavState(buildHash(curTab, cur, curNode), !!(history.state && history.state.fromList));
           }
@@ -7437,63 +7504,43 @@
         }
         pend.done = true; pend.ts = Date.now();
         pend.serverQueued = !!(j.steered || j.interrupted);
-        const isCodexNativeQueue = isCodexNativeQueueReply(j);
-        if (typeof j.queuePaused === 'boolean') curQueuePaused = j.queuePaused;
-        if (j.queued) {
-          if (!isQueueCandidate) pendingMsgs = pendingMsgs.filter((p) => p !== pend);
-          if (cur === nextId) {
-            if (Array.isArray(j.queuedMessages)) {
-              curQueuedMsgs = j.queuedMessages;
-            } else {
-              removeOptQueue();
-              if (j.queueItem) curQueuedMsgs.push(j.queueItem);
-            }
-            queueMutVer++;
-            syncHotTranscriptQueue(curNode, curTab, nextId, curQueuedMsgs, curQueuePaused);
-            renderQueuedTray();
-            if (!isCodexNativeQueue && !isQueueCandidate) renderMsgs();
-          }
-        } else {
-          if (isQueueCandidate) {
+        const queueNotice = queueDeliveryNotice(j, sendTab);
+        if (queueNotice) {
+          pendingMsgs = pendingMsgs.filter((p) => p !== pend);
+          if (currentQueueSession(sendNode, sendTab, nextId)) {
             removeOptQueue();
-            if (Array.isArray(j.queuedMessages)) curQueuedMsgs = j.queuedMessages;
+            if (!Array.isArray(j.queuedMessages)) {
+              j.queuedMessages = j.queueItem ? curQueuedMsgs.concat(j.queueItem) : curQueuedMsgs;
+            }
+            applyQueuedDelivery(j, nextId, startedAt);
+          }
+          toast(queueNotice);
+          return;
+        }
+        if (isQueueCandidate) pendingMsgs.push(pend);
+        if (currentQueueSession(sendNode, sendTab, nextId)) {
+          removeOptQueue();
+          if (typeof j.queuePaused === 'boolean') curQueuePaused = j.queuePaused;
+          if (Array.isArray(j.queuedMessages)) curQueuedMsgs = j.queuedMessages;
+          if (isQueueCandidate || Array.isArray(j.queuedMessages)) {
             queueMutVer++;
-            syncHotTranscriptQueue(curNode, curTab, nextId, curQueuedMsgs, curQueuePaused);
-            if (cur === nextId) renderQueuedTray();
-            pendingMsgs.push(pend);
-            if (cur === nextId) {
-              renderMsgs();
-              scrollToBottom(true);
-            }
-          } else {
-            if (Array.isArray(j.queuedMessages)) {
-              curQueuedMsgs = j.queuedMessages;
-              queueMutVer++;
-              syncHotTranscriptQueue(curNode, curTab, nextId, curQueuedMsgs, curQueuePaused);
-              renderQueuedTray();
-            }
-            if (cur === nextId) renderMsgs();
+            syncHotTranscriptQueue(sendNode, sendTab, nextId, curQueuedMsgs, curQueuePaused);
+            renderQueuedTray();
           }
-        }
-        toast(isCodexNativeQueue ? '已加入 Codex 桌面端队列' : (j.steered ? '已引导当前回合' : (j.queued ? '已加入队列' : (j.interrupted ? '已切换引导指令' : '已发送'))));
-        if (cur === nextId) {
-          if (isCodexNativeQueue) {
-            if (sendNode === curNode && curTab === 'codex') {
-              applyCodexNativeQueueStatus(j, nextId, startedAt);
-              renderMsgs();
-              scrollToBottom(true);
-            }
-          } else {
-            curLive = 'running';
-            curLiveSource = 'bridge';
-            curLastActivityTs = Date.now();
-            resetSseBackoff();
-            updateStopAndLiveUI();
-            syncSseStream();
+          renderMsgs();
+          if (isQueueCandidate) scrollToBottom(true);
+          if (!isOldCodexDesktopStatus(sendNode, sendTab, nextId, j.live, startedAt)) {
+            curLive = sendTab === 'codex' && j.live ? j.live : 'running';
+            curLiveSource = j.liveSource ?? (isSessionRunningState(curLive) ? 'bridge' : '');
+            curLastActivityTs = isSessionRunningState(curLive) ? Date.now() : 0;
           }
+          resetSseBackoff();
+          updateStopAndLiveUI();
+          syncSseStream();
         }
-        setTimeout(() => { if (cur === nextId) loadConv(nextId, { silent: true }); }, 750);
-        setTimeout(() => { if (cur === nextId) loadConv(nextId, { silent: true }); loadList({ silent: true, force: true }); }, 2500);
+        toast(j.steered ? '已引导当前回合' : (j.interrupted ? '已切换引导指令' : '已发送'));
+        setTimeout(() => { if (currentQueueSession(sendNode, sendTab, nextId)) loadConv(nextId, { silent: true }); }, 750);
+        setTimeout(() => { if (currentQueueSession(sendNode, sendTab, nextId)) loadConv(nextId, { silent: true }); loadList({ silent: true, force: true }); }, 2500);
       } else {
         if (isQueueCandidate) {
           removeOptQueue();
@@ -7522,7 +7569,7 @@
           pend.ts = Date.now();
           if (cur === sendCur) renderMsgs();
         }
-        toast('会话启动较慢，后台正在处理…');
+        toast('发送结果待确认，正在同步会话');
         setTimeout(() => {
           if (cur === sendCur) loadConv(sendCur, { silent: true });
           loadList({ silent: true, force: true });
@@ -7550,7 +7597,7 @@
           }
           if (window.BridgeIDB) {
             const q = await BridgeIDB.getOutbox();
-            q.push({ mid, cid: sendCur, text, attachments: attIds, url: nodePath(apiBase().send), ts: Date.now() });
+            q.push({ mid, cid: sendCur, text, attachments: attIds, url: nodeApiPath(sendNode, AGENTS[sendTab].send), ts: Date.now() });
             await BridgeIDB.saveOutbox(q);
             await syncOutboxUI();
           }
@@ -8877,7 +8924,7 @@
   // Export clean shared API to BridgeCards & BridgeWebhooks
   window.BridgeApp = {
     esc, md, api, nodePath, toast, copyPlainText, switchNode, loadList, checkAllHealth, loadQuota,
-    launchAgentClient,
+    launchAgentClient, queueDeliveryNotice,
     jumpToSession,
     getCurTab: () => curTab,
     getNodeList: () => nodeList,
@@ -8908,6 +8955,11 @@
     },
     onRecoverStarted: (sid, action, j) => {
       if (sid && sid === cur) {
+        if (queueDeliveryNotice(j)) {
+          curSendErr = null;
+          applyQueuedDelivery(j, sid);
+          return;
+        }
         if (j && Array.isArray(j.queuedMessages)) curQueuedMsgs = j.queuedMessages;
         if (j && typeof j.queuePaused === 'boolean') curQueuePaused = j.queuePaused;
         queueMutVer++;

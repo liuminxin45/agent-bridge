@@ -1,4 +1,4 @@
-"""Read and edit Codex-owned pending messages via its app-server protocol."""
+"""Submit and manage Codex-owned pending messages via its app-server protocol."""
 
 import json
 import queue
@@ -138,19 +138,49 @@ def _connection(executable, env, timeout):
             process.stdout.close()
 
 
+def _matches_submission(item, client_id, inputs):
+    """Verify an add acknowledgement without comparing local files to inline data."""
+    if (not isinstance(item, dict) or item.get("clientUserMessageId") != client_id
+            or not isinstance(item.get("id"), str) or not item["id"].strip()):
+        return False
+    received = item.get("input")
+    if not isinstance(received, list) or len(received) != len(inputs):
+        return False
+    for sent, saved in zip(inputs, received):
+        if not isinstance(saved, dict):
+            return False
+        if sent["type"] == "localImage" and saved.get("type") == "image":
+            # Codex can materialize a local image when persisting the queue.
+            if not (saved.get("url") or saved.get("fileId")):
+                return False
+        elif any(saved.get(key) != value for key, value in sent.items()):
+            return False
+    return True
+
+
 def queue_operation(executable, thread_id, action, item_id=None, *,
-                    inputs=None, expected_input=None, env=None, timeout=12):
+                    client_id=None, inputs=None, expected_input=None, env=None, timeout=12):
     """Run queue RPCs without resuming the thread or acquiring its writer lock.
 
     The protocol has no revision parameter. Checking the previous input detects
     edits already visible when the request starts. Codex owns any concurrent
     removal or dispatch. A missing acknowledgement is never retried here.
     """
-    if action not in ("list", "update", "delete"):
+    if action not in ("list", "add", "update", "delete"):
         raise ValueError("unsupported Codex queue operation")
     if not executable or not isinstance(thread_id, str) or not thread_id:
         raise QueueRPCError("unavailable", "QUEUE_RPC_UNAVAILABLE", "无法定位 Codex 队列")
-    if action != "list" and (not isinstance(item_id, str) or not item_id):
+    if action == "add":
+        if not isinstance(client_id, str) or not client_id.strip():
+            raise ValueError("missing Codex client message ID")
+        if item_id is not None or expected_input is not None:
+            raise ValueError("cannot add to an existing Codex queue item")
+        if not isinstance(inputs, list) or not inputs or not all(
+            isinstance(block, dict) and isinstance(block.get("type"), str) and block["type"]
+            for block in inputs
+        ):
+            raise ValueError("invalid Codex queue input")
+    if action in ("update", "delete") and (not isinstance(item_id, str) or not item_id):
         raise ValueError("missing Codex queue item ID")
     if action == "update" and (not isinstance(inputs, list) or not inputs):
         raise ValueError("missing replacement queue input")
@@ -159,6 +189,12 @@ def queue_operation(executable, thread_id, action, item_id=None, *,
     with _connection(executable, env, timeout) as call:
         if action == "list":
             return call("thread/queue/list", params)
+        if action == "add":
+            params.update(clientUserMessageId=client_id, input=inputs)
+            result = call("thread/queue/add", params, mutation=True)
+            if not _matches_submission(result.get("queuedSubmission"), client_id, inputs):
+                raise QueueRPCError("unknown", "QUEUE_OUTCOME_UNKNOWN", "Codex 返回了无法核对的入队回执")
+            return result
 
         if expected_input is not None:
             cursor = None

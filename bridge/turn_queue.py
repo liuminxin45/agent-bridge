@@ -211,6 +211,12 @@ class TurnQueueManager:
         with self._lock:
             return self._public_list_locked(k)
 
+    def pending_sessions(self, agent):
+        """List durable, unpaused queues to resume after a clean restart."""
+        with self._lock:
+            return [sid for (ag, sid), items in self._queues.items()
+                    if ag == agent and items and (ag, sid) not in self._paused]
+
     def is_paused(self, agent, sid):
         k = self._key(agent, sid)
         with self._lock:

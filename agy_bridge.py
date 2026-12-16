@@ -226,6 +226,9 @@ def _queue_state_dict(agent, sid):
     items = _turn_q().list_items(agent, sid)
     if ag == "codex" and sid:
         native = _codex_native_queue_items(sid)
+        if items and not _codex_is_running(sid) and _codex_writer_lock_held(sid):
+            for item in items:
+                item.update(canStart=False, canSteer=False)
         if native:
             items = native + list(items or ())
     return {
@@ -242,6 +245,14 @@ def _emit_queue_state(agent, sid, ev_type="queue_updated", **extra):
     elif agent == "agy":
         _agy_stream_emit(sid, payload)
     return snapshot["queuedMessages"]
+
+
+def _notify_queue_dispatch(agent, sid, item, result):
+    if result.get("queued") or result.get("transport") == "codex-queue":
+        _emit_queue_state(agent, sid, "queue_updated")
+        return False
+    _emit_queue_state(agent, sid, "queued_dispatched", item=item)
+    return True
 
 
 def _is_agent_busy(agent, sid):
@@ -287,6 +298,11 @@ def _dispatch_queued_item(agent, sid, item, steer=False):
     if isinstance(res, dict) and res.get("ok") is False:
         raise RuntimeError(res.get("error") or "发送排队消息失败")
     _turn_clear_interrupted(ag, sid)
+    if ag == "codex" and res.get("transport") == "codex-queue" and _turn_q().list_items(ag, sid):
+        if res.get("deliveryUnknown"):
+            _turn_q().set_paused(ag, sid, True)
+        elif not _turn_q().is_paused(ag, sid):
+            _ensure_external_queue_watcher(ag, sid)
     return res
 
 
@@ -304,30 +320,44 @@ def _ensure_external_queue_watcher(agent, sid):
     def _watch():
         try:
             idle_streak = 0
+            lock_retries = 0
             while True:
                 if (ag == "agy" and _agy_is_running(sid)) or (ag == "codex" and _codex_is_running(sid)):
                     return
                 if not _turn_q().list_items(ag, sid) or _turn_q().is_paused(ag, sid):
                     return
-                if not _is_agent_busy(ag, sid):
+                # A desktop writer consumes native queue items itself, even
+                # while a turn is running. Never try to take its writer lock.
+                desktop = ag == "codex" and _codex_writer_lock_held(sid)
+                if desktop or not _is_agent_busy(ag, sid):
                     idle_streak += 1
                     if idle_streak >= 2:
                         nxt, _ = _turn_q().pop_next_if_unpaused(ag, sid)
-                        _emit_queue_state(ag, sid, "queue_updated")
                         if nxt:
                             try:
-                                _dispatch_queued_item(ag, sid, nxt, steer=False)
-                                _emit_queue_state(ag, sid, "queued_dispatched", item=_turn_q().to_public(nxt))
+                                result = _dispatch_queued_item(ag, sid, nxt, steer=False)
                             except _CodexDesktopLocked:
                                 _turn_q().restore_front(ag, sid, nxt)
+                                lock_retries += 1
+                                if lock_retries >= 3:
+                                    _turn_q().set_paused(ag, sid, True)
+                                    _emit_queue_state(ag, sid, "queue_updated")
+                                    diag_log("WARN", "turn", "codex.delivery_paused", sid=sid)
+                                    return
                                 _emit_queue_state(ag, sid, "queue_updated")
                                 idle_streak = 0
-                                time.sleep(5)
+                                time.sleep(5 * lock_retries)
                                 continue
                             except Exception:
                                 _turn_q().restore_front(ag, sid, nxt)
                                 _turn_q().set_paused(ag, sid, True)
                                 _emit_queue_state(ag, sid, "queue_updated")
+                                return
+                            if ag == "codex" and result.get("transport") == "codex-queue":
+                                lock_retries = 0
+                                _emit_queue_state(ag, sid, "queue_updated")
+                                continue
+                            _emit_queue_state(ag, sid, "queued_dispatched", item=_turn_q().to_public(nxt))
                         elif _turn_q().list_items(ag, sid):
                             # The oldest item can be temporarily held by the editor.
                             time.sleep(0.8)
@@ -1862,14 +1892,14 @@ def session_recover(agent, sid, action, prompt=""):
             _emit_queue_state(agent, sid, "queue_updated")
             _diag().warn("turn", "turn.recover", agent=agent, sid=sid, action="resume_queue", ok=False, err=str(rec_err))
             raise
-        _emit_queue_state(agent, sid, "queued_dispatched", item=pub_nxt)
-        _diag().info("turn", "turn.recover", agent=agent, sid=sid, action="resume_queue", ok=True, dispatched=True, item_id=pub_nxt.get("id"))
+        dispatched = _notify_queue_dispatch(agent, sid, pub_nxt, res)
+        _diag().info("turn", "turn.recover", agent=agent, sid=sid, action="resume_queue", ok=True, dispatched=dispatched, item_id=pub_nxt.get("id"))
         return {
             "ok": True,
             "id": res.get("id", sid),
             "agent": agent,
             "action": "resume_queue",
-            "dispatched": True,
+            "dispatched": dispatched,
             "item": pub_nxt,
             "dispatchedItem": pub_nxt,
             "result": res,
@@ -6018,6 +6048,8 @@ def _codex_writer_locked_tids():
 
 def _codex_writer_lock_held(tid):
     """Distinguish a live writer from a lock file left behind after exit."""
+    if not isinstance(tid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", tid):
+        return False
     path = os.path.join(CODEX_WRITER_LOCKS_DIR, tid + ".lock")
     try:
         if os.name == "nt":
@@ -6068,12 +6100,83 @@ def _codex_submission_fingerprint(text, attachments):
 
 
 def _codex_public_submission(rec):
-    return {k: rec[k] for k in ("mid", "ts", "text", "attachments", "queueItemId")}
+    return {k: rec[k] for k in ("mid", "ts", "text", "attachments", "queueItemId", "deliveryUnknown") if k in rec}
 
 
 def _codex_submissions(tid):
     with _CODEX_SUBMISSIONS_LOCK:
         return safe_json_load(CODEX_SUBMISSIONS_PATH, {}).get(tid, [])
+
+
+def _codex_save_submission(tid, receipt, *, forget=False):
+    """Write ahead of add. A lost acknowledgement must never cause another add."""
+    with _CODEX_SUBMISSIONS_LOCK:
+        store = safe_json_load(CODEX_SUBMISSIONS_PATH, {})
+        rows = [r for r in store.get(tid, []) if r["mid"] != receipt["mid"]]
+        if not forget:
+            rows.append(receipt)
+        store[tid] = rows[-80:]
+        atomic_json_save(CODEX_SUBMISSIONS_PATH, store)
+
+
+def _codex_native_delivery(tid, receipt):
+    state = _queue_state_dict("codex", tid)
+    items = state["queuedMessages"]
+    item = next((row for row in items if row["id"] == receipt["queueItemId"]
+                 or (receipt.get("clientId") and row.get("clientId") == receipt["clientId"])), None)
+    if item and receipt.get("deliveryUnknown"):
+        receipt.update(queueItemId=item["id"], deliveryUnknown=False)
+        try:
+            _codex_save_submission(tid, receipt)
+        except OSError:
+            diag_log("WARN", "turn", "codex.receipt_update_failed", sid=tid)
+    return {
+        "id": tid, "transport": "codex-queue", "queued": bool(item),
+        "deliveryUnknown": bool(receipt.get("deliveryUnknown")),
+        "submission": _codex_public_submission(receipt), "queueItem": item,
+        **state,
+    }
+
+
+def _codex_submit_to_owner(tid, mid, blocks, text, metas, raw_text, contexts):
+    """Use the shared native queue without resuming, steering or replacing its writer."""
+    from bridge.codex_native_queue import QueueRPCError, queue_operation
+
+    mid = mid or uuid.uuid4().hex
+    client_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"agent-bridge:codex:{tid}:{mid}"))
+    receipt = {
+        "mid": mid, "clientId": client_id, "ts": int(time.time() * 1000),
+        "text": text, "attachments": _turn_q()._sanitize_att_metas(metas),
+        "rawText": raw_text if raw_text is not None else text, "contexts": list(contexts or []),
+        "fingerprint": _codex_submission_fingerprint(text, metas),
+        "queueItemId": "", "deliveryUnknown": True,
+    }
+    inputs = [{**b, "text_elements": []} if b.get("type") == "text" else b for b in blocks]
+    exe = resolve_codex_exe()
+    _codex_save_submission(tid, receipt)
+    try:
+        ack = queue_operation(exe, tid, "add", client_id=client_id, inputs=inputs)
+    except QueueRPCError as exc:
+        if exc.stage != "unknown":
+            # Only an explicit rejection or pre-send failure permits a retry.
+            _codex_save_submission(tid, receipt, forget=True)
+            diag_log("WARN", "turn", "codex.queue_unavailable", sid=tid, code=exc.code)
+            raise _CodexDesktopLocked("Codex 暂未接收消息，已保留在桥接队列") from exc
+        diag_log("WARN", "turn", "codex.queue_ack_unknown", sid=tid)
+    else:
+        receipt.update(queueItemId="cxq_" + ack["queuedSubmission"]["id"], deliveryUnknown=False)
+        try:
+            _codex_save_submission(tid, receipt)
+        except OSError:
+            # The persisted intent still blocks resends and identifies the item.
+            diag_log("WARN", "turn", "codex.receipt_update_failed", sid=tid)
+        diag_log("INFO", "turn", "codex.queued_native", sid=tid, atts=len(metas))
+    _COLLECT_CACHE["ts"] = 0
+    result = _codex_native_delivery(tid, receipt)
+    _codex_stream_emit(tid, {"type": "queue_updated", "queuedMessages": result["queuedMessages"],
+                             "queuePaused": result["queuePaused"]})
+    _ensure_codex_native_watcher(tid)
+    return result
 
 
 def _codex_unconfirmed_submissions(tid, messages):
@@ -6082,14 +6185,34 @@ def _codex_unconfirmed_submissions(tid, messages):
         return []
     earliest = min(rec["ts"] for rec in receipts)
     by_fingerprint = {}
+    by_client = {}
     for msg in messages:
         ts = int(msg.get("ts") or 0)
-        if msg.get("role") == "user" and ts >= earliest:
+        if msg.get("role") == "user" and msg.get("codexClientId"):
+            by_client[msg["codexClientId"]] = msg
+        elif msg.get("role") == "user" and ts >= earliest:
             key = _codex_submission_fingerprint(msg.get("text"), msg.get("attachments"))
             by_fingerprint.setdefault(key, deque()).append((ts, msg))
-    queued_ids = {item["id"] for item in _codex_native_queue_items(tid)} if any(r["queueItemId"] for r in receipts) else set()
+    queued = _codex_native_queue_items(tid)
+    queued_ids = {item["id"] for item in queued}
+    queued_clients = {item["clientId"]: item["id"] for item in queued if item.get("clientId")}
     pending = []
     for rec in sorted(receipts, key=lambda r: r["ts"]):
+        key = rec.get("clientId")
+        if rec.get("deliveryUnknown") and (key in by_client or key in queued_clients):
+            try:
+                _codex_change_queue_receipt(tid, queued_clients.get(key), client_id=key)
+            except OSError:
+                diag_log("WARN", "turn", "codex.receipt_update_failed", sid=tid)
+            rec["deliveryUnknown"] = False
+        if key in by_client:
+            msg = by_client[key]
+            msg["submissionMid"] = rec["mid"]
+            if rec["attachments"] and not msg.get("attachments"):
+                msg["attachments"] = rec["attachments"]
+            continue
+        if key in queued_clients:
+            rec.update(queueItemId=queued_clients[key], deliveryUnknown=False)
         if rec["queueItemId"] in queued_ids:
             pending.append(_codex_public_submission(rec))
             continue
@@ -6148,14 +6271,18 @@ def _codex_native_queue_items(tid, *, strict=False, include_input=False):
             (tid,),
         ).fetchall()
         out = []
+        locked = bool(rows) and _codex_writer_lock_held(tid)
+        receipts = {r["clientId"]: r for r in _codex_submissions(tid) if r.get("clientId")} if rows else {}
         for r in rows:
             nid = str(r["id"] or "").strip()
             if not nid:
                 continue
             payload_json = r["payload_json"]
             clean_text, attached, att_count = _codex_parse_native_queue_payload(payload_json)
+            client_id = ""
             try:
                 content = queued_input(payload_json)
+                client_id = json.loads(payload_json)["UserInput"].get("client_id") or ""
             except (ValueError, KeyError, TypeError):
                 content = None
             plain_text = (
@@ -6166,22 +6293,29 @@ def _codex_native_queue_items(tid, *, strict=False, include_input=False):
                 and content[0].get("text", "").strip() == clean_text
             )
             expected_input = content if isinstance(content, list) else None
+            receipt = receipts.get(client_id, {})
+            # Restore Bridge-only editor fields only when the native content
+            # still matches. A desktop edit must win over the saved draft.
+            owned = bool(receipt and expected_input and
+                         receipt["fingerprint"] == _codex_submission_fingerprint(clean_text, attached)
+                         and len(receipt["attachments"]) == att_count)
             created_ms = int(r["created_at_ms"] or 0)
             updated_ms = int(r["updated_at_ms"] or created_ms or 0)
             out.append({
                 "id": f"cxq_{nid}",
                 "nativeId": nid,
-                "mid": "",
+                "mid": receipt.get("mid", ""),
+                "clientId": client_id,
                 "text": clean_text,
-                "rawText": clean_text,
-                "contexts": [],
-                "attachments": [],
+                "rawText": receipt.get("rawText", clean_text) if owned else clean_text,
+                "contexts": receipt.get("contexts", []) if owned else [],
+                "attachments": [m["id"] for m in receipt["attachments"]] if owned else [],
                 "attMetas": attached,
                 "attCount": int(att_count),
                 "editing": False,
                 "readonly": False,
-                "canEdit": bool(plain_text),
-                "canStart": not out,
+                "canEdit": bool(plain_text or owned),
+                "canStart": not out and not locked,
                 "canSteer": False,
                 "source": "codex-native",
                 **({"_nativeInput": expected_input} if include_input else {}),
@@ -6207,18 +6341,24 @@ class _NativeQueueActionError(ValueError):
         self.code = code
 
 
-def _codex_change_queue_receipt(tid, item_id, *, text=None, attachments=(), removed=False):
+def _codex_change_queue_receipt(tid, item_id, *, client_id=None, text=None, attachments=(),
+                                raw_text=None, contexts=(), removed=False):
     """Apply a confirmed native change to the receipt used for transcript matching."""
     with _CODEX_SUBMISSIONS_LOCK:
         store = safe_json_load(CODEX_SUBMISSIONS_PATH, {})
         changed = False
         for rec in store.get(tid, ()):
-            if rec.get("queueItemId") != item_id:
+            if not ((item_id and rec.get("queueItemId") == item_id)
+                    or (client_id and rec.get("clientId") == client_id)):
                 continue
+            if item_id:
+                rec["queueItemId"] = item_id
+            rec["deliveryUnknown"] = False
             if removed:
                 rec["cancelled"] = True
-            else:
-                rec.update(text=text, attachments=attachments,
+            elif text is not None:
+                rec.update(text=text, attachments=attachments, rawText=raw_text if raw_text is not None else text,
+                           contexts=list(contexts or []),
                            fingerprint=_codex_submission_fingerprint(text, attachments))
             changed = True
         if changed:
@@ -6249,7 +6389,7 @@ def _codex_native_queue_action(tid, action, data):
         try:
             if action == "remove":
                 queue_operation(executable, tid, "delete", item["nativeId"], expected_input=item["_nativeInput"])
-                _codex_change_queue_receipt(tid, item_id, removed=True)
+                _codex_change_queue_receipt(tid, item_id, client_id=item.get("clientId"), removed=True)
             elif action == "edit":
                 content = str(data.get("content") or "").strip()
                 raw_text = str(data.get("rawText", content) or "").strip()
@@ -6270,10 +6410,13 @@ def _codex_native_queue_action(tid, action, data):
                                 inputs=blocks, expected_input=item["_nativeInput"])
                 import attachments as att_mod
                 display_text, _ = att_mod.strip_prompt_attachment_scaffolding(augmented, metas)
-                _codex_change_queue_receipt(tid, item_id, text=display_text, attachments=metas)
+                _codex_change_queue_receipt(tid, item_id, client_id=item.get("clientId"), text=display_text, attachments=metas,
+                                            raw_text=raw_text, contexts=data.get("contexts"))
                 if metas:
                     att_mod.record_msg_attachments(tid, raw_text, metas)
             elif action == "steer":
+                if _codex_writer_lock_held(tid):
+                    raise _NativeQueueActionError("Codex 已接收，正在等待桌面端执行", "QUEUE_OWNER_BUSY")
                 if not item["canStart"]:
                     raise _NativeQueueActionError("请先发送或取消上一条 Codex 消息", "QUEUE_ACTION_UNAVAILABLE")
                 if _is_agent_busy("codex", tid):
@@ -6316,6 +6459,75 @@ def _codex_resume_native_only(agent, sid):
     _turn_clear_interrupted(agent, sid)
     _emit_queue_state(agent, sid, "queue_updated")
     return {**result, **_queue_state_dict(agent, sid)}
+
+
+def _ensure_codex_native_watcher(tid):
+    """If the desktop goes away before consuming a Bridge item, start that ID only."""
+    key = ("codex-native", tid)
+    with _ext_queue_lock:
+        if key in _ext_queue_watchers:
+            return
+        _ext_queue_watchers.add(key)
+
+    def watch():
+        try:
+            unlocked = 0
+            delay = 2
+            attempted = set()
+            while True:
+                time.sleep(delay)
+                if _restart_state.get("restarting") or _turn_q().is_paused("codex", tid):
+                    return
+                if _codex_writer_lock_held(tid) and tid in _codex_native_queue_summary_map():
+                    # No RPC retries while a writer is present. Probe only
+                    # metadata so large queued images aren't decoded repeatedly.
+                    delay = min(delay * 2, 30)
+                    unlocked = 0
+                    continue
+                with _codex_cid_lock(tid):
+                    items = _codex_native_queue_items(tid, strict=True)
+                    if not items or not items[0].get("mid"):
+                        _COLLECT_CACHE["ts"] = 0
+                        _emit_queue_state("codex", tid)
+                        return
+                    if _turn_interrupted_info("codex", tid):
+                        return
+                    if not items[0]["canStart"] or _is_agent_busy("codex", tid):
+                        delay = min(delay * 2, 30)
+                        unlocked = 0
+                        continue
+                    delay = 2
+                    unlocked += 1
+                    if unlocked >= 2:
+                        if items[0]["id"] in attempted:
+                            return
+                        attempted.add(items[0]["id"])
+                        unlocked = 0
+                        try:
+                            _codex_start_native_queue_item(tid, items[0])
+                        except _NativeQueueActionError:
+                            if not _codex_is_running(tid):
+                                raise
+        except Exception as exc:
+            # Never re-add. The original ID remains under Codex control.
+            diag_log("WARN", "turn", "codex.native_start_unconfirmed", sid=tid,
+                     code=getattr(exc, "code", type(exc).__name__))
+        finally:
+            with _ext_queue_lock:
+                _ext_queue_watchers.discard(key)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def _resume_codex_queues():
+    """Recover pending deliveries, leaving paused and interrupted sessions alone."""
+    for tid in _turn_q().pending_sessions("codex"):
+        if not _turn_interrupted_info("codex", tid):
+            _ensure_external_queue_watcher("codex", tid)
+    receipts = safe_json_load(CODEX_SUBMISSIONS_PATH, {})
+    for tid in _codex_native_queue_summary_map():
+        if tid in receipts and not _turn_interrupted_info("codex", tid):
+            _ensure_codex_native_watcher(tid)
 
 
 def _codex_native_queue_summary_map():
@@ -7063,6 +7275,8 @@ def _items_from_sqlite(h, tid, limit, full=False):
             "model": "",
             "text": text,
         }
+        if role == "user" and o.get("clientId"):
+            msg["codexClientId"] = o["clientId"]
         if msg_atts:
             msg["attachments"] = msg_atts
         if role == "model":
@@ -7254,6 +7468,12 @@ def _codex_stream_emit(tid, ev):
 
 class _CodexDesktopLocked(RuntimeError):
     """Codex 桌面客户端正在持有该会话写锁。"""
+
+
+def _codex_writer_conflict(message, tid):
+    detail = message.lower()
+    return ("already has an active writer" in detail or "thread-writer-locks" in detail
+            or ("access is denied" in detail and _codex_writer_lock_held(tid)))
 
 
 def _codex_cid_lock(tid):
@@ -7661,7 +7881,7 @@ def _codex_probe_background_activity(tid, since_ms=0):
     child_rows = []
     parent_rp = ""
     try:
-        s, _ = codex_conn()
+        s = _sqlite_ro(CODEX_STATE, row_factory=sqlite3.Row)
         prow = s.execute("SELECT rollout_path, updated_at_ms, updated_at FROM threads WHERE id = ?", (tid,)).fetchone()
         if prow:
             parent_rp = _norm_path(prow[0])
@@ -8306,12 +8526,12 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
             next_id += 1
             if "error" in r_res:
                 emsg_first = json.dumps(r_res["error"], ensure_ascii=False)
-                if not native_queue_id and not any(k in emsg_first for k in ("already has an active writer", "thread-writer-locks", "Access is denied")):
+                if not native_queue_id and not _codex_writer_conflict(emsg_first, real_tid):
                     r_res = _call(next_id, "thread/resume", {"threadId": real_tid, "excludeTurns": True}, timeout=25)
                     next_id += 1
             if "error" in r_res:
                 emsg = json.dumps(r_res["error"], ensure_ascii=False)
-                if any(k in emsg for k in ("already has an active writer", "thread-writer-locks", "Access is denied")):
+                if _codex_writer_conflict(emsg, real_tid):
                     raise _CodexDesktopLocked(emsg)
                 raise RuntimeError(f"thread/resume 失败: {emsg[:300]}")
             th_res = (r_res.get("result") or {}).get("thread") or {}
@@ -8353,6 +8573,8 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
             _codex_apply_mode_to_turn_params(turn_params, prefs, fallback_model=thread_model)
 
             r_turn = _call(next_id, "turn/start", turn_params, timeout=15)
+            if "error" in r_turn and _codex_writer_conflict(str(r_turn["error"]), real_tid):
+                raise _CodexDesktopLocked(str(r_turn["error"]))
             if "error" in r_turn and "collaborationMode" in turn_params:
                 # Older Codex CLI binary might reject experimental collaborationMode; fallback with explicit prefix
                 turn_params.pop("collaborationMode", None)
@@ -8365,7 +8587,7 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
                 r_turn = _call(next_id, "turn/start", turn_params, timeout=15)
             if "error" in r_turn:
                 emsg = json.dumps(r_turn["error"], ensure_ascii=False)
-                if any(k in emsg for k in ("already has an active writer", "thread-writer-locks", "Access is denied")):
+                if _codex_writer_conflict(emsg, real_tid):
                     raise _CodexDesktopLocked(emsg)
                 raise RuntimeError(f"turn/start 失败: {emsg[:300]}")
             turn_res = r_turn.get("result") or {}
@@ -8679,19 +8901,14 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
         if prior:
             if prior.get("cancelled"):
                 raise ValueError("该排队消息已取消")
-            queued = any(item["id"] == prior.get("queueItemId") for item in _codex_native_queue_items(tid))
-            return {
-                "id": tid, "transport": "codex-queue", "queued": queued,
-                "submission": _codex_public_submission(prior),
-                **_queue_state_dict("codex", tid),
-            }
+            return _codex_native_delivery(tid, prior)
         if not from_queue:
             pending = _turn_q().list_items("codex", tid)
             prior_pending = next((item for item in pending if mid and item.get("mid") == mid), None)
             if prior_pending:
                 return {"id": tid, "transport": transport, "queued": True,
                         "queueItem": prior_pending, **_queue_state_dict("codex", tid)}
-            if pending and not steer and not _codex_is_running(tid):
+            if (pending or _turn_q().is_paused("codex", tid)) and not steer and not _codex_is_running(tid):
                 queued_item, _ = _turn_q().enqueue(
                     "codex", tid, text=raw_content, raw_text=raw_text, contexts=contexts,
                     attachments=attachments, att_metas=att_metas, mid=mid, prefs=_codex_prefs_get(tid),
@@ -8819,7 +9036,7 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
                 cwd = prefs.get("cwd") or ""
                 if not cwd:
                     try:
-                        s, _ = codex_conn()
+                        s = _sqlite_ro(CODEX_STATE, row_factory=sqlite3.Row)
                         try:
                             row = s.execute("select cwd from threads where id=?", (tid,)).fetchone()
                             if row:
@@ -8829,11 +9046,22 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
                     except Exception:
                         pass
                 try:
-                    real_tid, turn_id = _codex_start_app_server_turn(tid, cwd or HOME, input_blocks, prefs=prefs, create_new=False)
+                    # Check the live writer, not the mere existence of its lock
+                    # file. A different client can also acquire it during resume.
+                    owner = _codex_writer_lock_held(tid) or bool(_codex_native_queue_items(tid))
+                    if not owner:
+                        try:
+                            real_tid, turn_id = _codex_start_app_server_turn(
+                                tid, cwd or HOME, input_blocks, prefs=prefs, create_new=False)
+                        except _CodexDesktopLocked:
+                            owner = True
+                    if owner:
+                        res = _codex_submit_to_owner(tid, mid, input_blocks, raw_content, att_metas, raw_text, contexts)
+                    else:
+                        _COLLECT_CACHE["ts"] = 0
+                        diag_log("INFO", "turn", "turn.start", agent="codex", sid=real_tid, mode=prefs.get("mode", ""), new=False, atts=len(att_metas))
+                        res = {"id": real_tid, "turn": turn_id, "transport": transport, "accepted": True}
                     _turn_clear_interrupted("codex", tid)
-                    _COLLECT_CACHE["ts"] = 0
-                    diag_log("INFO", "turn", "turn.start", agent="codex", sid=real_tid, mode=prefs.get("mode", ""), new=False, atts=len(att_metas))
-                    res = {"id": real_tid, "turn": turn_id, "transport": transport, "accepted": True}
                 except _CodexDesktopLocked:
                     if from_queue:
                         raise
@@ -8947,7 +9175,7 @@ def codex_stop(tid):
 def _codex_active_turn(tid):
     """从 rollout 文件尾部寻找最近未结束的 task_started turn_id。"""
     try:
-        s, _ = codex_conn()
+        s = _sqlite_ro(CODEX_STATE, row_factory=sqlite3.Row)
         try:
             row = s.execute("select rollout_path from threads where id=?", (tid,)).fetchone()
         finally:
@@ -12915,10 +13143,10 @@ class Handler(BaseHTTPRequestHandler):
                         _turn_q().set_paused(ag, sid, True)
                         _emit_queue_state(ag, sid, "queue_updated")
                         raise
-                    _emit_queue_state(ag, sid, "queued_dispatched", item=pub_nxt)
+                    dispatched = _notify_queue_dispatch(ag, sid, pub_nxt, s_res)
                     self._json({
                         "ok": True,
-                        "dispatched": True,
+                        "dispatched": dispatched,
                         "item": pub_nxt,
                         "dispatchedItem": pub_nxt,
                         "sendResult": s_res,
@@ -12999,11 +13227,11 @@ class Handler(BaseHTTPRequestHandler):
                                 _turn_q().set_paused(ag, sid, True)
                                 _emit_queue_state(ag, sid, "queue_updated")
                                 raise
-                            _emit_queue_state(ag, sid, "queued_dispatched", item=pub_nxt)
+                            dispatched = _notify_queue_dispatch(ag, sid, pub_nxt, s_res)
                             self._json({
                                 "ok": True,
                                 "item": upd,
-                                "dispatched": True,
+                                "dispatched": dispatched,
                                 "dispatchedItem": pub_nxt,
                                 "sendResult": s_res,
                                 **_queue_state_dict(ag, sid),
@@ -13034,7 +13262,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({
                         "ok": True,
                         "steered": actual_steered,
-                        "dispatched": not actual_steered,
+                        "dispatched": not actual_steered and not s_res.get("queued") and s_res.get("transport") != "codex-queue",
                         "item": pub_ext,
                         "dispatchedItem": pub_ext,
                         "sendResult": s_res,
@@ -13090,6 +13318,7 @@ class Handler(BaseHTTPRequestHandler):
                         "id": real_id,
                         "replaced_id": res.get("replaced_id", ""),
                         "transport": res.get("transport", ""),
+                        "deliveryUnknown": bool(res.get("deliveryUnknown")),
                         "queued": bool(res.get("queued")),
                         "steered": bool(res.get("steered")),
                         "live": "running" if (is_b or is_ext) else "idle",
@@ -13309,6 +13538,7 @@ def cmd_serve(args):
         "started_ms": int(time.time() * 1000),
     })
     threading.Thread(target=_reap_stale_turns_loop, daemon=True).start()
+    threading.Thread(target=_resume_codex_queues, daemon=True).start()
     threading.Thread(target=mirror_loop, daemon=True).start()  # 镜像同步：远端只读快照低频刷新（C1）
     _get_net_monitor().start()
     upd_mgr = _updater()
