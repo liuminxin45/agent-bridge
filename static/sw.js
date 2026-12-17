@@ -1,4 +1,4 @@
-const CACHE_NAME = 'agent-bridge-shell-v7.18';
+const CACHE_NAME = 'agent-bridge-shell-v7.19';
 const PRECACHE_URLS = [
   '/',
   '/static/manifest.json',
@@ -6,18 +6,19 @@ const PRECACHE_URLS = [
   '/static/marked.min.js',
   '/static/fonts/PlusJakartaSans-latin.woff2',
   '/static/fonts/JetBrainsMono-latin.woff2',
-  '/static/brands/antigravity.svg?v=7.18',
-  '/static/brands/codex.png?v=7.18',
-  '/static/brands/workbuddy.svg?v=7.18',
-  '/static/app/ui.css?v=7.18',
-  '/static/app/theme.css?v=7.18',
-  '/static/app/idb.js?v=7.18',
-  '/static/app/ui.js?v=7.18',
-  '/static/app/cards.js?v=7.18',
-  '/static/app/webhooks.js?v=7.18',
-  '/static/app/mounts.js?v=7.18',
-  '/static/app/updater.js?v=7.18',
-  '/static/app/main.js?v=7.18',
+  '/static/brands/antigravity.svg?v=7.19',
+  '/static/brands/codex.png?v=7.19',
+  '/static/brands/workbuddy.svg?v=7.19',
+  '/static/app/ui.css?v=7.19',
+  '/static/app/theme.css?v=7.19',
+  '/static/app/idb.js?v=7.19',
+  '/static/app/ui.js?v=7.19',
+  '/static/app/cards.js?v=7.19',
+  '/static/app/webhooks.js?v=7.19',
+  '/static/app/mounts.js?v=7.19',
+  '/static/app/updater.js?v=7.19',
+  '/static/app/uploads.js?v=7.19',
+  '/static/app/main.js?v=7.19',
 ];
 
 self.addEventListener('install', (event) => {

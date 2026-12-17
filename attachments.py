@@ -16,6 +16,7 @@ import re
 import threading
 import time
 import uuid
+from pathlib import Path
 from urllib.parse import quote, unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,6 +26,10 @@ INDEX_PATH = os.path.join(UPLOADS_DIR, "index.json")
 MSG_ATT_PATH = os.path.join(DATA_DIR, "msg_attachments.json")
 
 MAX_FILE_BYTES = 25 * 1024 * 1024   # 25 MB 单文件上限
+MAX_CHUNK_BYTES = 512 * 1024
+UPLOAD_TTL = 24 * 3600
+MAX_PARTIAL_UPLOADS = 32
+MAX_UPLOAD_RECEIPTS = 2048
 MAX_IMAGE_INLINE_BYTES = 15 * 1024 * 1024
 MAX_AGY_TEXT_EXCERPT = 64 * 1024
 MAX_CLI_TEXT_EXCERPT = 16 * 1024
@@ -127,7 +132,7 @@ def _prune_old_unlocked():
         _jsave(INDEX_PATH, idx)
 
 
-def save_attachment(name, mime, raw_bytes):
+def save_attachment(name, mime, raw_bytes, *, _aid=None):
     """校验并落盘单个附件，返回元数据字典。"""
     if not isinstance(raw_bytes, (bytes, bytearray)):
         raise ValueError("附件数据必须是字节流")
@@ -142,7 +147,9 @@ def save_attachment(name, mime, raw_bytes):
     is_image = norm_mime in IMAGE_MIMES
     is_text = (not is_image) and _is_text_like(safe, norm_mime, raw_bytes)
 
-    aid = "att_" + uuid.uuid4().hex[:16]
+    aid = _aid or "att_" + uuid.uuid4().hex[:16]
+    if not re.fullmatch(r"att_[a-f0-9]{16}", aid):
+        raise ValueError("附件编号无效")
     ym = dt.datetime.now().strftime("%Y-%m")
     rel_dir = os.path.join("data", "uploads", ym)
     abs_dir = os.path.join(HERE, rel_dir)
@@ -195,6 +202,146 @@ def get_attachment(aid):
     out = dict(meta)
     out["path"] = abs_path
     return out, abs_path
+
+
+class UploadError(ValueError):
+    def __init__(self, status, message, progress=None):
+        super().__init__(message)
+        self.status = status
+        self.reply = {**(progress or {}), "ok": False, "error": message}
+
+
+def upload_uid(query):
+    values = query.get("uid", [])
+    if len(values) != 1 or not re.fullmatch(r"[0-9a-f]{32}", values[0]):
+        raise UploadError(400, "上传编号无效")
+    return values[0]
+
+
+def upload_params(query, length):
+    uid = upload_uid(query)
+    if any(len(v) != 1 for v in query.values()):
+        raise UploadError(400, "上传参数重复")
+    offset, total = (query.get(k, [""])[0] for k in ("offset", "total"))
+    if not all(re.fullmatch(r"[0-9]{1,12}", v) for v in (offset, total)):
+        raise UploadError(400, "缺少或无效的上传位置")
+    offset, total = int(offset), int(total)
+    if total > MAX_FILE_BYTES or length > MAX_CHUNK_BYTES:
+        raise UploadError(413, "单个附件最多 25 MB，每块最多 512 KB")
+    if length <= 0 or offset + length > total:
+        raise UploadError(400, "上传分块长度无效")
+    name = query.get("name", [""])[0]
+    mime = query.get("mime", [""])[0]
+    if not offset and (not name.strip() or not mime):
+        raise UploadError(400, "首块缺少文件名或类型")
+    if len(name) > 255 or re.search(r"[\x00-\x1f\x7f]", name):
+        raise UploadError(400, "文件名无效")
+    if len(mime) > 127 or (mime and not re.fullmatch(r"[\w.+!#$&^~-]+/[\w.+!#$&^~-]+", mime, re.ASCII)):
+        raise UploadError(400, "文件类型无效")
+    return uid, offset, total, _sanitize_name(name) if name else "", mime.lower()
+
+
+def _pending_dir():
+    return Path(UPLOADS_DIR) / ".agent-bridge-pending"
+
+
+def prune_uploads(*, reserve=False):
+    """Expire abandoned files and receipts, including interrupted atomic writes."""
+    with _lock:
+        directory = _pending_dir()
+        if not directory.is_dir():
+            return
+        now = time.time()
+        pending, receipts = [], []
+        # Visit each .json before its .part, whose eviction also removes it.
+        for path in sorted(directory.iterdir()):
+            if not re.fullmatch(r"[0-9a-f]{32}\.(?:json(?:\.tmp)?|part)", path.name):
+                continue
+            if path.suffix == ".json" and path.with_suffix(".part").exists():
+                continue  # Active uploads age by last data, not creation time.
+            modified = path.stat().st_mtime
+            if now - modified > UPLOAD_TTL:
+                path.unlink()
+                if path.suffix == ".part":
+                    path.with_suffix(".json").unlink(missing_ok=True)
+            elif path.suffix == ".part":
+                pending.append((modified, path))
+            elif path.suffix == ".json":
+                receipts.append((modified, path))
+        if not reserve:
+            return
+        # Under pressure, evict the oldest idle entry, never an active transfer.
+        for group, limit in ((pending, MAX_PARTIAL_UPLOADS), (receipts, MAX_UPLOAD_RECEIPTS)):
+            if len(group) >= limit:
+                modified, victim = min(group)
+                if now - modified < 120:
+                    raise UploadError(429, "暂存上传过多，请稍后重试")
+                victim.unlink()
+                if victim.suffix == ".part":
+                    victim.with_suffix(".json").unlink(missing_ok=True)
+
+
+def resume_upload(uid, offset=0, total=0, name="", mime="", data=None):
+    """Query a receipt or commit one socket read. Never hold the lock during network I/O."""
+    if not re.fullmatch(r"[0-9a-f]{32}", uid):
+        raise UploadError(400, "上传编号无效")
+    receipt = _pending_dir() / (uid + ".json")
+    part = receipt.with_suffix(".part")
+    with _lock:
+        try:
+            with receipt.open(encoding="utf-8") as f:
+                info = json.load(f)
+        except FileNotFoundError:
+            info = None
+        except ValueError:
+            raise UploadError(503, "上传记录暂不可用")
+        meta = None
+        if info:
+            current = part if part.exists() else receipt
+            if time.time() - current.stat().st_mtime > UPLOAD_TTL:
+                info = None
+            elif current == receipt:
+                meta, _ = get_attachment(info["aid"])
+                if not meta:  # Interrupted between creating the receipt and part.
+                    info = None
+        if not info:
+            missing = {"ok": True, "found": False}
+            if data is None:
+                return missing
+            if offset:
+                raise UploadError(409, "上传记录不存在，请从头上传", missing)
+            receipt.parent.mkdir(parents=True, exist_ok=True)
+            prune_uploads(reserve=True)
+            # Reserve the final ID before the first write. A restart between indexing
+            # the attachment and removing the partial file must not make a second ID.
+            info = {"total": total, "name": name, "mime": mime, "aid": "att_" + uuid.uuid4().hex[:16]}
+            _jsave(str(receipt), info)
+            part.write_bytes(b"")
+
+        size = info["total"]
+        received = size if meta else part.stat().st_size
+        progress = {"ok": True, "found": True, "received": received, "total": size, "stage": "receiving"}
+        if data is not None:
+            if total != size or (name and name != info["name"]) or (mime and mime != info["mime"]):
+                raise UploadError(409, "文件信息与上传记录不符", progress)
+            if received < size:
+                if offset != received:
+                    raise UploadError(409, "上传位置已改变", progress)
+                with part.open("ab") as out:
+                    out.write(data)
+                received += len(data)
+                progress["received"] = received
+
+        if received == size:
+            if not meta:
+                meta, _ = get_attachment(info["aid"])
+            if not meta:
+                meta = save_attachment(info["name"], info["mime"], part.read_bytes(), _aid=info["aid"])
+            if part.exists():
+                receipt.touch()
+                part.unlink()
+            progress.update(stage="done", files=[meta])
+        return progress
 
 
 def _parse_multipart_legacy(content_type, raw_bytes):

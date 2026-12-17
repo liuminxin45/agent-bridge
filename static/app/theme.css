@@ -1175,7 +1175,14 @@ html[data-theme="dark"] .agent-tab.active .tab-logo { color: #ffffff; }
 }
 .att-info { min-width: 0; display: flex; flex-direction: column; }
 .att-name { font-size: var(--text-sm); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.att-meta { font-size: 10.5px; color: var(--ink-muted); }
+.att-meta {
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .att-item.is-error .att-meta { color: var(--danger); }
 .att-act-group {
   display: inline-flex;
@@ -1191,6 +1198,15 @@ html[data-theme="dark"] .agent-tab.active .tab-logo { color: #ffffff; }
 .att-retry { background: var(--bg-surface); color: var(--accent); }
 .att-retry:hover { background: var(--accent-soft); }
 .att-del:hover { color: var(--ink); }
+@media (pointer: coarse), (max-width: 820px) {
+  .att-item .att-del, .att-item .att-retry {
+    width: 32px;
+    height: 32px;
+    color: var(--ink-secondary);
+  }
+  .att-item .att-retry { color: var(--accent); }
+  .att-item .att-name, .att-item .att-meta { font-size: var(--text-md); }
+}
 
 .composer-shell textarea {
   width: 100%;

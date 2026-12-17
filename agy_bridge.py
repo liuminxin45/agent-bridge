@@ -1761,10 +1761,18 @@ def _turn_recover_interrupted_on_startup():
 
 def _reap_stale_turns_loop():
     """定时检查托管的子进程是否已退出或取消/引导超时但状态未回收，防止僵尸会话卡死重启排空与后续发送。"""
+    next_upload_cleanup = 0
     while True:
         time.sleep(5)
         now = time.time()
         now_mono = time.monotonic()
+        if now_mono >= next_upload_cleanup:
+            next_upload_cleanup = now_mono + 1800
+            try:
+                import attachments
+                attachments.prune_uploads()
+            except OSError as exc:
+                diag_log("WARN", "upload", "upload.cleanup_error", err=type(exc).__name__)
         reaped = []
         try:
             try:
@@ -11786,7 +11794,7 @@ class Handler(BaseHTTPRequestHandler):
             self._err_json(err_obj, node_name=node["name"], context="node")
             return True
         try:
-            if method == "POST" and rest == "/api/attachments":
+            if method == "POST" and rest in ("/api/attachments", "/api/upload-chunk"):
                 to = (5.0, 60.0)
             elif method in ("POST", "PATCH"):
                 to = (5.0, 45.0)
@@ -12158,6 +12166,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/local-file":
             self._handle_local_file_api(q, head_only=False)
+            return
+        if path == "/api/upload-status":
+            import attachments as att
+            try:
+                self._json(att.resume_upload(att.upload_uid(q)))
+            except att.UploadError as exc:
+                self._json(exc.reply, exc.status)
+            except OSError:
+                self._json({"ok": False, "error": "暂时无法读取上传记录"}, 503)
             return
         if path == "/api/attachments/progress":
             uid = (q.get("uid", [""])[0] or "").strip()
@@ -12613,10 +12630,91 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json({"ok": False, "error": "not found"}, 404)
 
+    def _receive_upload_chunk(self, url):
+        """Checkpoint local reads immediately. A remote node commits each forwarded block."""
+        import attachments as att
+        remote = url.path not in ("/api/upload-chunk", "/api/n/local/upload-chunk")
+        try:
+            if self.headers.get_content_type() != "application/octet-stream":
+                raise att.UploadError(415, "上传分块必须是二进制数据")
+            if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+                raise att.UploadError(400, "上传分块需要明确长度")
+            length = self.headers["Content-Length"]
+            if not re.fullmatch(r"[0-9]{1,12}", length):
+                raise att.UploadError(400, "上传分块长度无效")
+            length = int(length)
+            query = parse_qs(url.query, keep_blank_values=True, max_num_fields=8)
+            uid, offset, total, name, mime = att.upload_params(query, length)
+        except ValueError as exc:
+            # Do not treat a rejected request body as another keep-alive request.
+            self.close_connection = True
+            if isinstance(exc, att.UploadError):
+                self._json(exc.reply, exc.status)
+            else:
+                self._json({"ok": False, "error": "上传参数无效"}, 400)
+            return
+
+        start = time.monotonic()
+        read = 0
+        rejected = None
+        if remote:
+            buf = bytearray()
+            _upload_prog_set(uid, offset, total, "receiving")
+        while read < length:
+            try:
+                data = self.rfile.read1(min(length - read, 32768))
+                if not data:
+                    raise EOFError()
+            except (EOFError, OSError) as exc:
+                if remote:
+                    _upload_prog_clear(uid)
+                self.close_connection = True
+                diag_log("WARN", "upload", "upload.aborted", received=offset + read,
+                         total=total, remote=remote, ms=int((time.monotonic() - start) * 1000),
+                         err=type(exc).__name__)
+                return
+            if remote:
+                buf.extend(data)
+                _upload_prog_set(uid, offset + len(buf), total, "receiving")
+            elif not rejected:
+                try:
+                    result = att.resume_upload(uid, offset + read, total, name, mime, data)
+                except att.UploadError as exc:
+                    # Drain this bounded block before replying. An early close can
+                    # reset a TCP connection and discard the authoritative offset.
+                    rejected = exc
+                except OSError as exc:
+                    self.close_connection = True
+                    diag_log("ERROR", "upload", "upload.error", err=type(exc).__name__)
+                    self._json({"ok": False, "error": "暂时无法保存上传分块"}, 503)
+                    return
+            read += len(data)
+        if rejected:
+            self._json(rejected.reply, rejected.status)
+            return
+        recv_ms = int((time.monotonic() - start) * 1000)
+        if remote:
+            # The gateway's progress is only a transfer hint. Only the destination
+            # can acknowledge committed bytes and supply an attachment ID.
+            _upload_prog_set(uid, offset + read, total, "forwarding")
+            try:
+                self._node_route("POST", bytes(buf))
+            finally:
+                _upload_prog_clear(uid)
+        else:
+            self._json(result)
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        if elapsed_ms >= 5000:
+            diag_log("WARN", "upload", "upload.slow", total=total, offset=offset, chunk=read,
+                     recv_ms=recv_ms, total_ms=elapsed_ms, remote=remote)
+
     def do_POST(self):
         if self._maybe_handle_web_proxy("POST"):
             return
         u = urlparse(self.path)
+        if re.fullmatch(r"/api/(?:n/[^/]+/)?upload-chunk", u.path):
+            self._receive_upload_chunk(u)
+            return
         n = int(self.headers.get("Content-Length", 0))
         if n > 35 * 1024 * 1024:
             self._json({"ok": False, "error": "请求体超过 35 MB 上限"}, 413)

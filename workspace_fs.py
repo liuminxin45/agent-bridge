@@ -112,7 +112,7 @@ SENSITIVE_BASENAMES = {
 }
 SENSITIVE_ENV_ALLOW = {".env.example", ".env.sample", ".env.template"}
 SENSITIVE_EXTS = {".pem", ".key", ".pfx", ".p12", ".kdbx", ".jks"}
-SENSITIVE_SEGMENTS = {".ssh", ".aws", ".gnupg", ".pki", ".azure", ".kube"}
+SENSITIVE_SEGMENTS = {".ssh", ".aws", ".gnupg", ".pki", ".azure", ".kube", ".agent-bridge-pending"}
 
 
 def guess_rich_mime(path):

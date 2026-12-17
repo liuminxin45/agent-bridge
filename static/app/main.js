@@ -288,8 +288,17 @@
   function getSessionUploads(sessionKey = getSessionDraftKey()) {
     return activeUploadsBySession.get(sessionKey) || [];
   }
-  function hasActiveUploadsForSession(sessionKey = getSessionDraftKey()) {
-    return getSessionUploads(sessionKey).some((u) => u && u.status !== 'error');
+  function checkComposerUploads() {
+    const tasks = getSessionUploads();
+    if (!tasks.length) return true;
+    const failed = tasks.find(t => t.status === 'error');
+    if (failed) {
+      toast(failed.invalid ? '请先移除无效附件' : '有附件上传失败，请重试或移除');
+      document.querySelector('#attPreview .att-item.is-error')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    } else {
+      toast('附件仍在上传中，请稍候');
+    }
+    return false;
   }
   function sanitizeAttsForDraft(atts) {
     return (Array.isArray(atts) ? atts : []).filter(Boolean).map((a) => {
@@ -3432,7 +3441,7 @@
     if (!btn) return;
     const ta = document.getElementById('inp');
     const editingNow = isEditingQueueActive();
-    const hasInput = Boolean(((ta && ta.value) || '').trim() || pendingAtts.length > 0 || pendingContexts.length > 0);
+    const hasInput = Boolean(((ta && ta.value) || '').trim() || pendingAtts.length > 0 || pendingContexts.length > 0 || getSessionUploads().length > 0);
     const isRunning = Boolean(cur && isSessionRunningState(curLive));
     const canStop = Boolean(isRunning && apiBase().stop);
     const showStopPrimary = Boolean(canStop && !hasInput && !editingNow);
@@ -5744,12 +5753,16 @@
   function uploadTaskMetaText(task) {
     if (!task) return '';
     if (task.status === 'error') return task.error || '上传失败';
-    if (task.status === 'preparing') return `准备中 · ${fmtBytes(task.size || 0)}`;
-    if (task.status === 'transferring') return `传输中… · ${fmtBytes(task.size || 0)}`;
-    if (task.status === 'forwarding') return `同步至远端节点… · ${fmtBytes(task.size || 0)}`;
-    if (task.status === 'saving') return `服务器保存中… · ${fmtBytes(task.size || 0)}`;
+    if (task.status === 'queued') return '等待上传';
+    if (task.status === 'offline') return '等待网络恢复';
+    if (task.status === 'retrying') return '正在重连…';
+    const size = isMobile() ? '' : ` · ${fmtBytes(task.prepared?.blob.size || task.size || 0)}`;
+    if (task.status === 'preparing') return '准备中' + size;
+    if (task.status === 'transferring') return '传输中…' + size;
+    if (task.status === 'forwarding') return '同步至远端…' + size;
+    if (task.status === 'saving') return '保存中…' + size;
     const pct = Math.max(0, Math.min(100, Math.round(Number(task.progress || 0))));
-    return `上传中 ${pct}% · ${fmtBytes(task.size || 0)}`;
+    return `上传中 ${pct}%${size}`;
   }
 
   function updateUploadChipDom(task) {
@@ -5790,26 +5803,27 @@
     const attHtml = pendingAtts.map((a, idx) => {
       const imgSrc = a.previewUrl || nodePath(a.url);
       const mediaHtml = a.is_image
-        ? `<div class="att-thumb-wrap"><img src="${esc(imgSrc)}" alt="${esc(a.name)}" onclick="openLightbox(this.src,{name:${JSON.stringify(a.name || '')}})"></div>`
+        ? `<div class="att-thumb-wrap"><img src="${esc(imgSrc)}" alt="${esc(a.name)}" onclick="openLightbox(this.src,{name:this.alt})"></div>`
         : `<span style="display:inline-flex;align-items:center;padding:0 4px;color:var(--ink-secondary)">${ICON_CLIP}</span>`;
       return `<div class="att-item">` +
         mediaHtml +
         `<div class="att-info"><span class="att-name">${esc(a.name)}</span><span class="att-meta">${fmtBytes(a.size)}</span></div>` +
         `<button type="button" class="att-del" onclick="removePendingAtt(${idx})" title="移除" aria-label="移除">${ICON_CLOSE_SM}</button></div>`;
     }).join('');
-    const icoRetry = (window.ABUI && UI.icon) ? UI.icon('refresh', { size: 11 }) : ICON_REFRESH;
+    const icoRetry = (window.ABUI && UI.icon) ? UI.icon('refresh', { size: 14 }) : ICON_REFRESH;
     const upHtml = curUploads.map((t) => {
       const isErr = t.status === 'error';
       const pct = t.status === 'preparing' ? 8 : Math.max(2, Math.min(100, Number(t.progress || 0)));
       const thumbHtml = t.isImage && t.previewUrl
         ? `<div class="att-thumb-wrap"><img src="${esc(t.previewUrl)}" alt="${esc(t.name)}"></div>`
         : `<span style="display:inline-flex;align-items:center;padding:0 4px;color:var(--ink-secondary)">${ICON_CLIP}</span>`;
-      const actsHtml = isErr
+      const cancelLabel = isErr ? '移除' : '取消上传';
+      const actsHtml = isErr && !t.invalid
         ? `<span class="att-act-group">` +
           `<button type="button" class="att-retry" onclick="retryPendingUpload('${esc(t.uid)}')" title="重试上传" aria-label="重试">${icoRetry}</button>` +
           `<button type="button" class="att-del" onclick="cancelPendingUpload('${esc(t.uid)}')" title="移除" aria-label="移除">${ICON_CLOSE_SM}</button>` +
           `</span>`
-        : `<button type="button" class="att-del" onclick="cancelPendingUpload('${esc(t.uid)}')" title="取消上传" aria-label="取消上传">${ICON_CLOSE_SM}</button>`;
+        : `<button type="button" class="att-del" onclick="cancelPendingUpload('${esc(t.uid)}')" title="${cancelLabel}" aria-label="${cancelLabel}">${ICON_CLOSE_SM}</button>`;
       const isInd = Boolean(t.indeterminate);
       const progBarHtml = isErr ? '' : `<div class="att-progress-track"><div class="att-progress-fill${isInd ? ' is-indeterminate' : ''}" style="width:${isInd ? 42 : pct}%"></div></div>`;
       return `<div class="att-item ${isErr ? 'is-error' : 'is-uploading'}" data-upload-uid="${esc(t.uid)}">` +
@@ -5831,13 +5845,12 @@
   };
 
   async function compressImageIfNeeded(file) {
-    if (!file.type || !file.type.startsWith('image/') || file.type === 'image/gif' || file.size <= 400 * 1024) {
-      return { blob: file, name: file.name || 'image.png', mime: file.type || 'image/png' };
-    }
+    const original = { blob: file, name: file.name || 'file', mime: file.type || 'application/octet-stream' };
+    if (!file.type?.startsWith('image/') || file.type === 'image/gif' || file.size <= 400 * 1024) return original;
+    let url;
     try {
-      const url = URL.createObjectURL(file);
+      url = URL.createObjectURL(file);
       const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = url; });
-      URL.revokeObjectURL(url);
       let w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
       const maxEdge = 1600;
       if (w > maxEdge || h > maxEdge) { const r = maxEdge / Math.max(w, h); w = Math.round(w * r); h = Math.round(h * r); }
@@ -5845,8 +5858,12 @@
       cvs.getContext('2d').drawImage(img, 0, 0, w, h);
       const blob = await new Promise((res) => cvs.toBlob(res, 'image/jpeg', 0.82));
       if (blob && blob.size < file.size) return { blob, name: (file.name || 'photo').replace(/\.[^.]+$/, '') + '.jpg', mime: 'image/jpeg' };
-    } catch (e) {}
-    return { blob: file, name: file.name || 'image.png', mime: file.type || 'image/png' };
+    } catch (e) {
+      // Keep the original when this browser cannot decode or re-encode the image.
+    } finally {
+      if (url) URL.revokeObjectURL(url);
+    }
+    return original;
   }
 
   function removeUploadTaskFromMap(task) {
@@ -5861,13 +5878,20 @@
   function deliverUploadedAttToSession(task, meta) {
     if (!task || !meta) return;
     const cleanMeta = Object.assign({}, meta);
+    // A later file can finish first on desktop or after a manual retry.
+    task.order.set(meta.id, task.sequence);
+    function insert(atts) {
+      if (atts.some(a => a?.id === meta.id)) return;
+      const next = atts.findIndex(a => task.order.get(a?.id) > task.sequence);
+      atts.splice(next < 0 ? atts.length : next, 0, cleanMeta);
+    }
     const sameActive = Boolean(
       getSessionDraftKey() === task.sessionKey ||
       (curNode === task.nodeId && curTab === task.tab && cur === task.cid)
     );
     if (sameActive) {
       if (task.previewUrl) cleanMeta.previewUrl = task.previewUrl;
-      pendingAtts.push(cleanMeta);
+      insert(pendingAtts);
       renderAttPreview();
       saveDraft();
       syncComposerActionBtn();
@@ -5881,9 +5905,7 @@
     try {
       const prev = JSON.parse(localStorage.getItem(key) || 'null') || {};
       const atts = Array.isArray(prev.atts) ? prev.atts : [];
-      if (!cleanMeta.id || !atts.some((x) => x && x.id === cleanMeta.id)) {
-        atts.push(cleanMeta);
-      }
+      insert(atts);
       localStorage.setItem(key, JSON.stringify({
         text: prev.text || '',
         atts: sanitizeAttsForDraft(atts),
@@ -5892,183 +5914,27 @@
     } catch (e) {}
   }
 
-  async function runUploadTask(task) {
-    if (!task || task.cancelled) return;
-    task.status = 'preparing';
-    task.error = '';
-    task.progress = 0;
-    task.indeterminate = false;
-    task.serverUid = '';
-    updateUploadChipDom(task);
-    try {
-      const prep = await compressImageIfNeeded(task.file);
-      if (task.cancelled) return;
-      task.status = 'uploading';
-      task.progress = 3;
+  const uploader = window.BridgeUploads?.create({
+    path: nodeApiPath,
+    conservative: () => isMobile() || isCoarsePointer() || isWeakNetwork(),
+    prepare: compressImageIfNeeded,
+    change: updateUploadChipDom,
+    complete(task, meta) {
+      removeUploadTaskFromMap(task);
+      deliverUploadedAttToSession(task, meta);
+      if (getSessionDraftKey() !== task.sessionKey) toast('附件已保存到原会话草稿');
+    },
+    fail(task, message) {
+      task.status = 'error';
       task.indeterminate = false;
-      task.serverUid = 'u_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
-      updateUploadChipDom(task);
-
-      const formData = new FormData();
-      formData.append('files', prep.blob, prep.name || task.name || 'file');
-
-      const xhr = new XMLHttpRequest();
-      task.xhr = xhr;
-      xhr.open('POST', nodeApiPath(task.nodeId, '/api/attachments?uid=' + encodeURIComponent(task.serverUid)), true);
-      xhr.timeout = 120000;
-
-      const sendStartTs = Date.now();
-      let serverSynced = false;
-      let pollStarted = false;
-      let pollTimer = null;
-      let pollCtl = null;
-      const stopPoll = () => {
-        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
-        if (pollCtl) { try { pollCtl.abort(); } catch (e) {} pollCtl = null; }
-      };
-      task.stopPoll = stopPoll;
-
-      const pollOnce = async () => {
-        pollTimer = null;
-        if (task.cancelled || task.xhr !== xhr) return;
-        pollCtl = new AbortController();
-        try {
-          const r = await fetch(`/api/attachments/progress?uid=${encodeURIComponent(task.serverUid)}`, {
-            cache: 'no-store',
-            signal: pollCtl.signal,
-          });
-          if (task.cancelled || task.xhr !== xhr) return;
-          const j = r.ok ? await r.json().catch(() => null) : null;
-          if (task.cancelled || task.xhr !== xhr) return;
-          if (j && j.ok && j.found) {
-            serverSynced = true;
-            if (j.stage === 'receiving' && Number(j.total || 0) > 0) {
-              const recvPct = Math.round((Number(j.received || 0) / Number(j.total || 1)) * 92);
-              task.status = 'uploading';
-              task.indeterminate = false;
-              task.progress = Math.max(5, Math.min(92, recvPct));
-            } else if (j.stage === 'forwarding') {
-              task.status = 'forwarding';
-              task.indeterminate = true;
-              task.progress = 94;
-            } else if (j.stage === 'saving' || j.stage === 'done') {
-              task.status = 'saving';
-              task.indeterminate = true;
-              task.progress = 96;
-            }
-            updateUploadChipDom(task);
-          }
-        } catch (e) {
-        } finally {
-          pollCtl = null;
-          if (!task.cancelled && task.xhr === xhr && !pollTimer) {
-            pollTimer = setTimeout(pollOnce, 750);
-          }
-        }
-      };
-
-      const startServerProgressPoll = () => {
-        if (pollStarted || task.cancelled || task.xhr !== xhr) return;
-        pollStarted = true;
-        pollTimer = setTimeout(pollOnce, 350);
-      };
-
-      xhr.upload.onprogress = (ev) => {
-        if (task.cancelled || serverSynced) return;
-        if (ev && ev.lengthComputable && ev.total > 0) {
-          const ratio = ev.loaded / ev.total;
-          const elapsed = Date.now() - sendStartTs;
-          if (ratio >= 0.98 && elapsed < 350) {
-            task.status = 'transferring';
-            task.indeterminate = true;
-            task.progress = 20;
-            updateUploadChipDom(task);
-            startServerProgressPoll();
-          } else if (ratio >= 0.98) {
-            task.status = 'saving';
-            task.indeterminate = true;
-            task.progress = Math.max(Number(task.progress || 0), 92);
-            updateUploadChipDom(task);
-            startServerProgressPoll();
-          } else {
-            task.status = 'uploading';
-            task.indeterminate = false;
-            task.progress = Math.max(3, Math.min(90, Math.round(ratio * 90)));
-            updateUploadChipDom(task);
-            if (elapsed >= 600 && ratio >= 0.5) startServerProgressPoll();
-          }
-        }
-      };
-
-      xhr.upload.onload = () => {
-        if (task.cancelled || serverSynced) return;
-        const elapsed = Date.now() - sendStartTs;
-        if (elapsed < 350) {
-          task.status = 'transferring';
-          task.indeterminate = true;
-          task.progress = 20;
-        } else {
-          task.status = 'saving';
-          task.indeterminate = true;
-          task.progress = Math.max(Number(task.progress || 0), 92);
-        }
-        updateUploadChipDom(task);
-        startServerProgressPoll();
-      };
-
-      const failTask = (msg) => {
-        stopPoll();
-        if (task.cancelled) return;
-        task.xhr = null;
-        task.status = 'error';
-        task.indeterminate = false;
-        task.error = msg || '上传失败';
-        if (getSessionDraftKey() === task.sessionKey) {
-          renderAttPreview();
-          syncComposerActionBtn();
-        }
-        toast(`${task.name}：${task.error}`);
-      };
-
-      xhr.onload = () => {
-        stopPoll();
-        if (task.cancelled) return;
-        task.xhr = null;
-        task.indeterminate = false;
-        let j = null;
-        try { j = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
-        if (xhr.status >= 200 && xhr.status < 300 && j && j.ok && Array.isArray(j.files) && j.files.length) {
-          removeUploadTaskFromMap(task);
-          j.files.forEach((meta, idx) => {
-            const metaCopy = Object.assign({}, meta);
-            deliverUploadedAttToSession(idx === 0 ? task : Object.assign({}, task, { previewUrl: '' }), metaCopy);
-          });
-          if (getSessionDraftKey() !== task.sessionKey) {
-            toast(`后台会话已完成上传：${task.name}`);
-          }
-          syncComposerActionBtn();
-        } else {
-          failTask((j && j.error) || `HTTP ${xhr.status || '上传失败'}`);
-        }
-      };
-      xhr.onerror = () => failTask('网络异常');
-      xhr.ontimeout = () => failTask('上传超时');
-      xhr.onabort = () => {
-        stopPoll();
-        task.xhr = null;
-      };
-      xhr.send(formData);
-    } catch (e) {
-      if (typeof task.stopPoll === 'function') { try { task.stopPoll(); } catch (_) {} }
-      if (!task.cancelled) {
-        task.xhr = null;
-        task.status = 'error';
-        task.indeterminate = false;
-        task.error = '读取文件失败';
-        if (getSessionDraftKey() === task.sessionKey) renderAttPreview();
+      task.error = message;
+      if (getSessionDraftKey() === task.sessionKey) {
+        renderAttPreview();
+        syncComposerActionBtn();
+        toast(message);
       }
-    }
-  }
+    },
+  });
 
   function findUploadTask(uid) {
     for (const arr of activeUploadsBySession.values()) {
@@ -6081,15 +5947,7 @@
   window.cancelPendingUpload = function (uid) {
     const task = findUploadTask(uid);
     if (!task) return;
-    task.cancelled = true;
-    if (typeof task.stopPoll === 'function') {
-      try { task.stopPoll(); } catch (e) {}
-      task.stopPoll = null;
-    }
-    if (task.xhr) {
-      try { task.xhr.abort(); } catch (e) {}
-      task.xhr = null;
-    }
+    uploader.cancel(task);
     removeUploadTaskFromMap(task);
     if (task.previewUrl && String(task.previewUrl).startsWith('blob:')) {
       try { URL.revokeObjectURL(task.previewUrl); } catch (e) {}
@@ -6103,11 +5961,15 @@
   window.retryPendingUpload = function (uid) {
     const task = findUploadTask(uid);
     if (!task || task.status !== 'error') return;
-    task.cancelled = false;
-    runUploadTask(task);
+    if (task.invalid) return;
+    task.error = '';
+    uploader.enqueue(task);
+    renderAttPreview();
+    syncComposerActionBtn();
   };
 
   async function uploadFiles(fileList) {
+    if (!uploader) { toast('附件组件未加载，请刷新后重试'); return; }
     const files = Array.from(fileList || []);
     if (!files.length) return;
     if (!cur) { toast('请先选择或新建一个会话'); return; }
@@ -6115,28 +5977,29 @@
     const tabSnap = curTab;
     const cidSnap = cur;
     const sessKey = getSessionDraftKey(nodeSnap, tabSnap, cidSnap);
+    const order = getSessionUploads(sessKey)[0]?.order || new Map();
     const created = [];
     for (const f of files) {
-      if (f.size > 25 * 1024 * 1024) {
-        toast(`文件超过 25MB 上限：${f.name}`);
-        continue;
-      }
+      const invalid = !f.size ? '文件为空' : f.size > 25 * 1024 * 1024 ? '文件超过 25 MB' : '';
       const isImg = Boolean(f.type && f.type.startsWith('image/'));
       let blobUrl = '';
-      if (isImg) {
+      if (isImg && !invalid) {
         try { blobUrl = URL.createObjectURL(f); } catch (e) {}
       }
+      const sequence = ++uploadSeq;
       const task = {
-        uid: 'up_' + (++uploadSeq),
+        uid: 'up_' + sequence,
+        sequence,
+        order,
         file: f,
         name: f.name || 'file',
         size: Number(f.size || 0),
         isImage: isImg,
         previewUrl: blobUrl,
-        status: 'preparing',
+        status: invalid ? 'error' : 'queued',
         progress: 0,
-        error: '',
-        xhr: null,
+        invalid: Boolean(invalid),
+        error: invalid,
         cancelled: false,
         nodeId: nodeSnap,
         tab: tabSnap,
@@ -6150,7 +6013,9 @@
     if (!created.length) return;
     renderAttPreview();
     syncComposerActionBtn();
-    created.forEach((t) => runUploadTask(t));
+    for (const task of created) {
+      if (!task.invalid) uploader.enqueue(task);
+    }
   }
 
   window.toggleAttMenu = function (ev) {
@@ -6405,6 +6270,7 @@
 
   function releaseEditingQueueBeforeLeave() {
     if (!editingQueueId) return;
+    for (const task of getSessionUploads(editingQueueSessionKey)) window.cancelPendingUpload(task.uid);
     const qid = editingQueueId;
     const prevDraft = editingQueuePrevDraft;
     const wasNative = Boolean(editingNativeQueueItem);
@@ -6729,6 +6595,7 @@
         if (currentQueueSession(nodeSnap, tabSnap, cidSnap)) renderQueuedTray();
       }
     }
+    if (!checkComposerUploads()) return;
     editingNativeQueueItem = native ? it : null;
     const prevEditingId = editingQueueId;
     if (!prevEditingId) {
@@ -6782,7 +6649,8 @@
 
   window.cancelEditQueuedTurn = async function (opt = {}) {
     const qid = editingQueueId;
-    if (busyQueueIds.has(qid)) return;
+    if (!qid || busyQueueIds.has(qid)) return;
+    for (const task of getSessionUploads(editingQueueSessionKey)) window.cancelPendingUpload(task.uid);
     const prevDraft = editingQueuePrevDraft;
     const wasNative = Boolean(editingNativeQueueItem);
     const cidSnap = cur;
@@ -6828,10 +6696,7 @@
 
   window.commitEditQueuedTurn = async function () {
     if (!cur || !isEditingQueueActive() || sending || busyQueueIds.has(editingQueueId)) return;
-    if (hasActiveUploadsForSession(getSessionDraftKey())) {
-      toast('附件仍在上传中，请稍候');
-      return;
-    }
+    if (!checkComposerUploads()) return;
     const qid = editingQueueId;
     const prevDraft = editingQueuePrevDraft;
     const cidSnap = cur;
@@ -7357,7 +7222,7 @@
     if (!cur) return;
     const ta = document.getElementById('inp');
     const editingNow = isEditingQueueActive();
-    const hasInput = Boolean(((ta && ta.value) || '').trim() || pendingAtts.length > 0 || pendingContexts.length > 0);
+    const hasInput = Boolean(((ta && ta.value) || '').trim() || pendingAtts.length > 0 || pendingContexts.length > 0 || getSessionUploads().length > 0);
     if (isSessionRunningState(curLive) && !hasInput && !editingNow && apiBase().stop) {
       stopConv();
       return;
@@ -7367,7 +7232,7 @@
 
   window.send = async function (opt = {}) {
     if (!cur || sending) return;
-    if (hasActiveUploadsForSession(getSessionDraftKey())) { toast('附件仍在上传中，请稍候'); return; }
+    if (!checkComposerUploads()) return;
     const wantSteer = Boolean(opt && opt.steer);
     const wantInterrupt = Boolean(opt && opt.interrupt);
     if (isEditingQueueActive() && !wantSteer && !wantInterrupt) {
