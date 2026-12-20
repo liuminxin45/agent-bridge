@@ -518,7 +518,8 @@ class PendingInteractionManager:
                     continue
                 if rec.get("kind") == "permission" and not include_review:
                     # Transcript caches and reconnect snapshots need a hint, never raw command arguments.
-                    out.append({k: rec.get(k) for k in ("interactionId", "sessionId", "agent", "kind", "status")})
+                    out.append({k: rec.get(k) for k in (
+                        "interactionId", "sessionId", "agent", "kind", "status", "createdMs", "expiresMs")})
                 else:
                     out.append(copy.deepcopy(rec))
             out.sort(key=lambda r: int(r.get("createdMs") or 0))

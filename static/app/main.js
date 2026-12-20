@@ -142,6 +142,7 @@
   }
 
   function resetActiveChatTransientState() {
+    resetPage();
     curLive = '';
     curLiveSource = '';
     curSubagents = [];
@@ -1402,15 +1403,18 @@
     return s.live || '';
   }
   function saveRead() { try { localStorage.setItem(READ_KEY, JSON.stringify(readMap)); } catch (e) {} }
-  function isUnread(s) {
-    if (!s || !s.id || s.id === cur) return false;
+  const readKey = (id, tab=curTab, node=curNode) => JSON.stringify([node,tab,id]);
+  function isUnread(s, source) {
+    const tab = typeof source==='string' ? source : curTab;
+    if (!s || !s.id || (tab===curTab && s.id === cur)) return false;
     const lv = effectiveSessionLive(s);
     if (isSessionRunningState(lv) || lv === 'interrupted') return false;
-    const r = readMap[s.id];
+    const r = readMap[readKey(s.id,tab)];
     return r != null && (s.lastMsgTs || 0) > r;
   }
   function markRead(id, ts) {
-    if (!id) return;
+    if (!id || historyPage || document.hidden || webMode || window.BridgeFlow?.restoring()) return;
+    id = readKey(id);
     if (!ts) ts = Date.now();
     if (!readMap[id] || ts > readMap[id]) { readMap[id] = ts; saveRead(); }
     else if (readMap[id] == null) { readMap[id] = ts; saveRead(); }
@@ -1444,7 +1448,7 @@
       };
     }
     const d = nodeId === curNode ? getSessionBucket(tab, nodeId, false) : null;
-    if (tab !== curTab && d && Array.isArray(d.all) && d.all.some(isUnread)) {
+    if (tab !== curTab && d && Array.isArray(d.all) && d.all.some(s=>isUnread(s,tab))) {
       return { kind: 'unread', hardStopped: false, title: `${name} · 有未读新回复` };
     }
     if (st.probed && st.ok && !st.clientRunning) {
@@ -1582,10 +1586,7 @@
     const hasUpd = !!(updDot && updDot.classList.contains('on'));
     let html = '';
     for (const [icon, label, action] of [
-      ['inboxGroup', '待处理', 'BridgeInbox.open()'],
       ['pulse', '设备与连接诊断', "BridgeRemote.open('network')"],
-      ['external', '打开远程桌面', "BridgeRemote.open('desktop')"],
-      ...(inSheet && (cur || webMode) ? [['search', '搜索设备、会话与文件', 'openCmdPalette()']] : []),
     ]) {
       html += item({ iconHtml: UI.icon(icon, { size: 16 }), label, checkIcon: false, onclick: 'closePopMenus();' + action });
     }
@@ -1615,15 +1616,8 @@
     }
     if (!inSheet) {
       html += item({ iconHtml: ICON_REFRESH, label: '手动刷新', checkIcon: false, onclick: 'closePopMenus();manualRefresh()' });
-      html += item({
-        iconHtml: showArchived ? ICON_UNARCHIVE : ICON_ARCHIVE,
-        label: showArchived ? '返回常规会话列表' : '查看已归档会话',
-        active: showArchived,
-        checkSlot: true,
-        onclick: 'closePopMenus();toggleArchivedFilter()',
-      });
     }
-    html += item({ iconHtml: ICON_BELL, label: inSheet ? '通知中心' : '通知与 Webhook', checkIcon: false, onclick: 'closePopMenus();openEventsModal()' });
+    html += item({ iconHtml: ICON_BELL, label: '通知设置', checkIcon: false, onclick: "closePopMenus();openEventsModal('notify')" });
     html += item({
       iconHtml: ICON_DL,
       label: '版本与自动更新',
@@ -1975,8 +1969,9 @@
       ? '<span class="s-run-dot" title="运行中"></span>'
       : (isInt ? `<span class="s-int-dot" title="${esc(s.interruptedReason || '待恢复')}"></span>` : '');
     const rt = relTime(s.lastMsgTs, s.lm);
-    const statusHint = isRun ? (s.lastProgressTs ? '运行中 · ' + (relTime(s.lastProgressTs, '上次有进展') || '处理中') : '正在执行任务')
-      : isInt ? s.interruptedReason || '等待处理' : '';
+    const statusHint = window.BridgeInbox?.hint(curNode, curTab, s.id) ||
+      (isRun ? (s.lastProgressTs ? '运行中 · ' + (relTime(s.lastProgressTs, '上次有进展') || '处理中') : '正在执行任务')
+      : isInt ? s.interruptedReason || '等待处理' : window.BridgeFlow?.awaiting(curNode, curTab, s.id) ? '可验收' : '');
     return `<div class="session-item${activeCls}" data-sid="${esc(s.id)}" data-pinned="${s.pinned ? '1' : '0'}" data-arch="${s.archived ? '1' : '0'}" onclick="selectSession('${esc(s.id)}')" title="${esc(s.title)}">
       <div class="s-main">
         ${stateDot}
@@ -2003,7 +1998,7 @@
     if (!items || !items.length) return '';
     const open = !!gs()[key];
     const lim = gl()[key] || 5;
-    const shown = items.slice(0, lim);
+    const shown = BridgeFlow.sort(items).slice(0, lim);
     const rest = items.length - shown.length;
     const more = rest > 0 ? `<div class="more-row"><button type="button" title="还有 ${rest} 条会话" onclick="groupMore('${esc(key)}')">显示更多</button></div>` : '';
     const hasRun = !open && items.some((s) => isSessionRunningState(effectiveSessionLive(s)));
@@ -2042,10 +2037,11 @@
     const now = Date.now();
     items.forEach((s) => {
       if (!s || !s.id) return;
-      if (isUnread(s) || readMap[s.id] == null) {
+      if (isUnread(s) || readMap[readKey(s.id)] == null) {
         if (isUnread(s)) markedCount++;
-        const nextTs = Math.max(Number(readMap[s.id] || 0), Number(s.lastMsgTs || 0), now);
-        readMap[s.id] = nextTs;
+        const nextTs = Math.max(Number(readMap[readKey(s.id)] || 0), Number(s.lastMsgTs || 0), now);
+        readMap[readKey(s.id)] = nextTs;
+        BridgeFlow.seen(s.id,nextTs);
       }
     });
     saveRead();
@@ -2089,6 +2085,7 @@
       return;
     }
     gs()[key] = !gs()[key];
+    BridgeFlow.fold(key,gs()[key]);
     saveGroupState();
     renderGroups();
   };
@@ -2164,14 +2161,15 @@
   function renderNewChatRowHtml(agent = curTab) {
     const create = `<button type="button" class="side-new-chat-row" onclick="openNewChatModal({ agent: '${esc(agent)}' })">${UI.icon('newChat', { size: 16, strokeWidth: 1.85 })}<span>新建会话</span></button>`;
     const archive = showArchived ? '' : UI.button({
-      className: 'mobile-only-btn side-archive-action',
+      className: 'side-archive-action',
       icon: 'archive',
       label: '已归档',
       title: '查看已归档会话',
       ariaLabel: '查看已归档会话',
       onclick: 'toggleArchivedFilter()',
     });
-    return `<div class="side-session-tools">${create}${archive}</div>` + (window.BridgeInbox?.listPrompt() || '');
+    const scope = !showArchived && window.BridgeInbox?.scopePicker() || '';
+    return `<div class="side-session-tools">${create}${scope}${archive}</div>` + (!showArchived && window.BridgeInbox?.listPrompt() || '');
   }
 
   function renderSideSkeletonHtml() {
@@ -2203,6 +2201,16 @@
     }
     const newChatRow = renderNewChatRowHtml();
     const d = getSessionBucket(curTab, curNode, showArchived);
+    const focusList = !showArchived && window.BridgeInbox?.filteredHtml();
+    if (focusList) {
+      const scroll = container.scrollTop;
+      container.innerHTML = newChatRow + focusList;
+      container.scrollTop = scroll;
+      syncArchUI();
+      renderMirrorBadgeForBucket(d);
+      updateTabUnreadDots();
+      return;
+    }
     if (!d) {
       syncArchUI();
       renderMirrorBadgeForBucket(null);
@@ -2219,12 +2227,14 @@
     }
     const prevScroll = container.scrollTop;
     let html = '';
-    if (d.pinned && d.pinned.length) html += groupSectionHtml('pinned', '置顶', 'pin', d.pinned);
+    const visible = items => (items || []).filter(s => showArchived || !window.BridgeFlow?.hidden(curNode, curTab, s.id));
+    const pinned = visible(d.pinned), ungrouped = visible(d.noProj);
+    if (pinned.length) html += groupSectionHtml('pinned', '置顶', 'pin', pinned);
     d.projects.forEach((p) => {
-      const items = d.byProject[p.id];
+      const items = visible(d.byProject[p.id]);
       if (items && items.length) html += groupSectionHtml('p_' + p.id, p.name, 'project', items);
     });
-    if (d.noProj.length) html += groupSectionHtml('none', '无项目会话', 'none', d.noProj);
+    if (ungrouped.length) html += groupSectionHtml('none', '无项目会话', 'none', ungrouped);
     container.innerHTML = newChatRow + (html || '<div class="side-empty">暂无可显示的会话</div>');
     syncArchUI();
     container.scrollTop = prevScroll;
@@ -2455,16 +2465,18 @@
     body.innerHTML =
       `<div class="ab-sheet-title">${esc(meta.title)}</div>` +
       UI.sheetItem({ id: 'saPin', iconHtml: ICON_PIN, label: meta.pinned ? '取消置顶' : '置顶会话', chevron: false }) +
+      UI.sheetItem({ id:'saOrder', icon:'list',label:'组内排序',chevron:false }) +
       UI.sheetItem({ id: 'saArch', danger: nextArchived, iconHtml: nextArchived ? ICON_ARCHIVE : ICON_UNARCHIVE, label: nextArchived ? '归档会话' : '恢复到会话列表', chevron: false }) +
       (isMobile() ? UI.sheetItem({ id: 'saWorkspace', icon: 'folderClosed', label: '打开工作区', chevron: false }) : '') +
       (workspacePath ? UI.sheetItem({ id: 'saCopyWs', icon: 'copy', label: '复制工作区路径', chevron: false }) : '');
     document.getElementById('saPin').onclick = () => { closeSheet('msgActionSheet'); performSessionPin(sid, nextPinned); };
+    document.getElementById('saOrder').onclick=()=>{closeSheet('msgActionSheet'); BridgeFlow.arrange(sid);};
     document.getElementById('saArch').onclick = () => { closeSheet('msgActionSheet'); performSessionArchive(sid, nextArchived); };
     const workspace = document.getElementById('saWorkspace');
     if (workspace) workspace.onclick = () => {
       closeSheet('msgActionSheet');
       selectSession(sid, { fromAction: true });
-      if (cur === sid) toggleWsDrawer(true);
+      if (cur === sid) openWsTabFromMenu('files');
     };
     const copyWorkspace = document.getElementById('saCopyWs');
     if (copyWorkspace) copyWorkspace.onclick = () => {
@@ -2935,7 +2947,7 @@
       const firstCode = bubble.querySelector('pre code') ? bubble.querySelector('pre code').textContent : '';
       let lpTimer = null;
       bubble.addEventListener('touchstart', () => {
-        lpTimer = setTimeout(() => openMsgActionSheet(rawText, firstCode), 480);
+        lpTimer = setTimeout(() => openMsgActionSheet(rawText, firstCode, m), 480);
       }, { passive: true });
       ['touchend', 'touchmove', 'touchcancel'].forEach((ev) => bubble.addEventListener(ev, () => clearTimeout(lpTimer), { passive: true }));
     }
@@ -2990,11 +3002,11 @@
   function renderMsgs() {
     const listEl = document.getElementById('msgList');
     if (!listEl) return;
-    const committedData = msgData.filter((m) => m && !isHiddenInternalNoticeMsg(m));
+    const committedData = (historyPage?.messages || msgData).filter((m) => m && !isHiddenInternalNoticeMsg(m));
     const visibleData = committedData.slice();
     const confirmed = new Set([...curQueuedMsgs.map((q) => q.mid), ...visibleData.map((m) => m.submissionMid)].filter(Boolean));
-    const pendSlice = pendingMsgs.filter((p) => samePending(p) && !confirmed.has(p.mid));
-    if (curTab === 'codex' && curPendingUserMessages.length) {
+    const pendSlice = historyPage ? [] : pendingMsgs.filter((p) => samePending(p) && !confirmed.has(p.mid));
+    if (!historyPage && curTab === 'codex' && curPendingUserMessages.length) {
       const queuedIds = new Set(curQueuedMsgs.map((item) => item.id));
       const seenMids = new Set([...pendSlice.map((p) => p.mid), ...visibleData.map((m) => m.submissionMid),
         ...curQueuedMsgs.map((item) => item.mid)]);
@@ -3005,7 +3017,7 @@
         visibleData.splice(next < 0 ? visibleData.length : next, 0, entry);
       }
     }
-    const start = Math.max(0, visibleData.length - msgCount);
+    const start = historyPage ? 0 : Math.max(0, visibleData.length - msgCount);
     const slice = visibleData.slice(start);
 
     if (!slice.length && !pendSlice.length) {
@@ -3019,7 +3031,7 @@
 
     // Older button management
     let olderEl = listEl.querySelector(':scope > .load-older');
-    const needOlder = start > 0 || (fetchLimit < 100 && msgData.length >= fetchLimit);
+    const needOlder = historyPage ? historyPage.hasBefore : start > 0 || Number(slice[0]?.idx) > 0;
     if (needOlder) {
       if (!olderEl) {
         olderEl = document.createElement('div');
@@ -3038,7 +3050,7 @@
     });
 
     const allowedPlanSet = new Set();
-    const suppressLastTurnPlan = hasActiveLivePlanSteps();
+    const suppressLastTurnPlan = !historyPage && hasActiveLivePlanSteps();
     let lastUserInData = -1;
     for (let i = committedData.length - 1; i >= 0; i--) {
       if (committedData[i].role === 'user') { lastUserInData = i; break; }
@@ -3084,6 +3096,13 @@
       }
     });
 
+    slice.forEach((m,i) => {
+      if (m.idx == null) return;
+      const el = desiredNodes[i];
+      el.dataset.readingIdx = m.idx;
+      window.BridgeFlow?.decorate(el,m);
+    });
+    if (!historyPage) window.BridgeFlow?.resume();
     pendSlice.forEach((p) => {
       const key = 'pend_' + p.mid;
       const hasPendAtts = Boolean(p.attachments && p.attachments.length);
@@ -3136,7 +3155,7 @@
     const host = document.getElementById('convCardsHost');
     if (!host) return;
     if (!cur) {
-      if (host.firstChild) host.innerHTML = '';
+      if (host.firstChild) host.replaceChildren();
       return;
     }
 
@@ -3279,6 +3298,7 @@
       }
     });
 
+    desired.push(...(window.BridgeInbox?.reviewCards(prevMap) || []));
     const keepSet = new Set(desired);
     Array.from(host.children).forEach((ch) => {
       if (!keepSet.has(ch)) ch.remove();
@@ -3293,7 +3313,7 @@
     });
   }
 
-  function openMsgActionSheet(text, codeText) {
+  function openMsgActionSheet(text, codeText, message) {
     const body = document.getElementById('msgActionBody');
     if (!body) return;
     body.innerHTML =
@@ -3306,6 +3326,7 @@
       closeSheet('msgActionSheet');
       addComposerContextChip({ kind: 'quote', title: '引用内容', content: String(text || '') });
     };
+    if (message?.idx != null) window.BridgeFlow?.actions(body,message);
     openTrackedSheet('msgActionSheet');
   }
 
@@ -3336,42 +3357,71 @@
     });
   }
 
-  window.loadMoreMsgs = async function () {
-    if (!cur) return;
-    const id = cur;
-    const nodeSnap = curNode;
-    const tabSnap = curTab;
-    const epochSnap = nodeEpoch;
-    if (fetchLimit < 100) {
-      const targetLimit = 100;
-      try {
-        const j = await api(buildTranscriptUrl(tabSnap, id, targetLimit, ''), { nodeId: nodeSnap, priority: 'high', signal: convAbortCtl ? convAbortCtl.signal : undefined });
-        if (epochSnap !== nodeEpoch || id !== cur || tabSnap !== curTab || nodeSnap !== curNode) return;
-        if (j && j.ok) {
-          fetchLimit = targetLimit;
-          msgData = j.messages || [];
-          msgSignature = computeMsgSig(msgData);
-          const hot = getHotTranscript(nodeSnap, tabSnap, id);
-          if (hot) {
-            hot.messages = msgData;
-            hot.ts = Date.now();
-            setHotTranscript(nodeSnap, tabSnap, id, hot);
-          }
-        }
-      } catch (e) {
-        if ((e && e.name === 'AbortError') || epochSnap !== nodeEpoch || id !== cur || tabSnap !== curTab || nodeSnap !== curNode) return;
+  // A bounded reading window. Live snapshots and stream hand-off stay independent.
+  let historyPage = null, pageEpoch = 0, pageLoading = false;
+  function resetPage() {
+    historyPage = null; ++pageEpoch; pageLoading = false;
+    document.getElementById('msgScroll')?.classList.remove('reading-past');
+    document.getElementById('pageNext').hidden = true;
+    window.BridgeFlow?.resetReading();
+  }
+  function latest() {
+    if (historyPage || pageLoading) { resetPage(); renderMsgs(); }
+    scrollToBottom(false);
+    window.BridgeFlow?.atLatest();
+  }
+  async function readPage(direction, target = {}) {
+    if (!cur || (pageLoading && direction !== 'jump')) return;
+    const before = direction === 'before', jump = direction === 'jump';
+    const current = historyPage?.messages || msgData.slice(-msgCount);
+    const first = current[0]?.idx, last = current.at(-1)?.idx;
+    if (!jump && (first == null || last == null)) return;
+    const epoch = ++pageEpoch, key = getSessionDraftKey(), list = document.getElementById('msgList');
+    const sc = document.getElementById('msgScroll');
+    const anchor = jump ? target.idx : before ? first : last;
+    const selector = '[data-reading-idx="' + Number(anchor) + '"]';
+    const query = before ? '&before_idx=' + first : '&around_idx=' + (jump ? Number(anchor) : Number(last) + 1);
+    pageLoading = true;
+    try {
+      const j = await api(buildTranscriptUrl(curTab, cur, 40, query), {nodeId:curNode, priority:'high', signal:convAbortCtl?.signal});
+      if (epoch !== pageEpoch || key !== getSessionDraftKey()) return;
+      if (!j?.ok || !Array.isArray(j.messages)) throw new Error(j?.error || '加载失败');
+      const found = jump && j.messages.find(m => m.idx === Number(anchor));
+      if (jump && (!found || (target.ts && found.ts !== target.ts) || (target.ref && BridgeFlow.ref(found) !== target.ref))) {
+        toast('原消息已变更，请重新搜索'); return;
       }
-    }
-    if (epochSnap !== nodeEpoch || id !== cur || tabSnap !== curTab || nodeSnap !== curNode) return;
-    const scroller = document.getElementById('msgScroll');
-    const oldH = scroller.scrollHeight;
-    const oldT = scroller.scrollTop;
-    msgCount = Math.min(msgCount + 12, 100);
-    renderMsgs();
-    scroller.scrollTop = oldT + (scroller.scrollHeight - oldH);
-  };
+      const oldY = list.querySelector(selector)?.getBoundingClientRect().top;
+      let rows = jump ? j.messages : before ? j.messages.concat(current) : current.concat(j.messages.filter(m => m.idx > last));
+      const protectedNode = Array.from(list.children).some(n => n.contains(document.activeElement) ||
+        (window.getSelection()?.isCollapsed === false && window.getSelection().containsNode(n,true)) ||
+        Array.from(n.querySelectorAll('audio,video')).some(m => !m.paused));
+      const trim = !protectedNode && rows.length > 80;
+      if (trim) rows = before ? rows.slice(0,80) : rows.slice(-80);
+      if (!rows.length) return;
+      historyPage = { messages: rows,
+        hasBefore: jump || before ? !!j.hasBefore : trim || !!historyPage?.hasBefore,
+        hasAfter: jump || !before ? !!j.hasAfter : trim || !!historyPage?.hasAfter };
+      sc.classList.add('reading-past');
+      const next = document.getElementById('pageNext');
+      next.hidden = false;
+      next.querySelector('button').textContent = historyPage.hasAfter ? '加载后续消息' : '回到最新';
+      renderMsgs();
+      const el = list.querySelector(selector);
+      if (el && jump) {
+        el.scrollIntoView({block:'start',behavior:'instant'});
+        sc.scrollTop += Number(target.offset || 0);
+        el.classList.add('flow-hit');
+        setTimeout(() => el.classList.remove('flow-hit'), 1500);
+      } else if (el && oldY != null) sc.scrollTop += el.getBoundingClientRect().top - oldY;
+      updateScrollBottomBtn();
+    } catch(e) { if (epoch === pageEpoch && e.name !== 'AbortError') toast(e.message || '未能读取历史'); }
+    finally { if (epoch === pageEpoch) pageLoading = false; }
+  }
+  window.loadMoreMsgs = () => readPage('before');
+  function nextPage() { return historyPage?.hasAfter ? readPage('next') : latest(); }
 
   function isNearBottom() {
+    if (historyPage) return false;
     const scroller = document.getElementById('msgScroll');
     return (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) < 120;
   }
@@ -3381,7 +3431,7 @@
     const btn = document.getElementById('scrollBottomBtn');
     if (!btn || !cur) { if (btn) btn.classList.remove('show', 'has-new'); return; }
     const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    if (dist > 160) {
+    if (historyPage || dist > 160) {
       btn.classList.add('show');
       btn.classList.toggle('has-new', hasNewBelow);
       btn.title = hasNewBelow ? '有新回复 · 回到底部' : '回到底部';
@@ -3392,6 +3442,7 @@
   }
 
   window.scrollToBottom = function (smooth) {
+    if (historyPage) return;
     const scroller = document.getElementById('msgScroll');
     hasNewBelow = false;
     scroller.scrollTo({ top: scroller.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
@@ -3512,7 +3563,7 @@
       btn.setAttribute('aria-label', '保存并放回队列');
       btn.disabled = isSending() || !cur || busyQueueIds.has(editingQueueId) || editingNativeQueueItemChanged();
     } else if ((isRunning || hasWaitingCodexMessages()) && hasInput) {
-      btn.title = '加入待发送队列 (Enter)';
+      btn.title = isRunning ? '轻点排队，长按选择引导 (Alt+Enter)' : '加入待发送队列 (Enter)';
       btn.setAttribute('aria-label', '加入队列');
       btn.disabled = isSending() || !cur;
     } else {
@@ -4421,8 +4472,7 @@
       if (b.dataset.renderedText !== visibleText || b.dataset.renderedAtts !== attKey) {
         b.dataset.renderedText = visibleText;
         b.dataset.renderedAtts = attKey;
-        b.innerHTML = (sseAtts.length ? msgAttsHtml(sseAtts) : '') + (visibleText ? md(visibleText) : '');
-        decorateCodeBlocks(b);
+        BridgeFlow.stream(b, visibleText, attKey, sseAtts.length ? msgAttsHtml(sseAtts) : '', md, decorateCodeBlocks, opt.flush);
       }
     } else if (bubbleSlot.firstChild) {
       bubbleSlot.innerHTML = '';
@@ -4584,8 +4634,12 @@
       sseRetryAfterTs = 0;
       try {
         const d = JSON.parse(ev.data || '{}');
-        if (d.event_id && d.event_id > sseLastEid) sseLastEid = d.event_id;
+        if (d.type==='snapshot') sseLastEid = Number(d.event_id) || 0;
+        else if (d.event_id && d.event_id > sseLastEid) sseLastEid = d.event_id;
         const prevHadLivePlan = hasActiveLivePlanSteps();
+        if (d.type==='step' || (d.type==='snapshot' && d.steps?.length)) BridgeFlow.timing('step');
+        if (d.type==='delta' || (d.type==='snapshot' && d.text)) BridgeFlow.timing('text');
+        if (['idle','done','error'].includes(d.type)) BridgeFlow.timing('end');
         if (d.type === 'snapshot') {
           sseHasReceivedEvent = true;
           sseState.source = d.source || sseState.source || '';
@@ -4988,20 +5042,13 @@
     const splitPane = document.getElementById('splitPane');
     const splitOn = !!(splitPane && splitPane.classList.contains('on'));
     const meta = cur ? findSessionMeta(cur) : { pinned: false, archived: false };
-    const wsActive = (tab) => wsDrawerOpen && wsTab === tab;
     const metaBox = renderSessionMetaBoxHtml();
-    const wsGrid =
-      `<div class="ws-quick-grid">` +
-      `<button type="button" class="ws-quick-btn${wsActive('git') ? ' active' : ''}" onclick="openWsTabFromMenu('git')">Git</button>` +
-      `<button type="button" class="ws-quick-btn${wsActive('files') ? ' active' : ''}" onclick="openWsTabFromMenu('files')">文件</button>` +
-      `<button type="button" class="ws-quick-btn${wsActive('artifacts') ? ' active' : ''}" onclick="openWsTabFromMenu('artifacts')">产物</button>` +
-      `</div>`;
     const items =
       UI.menuItem({ variant: 'more', iconHtml: ICON_SPLIT, label: splitOn ? '关闭分屏对照' : '开启分屏对照', sub: splitOn ? '已开' : '', onclick: 'closePopMenus();toggleSplitPane()' }) +
       UI.menuItem({ variant: 'more', iconHtml: ICON_REFRESH, label: '刷新当前对话', onclick: 'closePopMenus();BridgeApp.reloadCurrent()' }) +
       (cur ? UI.menuItem({ variant: 'more', iconHtml: ICON_PIN, label: meta.pinned ? '取消置顶会话' : '置顶此会话', onclick: 'closePopMenus();togglePinCurrent()' }) : '') +
       (cur ? UI.menuItem({ variant: 'more', iconHtml: meta.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, label: meta.archived ? '取消归档' : '归档此会话', onclick: 'closePopMenus();toggleArchiveCurrent()' }) : '');
-    return `${metaBox}${UI.menuSection('工作区')}${wsGrid}${UI.menuDivider()}${items}`;
+    return `${metaBox}${items}`;
   }
 
   function renderModePopHtml() {
@@ -5106,7 +5153,8 @@
   window.openWsTabFromMenu = function (tab) {
     closePopMenus();
     closeSheet('mobileSheet');
-    switchWsTab(tab);
+    wsTab = tab;
+    document.querySelectorAll('.ws-tab').forEach(el=>el.classList.toggle('active',el.dataset.wtab===tab));
     toggleWsDrawer(true);
   };
 
@@ -5380,14 +5428,16 @@
 
   function openMobileLayer(id) {
     const panel = document.getElementById(id);
-    if (!isMobile() || restoringNav || !panel || panel.classList.contains('on')) return;
+    if ((!isMobile() && id !== 'eventsModal') || restoringNav || !panel || panel.classList.contains('on')) return;
     const entry = history.state?.abNav ? history.state : makeNavState(navDepth);
     const layer = { id, token: ++mobileLayerToken };
     panel.dataset.mobileLayer = String(layer.token);
+    panel._previousFocus = document.activeElement;
     if (entry.layer && !document.getElementById(entry.layer.id)?.classList.contains('on')) {
       history.replaceState({ ...entry, layer }, '', location.hash);
     } else {
-      history.pushState({ ...entry, depth: ++navDepth, layer }, '', location.hash);
+      const parents = entry.layer ? [...(entry.parents || []), entry.layer] : [];
+      history.pushState({ ...entry, depth: ++navDepth, parents, layer }, '', location.hash);
     }
   }
 
@@ -5411,12 +5461,15 @@
     const panel = document.getElementById(id);
     if (!panel?.classList.contains('on')) return;
     if (id === 'wsDrawer') toggleWsDrawer(false);
+    else if (id === 'imgLightbox') UI.lightbox.close();
+    else if (id === 'eventsModal') closeEventsModal(true);
     else if (panel.classList.contains('ab-sheet')) closeSheet(id);
     else closeModal(id);
+    if (panel._previousFocus?.isConnected && !isTextInputFocused()) panel._previousFocus.focus({preventScroll:true});
   }
 
   function restoreMobileLayer(layer) {
-    if (!layer || !isMobile()) return;
+    if (!layer || (!isMobile() && layer.id !== 'eventsModal')) return;
     const panel = document.getElementById(layer.id);
     if (panel?.dataset.mobileLayer !== String(layer.token) || panel.classList.contains('on')) return;
     if (layer.id === 'mobileSheet') {
@@ -5425,6 +5478,13 @@
       if (mobileSheetKind === 'model') openModelSheet();
       else openMobileSheet(trigger);
     } else if (layer.id === 'wsDrawer') toggleWsDrawer(true);
+    else if (layer.id === 'eventsModal') openEventsModal();
+    else if (layer.id === 'inboxModal') window.BridgeInbox?.openPolicy();
+    else if (layer.id === 'imgLightbox' && lastLightbox) UI.lightbox.open(...lastLightbox);
+    else if (layer.id === 'filePreviewModal') {
+      panel.querySelectorAll('audio,video').forEach(m => { if (m._previewSrc) m.src = m._previewSrc; });
+      UI.modal.open(layer.id);
+    }
     else if (panel.classList.contains('ab-sheet')) UI.sheet.open(layer.id);
     else UI.modal.open(layer.id);
   }
@@ -5642,15 +5702,16 @@
     navDepth = st ? (st.depth || 0) : 0;
     restoringNav = true;
     try {
+      const layers = st?.layer ? [...(st.parents || []),st.layer] : [];
       for (const panel of document.querySelectorAll('.on[data-mobile-layer]')) {
-        if (panel.id !== st?.layer?.id || panel.dataset.mobileLayer !== String(st.layer.token)) closeMobileLayer(panel.id);
+        if (!layers.some(l => panel.id === l.id && panel.dataset.mobileLayer === String(l.token))) closeMobileLayer(panel.id);
       }
       if (isMobile() && pageChanged && wsDrawerOpen) toggleWsDrawer(false);
       const eventsOpen = document.getElementById('eventsModal')?.classList.contains('on');
-      if (st?.modal !== 'events' && eventsOpen) closeEventsModal(true);
+      if (st?.modal !== 'events' && eventsOpen && !layers.some(l => l.id === 'eventsModal')) closeEventsModal(true);
       if (pageChanged) applyRouteFromHistory(st);
       if (st?.modal === 'events' && !eventsOpen) openEventsModal();
-      restoreMobileLayer(st?.layer);
+      layers.forEach(restoreMobileLayer);
     } finally {
       restoringNav = false;
     }
@@ -5949,7 +6010,7 @@
     if (next.length) activeUploadsBySession.set(task.sessionKey, next);
     else activeUploadsBySession.delete(task.sessionKey);
     for (const other of next) uploader.save(other);
-    window.BridgeInbox?.syncCurrent?.();
+    window.BridgeInbox?.syncUploads?.();
   }
 
   function deliverUploadedAttToSession(task, meta) {
@@ -6036,7 +6097,7 @@
       task.status = 'error';
       task.indeterminate = false;
       task.error = message;
-      window.BridgeInbox?.syncCurrent?.();
+      window.BridgeInbox?.syncUploads?.();
       if (getSessionDraftKey() === task.sessionKey) {
         renderAttPreview();
         syncComposerActionBtn();
@@ -6105,7 +6166,7 @@
       if (task.cancelled || task.sessionKey !== getSessionDraftKey() || task.status !== 'error') return;
       task.error = '';
       uploader.enqueue(task);
-      window.BridgeInbox?.syncCurrent?.();
+      window.BridgeInbox?.syncUploads?.();
       renderAttPreview();
       syncComposerActionBtn();
     };
@@ -6284,6 +6345,8 @@
           UI.menuItem({ id: 'workspaceImport', icon: 'folder', label: '放入工作区' }) +
           UI.menuItem({ id: 'workspaceRef', icon: 'at', label: '引用已有文件' }));
         m.insertAdjacentHTML('beforeend', UI.menuItem({ id: 'uploadOptions', icon: 'refresh', label: '附件恢复' }));
+        m.insertAdjacentHTML('beforeend', UI.menuItem({id:'flowDelegate',icon:'split',label:'交给其他 Agent'}));
+        m.querySelector('#flowDelegate').onclick = () => { closePopMenus(); BridgeFlow.delegate(); };
         m.querySelector('#workspaceImport').onclick = () => onFileTarget('workspace');
         m.querySelector('#workspaceRef').onclick = () => onFileTarget('ref');
         m.querySelector('#uploadOptions').onclick = showUploadOptions;
@@ -6312,6 +6375,7 @@
   let flushingQ = false;
   async function syncOutboxUI() {
     if (window.BridgeIDB) outboxCache = await BridgeIDB.getOutbox();
+    window.BridgeInbox?.invalidate();
     const bar = document.getElementById('queueBar');
     const cnt = document.getElementById('queueCnt');
     if (bar && cnt) {
@@ -6380,6 +6444,7 @@
         localStorage.removeItem(oldKey);
       }
     } catch (_) {}
+    window.BridgeFlow?.transfer(node,tab,cid,nextId);
     const src = getSessionDraftKey(node, tab, cid);
     const dst = getSessionDraftKey(node, tab, nextId);
     const moved = activeUploadsBySession.get(src) || [];
@@ -6422,6 +6487,7 @@
           if (r.status < 500 && r.status !== 408) reply = await r.json();
           if (reply?.ok && !reply.replayed && !reply.deliveryUnknown && currentQueueSession(it.node, it.tab, it.cid)) {
             window.BridgeRemote?.ack(it.node, performance.now() - startedAt);
+            window.BridgeFlow?.accepted(startedAt,reply);
           }
         }
       } catch (_) { /* Query the original target instead of posting twice. */ }
@@ -6584,6 +6650,14 @@
 
   function isBridgeQueueItem(it) {
     return Boolean(it && !isNativeQueueItem(it) && !isQueueItemReadonly(it));
+  }
+
+  function expectedQueueVersion(items = curQueuedMsgs) {
+    return items.find((it) => isBridgeQueueItem(it) && it.queueVersion)?.queueVersion;
+  }
+
+  function confirmWorkBuddyStop() {
+    return window.confirm('停止 WorkBuddy 当前回合并发送这条消息？如果无法确认已停止，消息将保留。');
   }
 
   function canSendQueuedItem(it, running = isSessionRunningState(curLive)) {
@@ -6785,6 +6859,7 @@
     const runningNow = isSessionRunningState(curLive);
     const trayBusy = isSessionQueueLocked(curNode, curTab, cur);
     const mutableItems = curQueuedMsgs.filter(isBridgeQueueItem);
+    const needsReview = mutableItems.some((it) => it.deliveryUnknown);
     const hasNative = curQueuedMsgs.some(isNativeQueueItem);
     const allNative = hasNative && curQueuedMsgs.every(isNativeQueueItem);
     const bridgeOnly = curTab === 'codex' && !hasNative;
@@ -6803,11 +6878,16 @@
       const canSend = canSendQueuedItem(it, runningNow);
       const editTitle = it.canEdit === false ? '请在 Codex 桌面端编辑这条消息的附件或引用' : '放回输入框编辑';
       const disAttr = isBusy ? ' disabled' : '';
-      const steerLabel = isOpt ? '同步中' : (runningNow ? '引导' : '立即发');
+      const steerLabel = isOpt ? '同步中' : (runningNow ? (curTab === 'workbuddy' ? '停止后发' : '引导') : '立即发');
       let steerTitle = runningNow ? '中断当前步骤并立即执行此消息' : '立即发送此排队消息';
       if (isOpt) steerTitle = '正在同步到服务端队列，请稍候';
       if (!canSend) steerTitle = runningNow ? '当前回合由 Codex 执行，结束后可发送' : 'Codex 暂不可启动此消息';
       const bodyHtml = `<div class="qt-body"><span class="qt-text" title="${esc(displayTxt)}">${esc(displayTxt)}</span>${queueItemMetaPillsHtml(it, hasNative && !allNative)}</div>`;
+      if (it.deliveryUnknown && !isNative) {
+        return `<div class="qt-item" data-qid="${esc(qid)}" draggable="false">` +
+          `<span class="qt-idx">${ICON_CLOCK_SM}</span>${bodyHtml}` +
+          `<span class="qt-acts"><button type="button" class="qt-icon-btn" title="核对记录后移除" aria-label="核对后移除" onclick="removeQueuedTurn('${esc(qid)}')"${disAttr}>${ICON_CLOSE_SM}</button></span></div>`;
+      }
       if (readOnly) {
         return `<div class="qt-item is-native" data-qid="${esc(qid)}" draggable="false">` +
           `<span class="qt-idx">#${idx + 1}</span>` +
@@ -6831,6 +6911,7 @@
     const title = allNative ? 'Codex 已接收' : (hasNative ? '排队消息' : (bridgeOnly ? '桥接队列' : '待发送队列'));
     let state = '';
     if (trayBusy) state = '恢复中…';
+    else if (needsReview) state = '发送结果未知，请核对记录';
     else if (allNative) state = runningNow ? '等待当前回合完成' : '等待执行';
     else if (curQueuePaused) state = hasNative ? '桥接已暂停' : '已暂停';
     else if (bridgeOnly) state = waitingForOwner ? '等待桌面端释放会话' : '等待投递';
@@ -6848,7 +6929,7 @@
       }
     }
     const clearLabel = hasNative ? '清空工作台排队消息' : '清空排队消息';
-    const headRightHtml = mutableItems.length > 0
+    const headRightHtml = mutableItems.length > 0 && !needsReview
       ? `<span class="qt-head-right">${pauseCtrlHtml}<button type="button" class="qt-icon-btn danger" title="${clearLabel}" aria-label="${clearLabel}" onclick="clearQueuedTurns()"${trayBusy ? ' disabled' : ''}>${ICON_TRASH_SM}</button></span>`
       : '';
     tray.innerHTML =
@@ -6879,7 +6960,7 @@
         nodeId: nodeSnap,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'reorder', order: nextItems.filter(isBridgeQueueItem).map((x) => x.id) }),
+        body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'reorder', expectedQueueVersion: expectedQueueVersion(nextItems), order: nextItems.filter(isBridgeQueueItem).map((x) => x.id) }),
       });
       applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j);
       if (!j?.ok) {
@@ -7234,6 +7315,7 @@
     const qid = String(itemId || '');
     const it = curQueuedMsgs.find((x) => String(x.id) === qid);
     if (!it || it._optimistic || isQueueItemReadonly(it) || it.canRemove === false || qid.startsWith('opt_') || busyQueueIds.has(qid)) return;
+    if (it.deliveryUnknown && !window.confirm('已核对会话记录？移除后不会重发，也不会撤销已接收的消息。')) return;
     if (editingQueueId && String(editingQueueId) === qid) {
       await window.cancelEditQueuedTurn({ silent: true, skipApi: true });
     }
@@ -7301,7 +7383,7 @@
         nodeId: nodeSnap,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'clear' }),
+        body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'clear', expectedQueueVersion: expectedQueueVersion(prev) }),
       });
       if (!applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j) && !j?.ok && currentQueueSession(nodeSnap, tabSnap, cidSnap)) {
         curQueuedMsgs = prev;
@@ -7414,7 +7496,7 @@
         nodeId: nodeSnap,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'pause' }),
+        body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'pause', expectedQueueVersion: expectedQueueVersion() }),
       });
       if (j && j.ok) {
         if (cur === cidSnap && curTab === tabSnap && curNode === nodeSnap) {
@@ -7458,7 +7540,7 @@
         nodeId: nodeSnap,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'resume' }),
+        body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'resume', expectedQueueVersion: expectedQueueVersion() }),
       });
       if (j && j.ok) {
         if (handleQueuedDispatch(nodeSnap, tabSnap, cidSnap, j)) return;
@@ -7544,6 +7626,8 @@
     if (isNativeQueueItem(it)) {
       return runNativeQueueItemAction(nodeSnap, tabSnap, cidSnap, 'steer', it);
     }
+    const confirmStop = tabSnap === 'workbuddy' && isSessionRunningState(curLive);
+    if (confirmStop && !confirmWorkBuddyStop()) return;
     busyQueueIds.add(qid);
     renderQueuedTray();
     try {
@@ -7551,7 +7635,7 @@
         nodeId: nodeSnap,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'steer', itemId: qid, expectedUpdatedAt: it.updatedAt }),
+        body: JSON.stringify({ agent: tabSnap, id: cidSnap, action: 'steer', itemId: qid, expectedUpdatedAt: it.updatedAt, confirmStop }),
       });
       if (j && j.ok) {
         if (handleQueuedDispatch(nodeSnap, tabSnap, cidSnap, j)) return;
@@ -7577,7 +7661,7 @@
           syncSseStream();
           renderInteractiveHost();
         }
-        toast(j.steered ? '已中断当前步骤并引导执行' : '已立即发送此消息');
+        toast(j.steered ? (tabSnap === 'workbuddy' ? '已停止上一回合并发送' : '已提交引导') : '已立即发送此消息');
         setTimeout(() => { if (cur === cidSnap) loadConv(cidSnap, { silent: true }); }, 650);
       } else {
         applyQueueSyncFromResponse(nodeSnap, tabSnap, cidSnap, j);
@@ -7599,6 +7683,62 @@
     }
   };
 
+  function bindSendOptions() {
+    const btn = document.getElementById('sendBtn');
+    if (!btn) return;
+    let timer, consumed = false, start;
+    const eligible = () => cur && !btn.disabled && btn.dataset.mode === 'send' && !isEditingQueueActive() &&
+      isSessionRunningState(curLive) && !isSending();
+    const cancel = () => { clearTimeout(timer); timer = null; };
+    const choose = () => {
+      cancel();
+      if (!eligible()) return;
+      const target = getSessionDraftKey();
+      const body = document.getElementById('msgActionBody');
+      const canGuide = canSendQueuedItem({});
+      body.innerHTML = UI.sheetItem({id:'pickQueue',icon:'inboxGroup',label:'加入队列',chevron:false}) +
+        UI.sheetItem({id:'pickGuide',icon:'exec',label:canGuide ? '引导当前回合' : '桌面端执行中，暂不支持引导',chevron:false});
+      const act = steer => {
+        closeSheet('msgActionSheet');
+        if (target !== getSessionDraftKey() || !eligible() || (steer && !canSendQueuedItem({}))) {
+          toast('会话状态已变化，请重新确认');
+          return;
+        }
+        window.send({steer});
+      };
+      const guide = body.querySelector('#pickGuide');
+      guide.disabled = !canGuide;
+      guide.onclick = () => act(true);
+      body.querySelector('#pickQueue').onclick = () => act(false);
+      openTrackedSheet('msgActionSheet');
+    };
+    btn.addEventListener('pointerdown', e => {
+      cancel(); consumed = false;
+      if (!eligible() || e.button !== 0) return;
+      start = {x:e.clientX,y:e.clientY,target:getSessionDraftKey()};
+      timer = setTimeout(() => {
+        consumed = true;
+        if (start.target === getSessionDraftKey()) choose();
+      },480);
+    });
+    btn.addEventListener('pointermove', e => {
+      if (timer && Math.hypot(e.clientX-start.x,e.clientY-start.y) > 10) cancel();
+    });
+    for (const name of ['pointercancel','pointerleave','pointerup']) btn.addEventListener(name,cancel);
+    btn.addEventListener('contextmenu', e => {
+      if (consumed || eligible()) { e.preventDefault(); if (!consumed) { consumed = true; choose(); } }
+    });
+    btn.addEventListener('click',e => {
+      if (!consumed || !e.detail) return;
+      consumed = false;
+      e.preventDefault(); e.stopImmediatePropagation();
+    },true);
+    for (const el of [btn,document.getElementById('inp')]) el?.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' || !e.altKey || e.isComposing || !eligible()) return;
+      e.preventDefault(); e.stopImmediatePropagation(); choose();
+    },true);
+  }
+
   window.onComposerPrimaryAction = function () {
     if (!cur) return;
     const ta = document.getElementById('inp');
@@ -7615,8 +7755,11 @@
     if (!cur || isSending()) return;
     if (deliveryOffline(curNode)) { saveDraft(); toast('目标设备离线，草稿已保留'); return; }
     if (!checkComposerUploads()) return;
+    if (historyPage || pageLoading) latest();
     const wantSteer = Boolean(opt && opt.steer);
     const wantInterrupt = Boolean(opt && opt.interrupt);
+    const confirmStop = curTab === 'workbuddy' && (wantSteer || wantInterrupt) && isSessionRunningState(curLive);
+    if (confirmStop && !confirmWorkBuddyStop()) return;
     if (isEditingQueueActive() && !wantSteer && !wantInterrupt) {
       return window.commitEditQueuedTurn();
     }
@@ -7708,6 +7851,7 @@
     const body = { id: sendCur, content: text, rawText: rawUserText, contexts: ctxs, mid, attachments: attIds };
     if (wantSteer) body.steer = true;
     if (wantInterrupt) body.interrupt = true;
+    if (confirmStop) body.confirmStop = true;
     const it = { node: sendNode, tab: sendTab, cid: sendCur, ts: submittedAt, mid, text, body, atts: sanitizeAttsForDraft(atts) };
     const epoch = nodeEpoch;
     try {
@@ -7944,6 +8088,8 @@
     if (!cur || !apiBase().stop) return;
     if (deliveryOffline(curNode)) { toast('目标设备离线，无法确认停止'); return; }
     const stopCur = cur, stopNode = curNode, stopTab = curTab, stopEpoch = nodeEpoch;
+    const c=BridgeApp.flowContext(), children=BridgeFlow.related(c);
+    if (children.length && confirm('同时暂停关联的协作任务和队列？取消则只停止当前会话。')) BridgeFlow.stopRelated(c,children);
     const stillCurrent = () => stopEpoch === nodeEpoch && currentQueueSession(stopNode, stopTab, stopCur);
     const btn = document.getElementById('sendBtn');
     if (btn) btn.disabled = true;
@@ -8278,6 +8424,7 @@
     }
     const dr = document.getElementById('wsDrawer');
     const wasOpen = dr?.classList.contains('on');
+    if (wsDrawerOpen !== wasOpen) window.BridgeRemote?.workspace(wsDrawerOpen);
     if (wsDrawerOpen) openMobileLayer('wsDrawer');
     if (dr) dr.classList.toggle('on', wsDrawerOpen);
     if (wsDrawerOpen) refreshWsDrawer();
@@ -8348,6 +8495,7 @@
       if (epochSnap !== nodeEpoch || nodeSnap !== curNode || cidSnap !== cur || !box.isConnected) return;
       if (!j.ok || !j.diff) { box.innerHTML = `<div class="side-empty">${esc(j.error || '无 Diff 内容')}</div>`; return; }
       box.innerHTML = `<div class="ws-preview-box"><div class="ws-preview-head"><span>${esc(file || '全量 Diff')}</span>${file ? `<button type="button" class="copy-code-btn" title="添加为引用胶囊" aria-label="引用路径" data-fp="${esc(file)}" onclick="BridgeApp.addFileRef(this.dataset.fp)">${UI.icon('at', { size: 13 })}</button>` : ''}</div><pre>${highlightCode(j.diff, 'diff')}</pre></div>`;
+      if (j.version) BridgeFlow.diff(box.querySelector('pre'),j);
     } catch (e) { if (epochSnap === nodeEpoch && nodeSnap === curNode && cidSnap === cur && box.isConnected) box.innerHTML = '<div class="side-empty">加载失败</div>'; }
   };
   let wsSearchDeb = null;
@@ -8596,6 +8744,7 @@
       const canonRawUrl = buildLocalFileApiUrl(canonTarget, 'raw', ctxObj);
       const canonDlUrl = buildLocalFileApiUrl(canonTarget, 'raw', ctxObj, { download: true });
       if (j.kind === 'image') {
+        if (!document.getElementById('filePreviewModal')?.classList.contains('on')) return;
         closeModal('filePreviewModal');
         const refImg = j.inWorkspace && j.relPath ? j.relPath : (j.absPath || cls.path || raw);
         UI.lightbox.open(canonRawUrl, {
@@ -8738,7 +8887,10 @@
     const sub = document.getElementById('splitSub');
     const { node, tab, id } = target;
     try {
-      const j = await api(buildTranscriptUrl(tab, id, 12), { nodeId: node, cache: 'no-store' });
+      const shared = node === curNode && tab === curTab && id === cur && msgData.length;
+      const r = shared ? {ok:true,data:{messages:msgData,ws:curWsPath,live:curLive,queuedMessages:curQueuedMsgs,pendingUserMessages:curPendingUserMessages}}
+        : await fetchAndCacheTranscript(node,tab,id,{limit:12});
+      const j = r.ok ? {...r.data,ok:true,messages:r.data.messages.slice(-12)} : null;
       if (splitTarget !== target || generation !== splitRevision) return;
       if (!j?.ok) throw new Error();
       Object.assign(box.dataset, { splitNode: node, splitTab: tab, splitId: id, splitWs: j.ws || '' });
@@ -8978,6 +9130,9 @@
     const q = ((document.getElementById('cmdInput') || {}).value || '').trim().toLowerCase();
     const list = document.getElementById('cmdList');
     if (!list) return;
+    clearTimeout(cmdLookupTimer); cmdLookupCtl?.abort();
+    list.querySelector('#flowMatches')?.remove();
+    if (window.BridgeFlow?.search(q,list)) return;
     const launchCmds = getInstalledAgents().reduce((acc, t) => {
       const st = getClientState(t, curNode);
       if (st.probed && !st.clientRunning && st.canLaunch) {
@@ -9002,7 +9157,7 @@
       { icon: ICON_GRID, label: '应用', sub: 'Action', fn: () => { closeModal('cmdPalette'); openWebMounts(); } },
       { icon: ICON_REFRESH, label: '检查更新与版本管理', sub: 'Action', fn: () => { closeModal('cmdPalette'); openUpdateModal(); } },
       { icon: ICON_NEW_CHAT, label: '新建会话', sub: 'Action', fn: () => { closeModal('cmdPalette'); openNewChatModal(); } },
-      { icon: ICON_BELL, label: '通知中心与 Webhook', sub: 'Action', fn: () => { closeModal('cmdPalette'); openEventsModal(); } },
+      { icon: ICON_BELL, label: '通知设置', sub: 'Action', fn: () => { closeModal('cmdPalette'); openEventsModal('notify'); } },
       { icon: ICON_FOLDER, label: '打开工作区变更 / 产物', sub: 'Action', fn: () => { closeModal('cmdPalette'); toggleWsDrawer(true); } },
       { icon: ICON_ARCHIVE, label: showArchived ? '返回常规会话列表' : '查看已归档会话', sub: 'Action', fn: () => { closeModal('cmdPalette'); toggleArchivedFilter(); } },
       { icon: ICON_MOON, label: '切换浅色 / 深色主题', sub: 'Action', fn: () => { closeModal('cmdPalette'); toggleTheme(); } },
@@ -9056,10 +9211,12 @@
     const active = () => !signal.aborted && node === curNode && tab === curTab && sid === cur &&
       document.getElementById('cmdPalette')?.classList.contains('on');
     function paint() {
+      const results = list.querySelector('#flowMatches');
       list.innerHTML = items.length
         ? items.slice(0, 60).map((it, i) => UI.menuItem({ variant:'pop', iconHtml:it.icon || '', label:it.label, sub:it.sub, attrs:'data-ci="' + i + '"' })).join('')
         : UI.emptyState({ title:'无匹配项' });
       list.querySelectorAll('.pop-item').forEach((btn, i) => { btn.onclick = items[i].fn; });
+      if (results) list.append(results);
     }
     if (q) {
       for (const n of nodes) {
@@ -9184,11 +9341,14 @@
   };
 
   window.openModal = (id) => {
-    if (id !== 'filePreviewModal') openMobileLayer(id);
+    openMobileLayer(id);
     UI.modal.open(id);
   };
   window.closeModal = (id) => {
     const wasOpen = document.getElementById(id)?.classList.contains('on');
+    if (wasOpen && id === 'filePreviewModal') {
+      document.querySelectorAll('#filePreviewModal audio,#filePreviewModal video').forEach(m => { m._previewSrc = m.getAttribute('src'); });
+    }
     UI.modal.close(id);
     if (wasOpen) finishMobileLayer(id);
   };
@@ -9202,6 +9362,19 @@
     syncMobileBottomNav();
     if (returnFocus) mobileActionsTrigger?.focus({ preventScroll: true });
     mobileActionsTrigger = null;
+  };
+  // All image entry points, including attachment thumbnails and preview links, share one history layer.
+  const { open:showImage, close:hideImage } = UI.lightbox;
+  let lastLightbox;
+  UI.lightbox.open = (src,opt) => {
+    if (!src) return;
+    lastLightbox = [src,opt];
+    openMobileLayer('imgLightbox');
+    showImage(src,opt);
+  };
+  UI.lightbox.close = () => {
+    hideImage();
+    finishMobileLayer('imgLightbox');
   };
   window.openLightbox = function (src, opt) {
     const o = Object.assign({}, opt || {});
@@ -9250,7 +9423,22 @@
   window.BridgeApp = {
     esc, md, api, nodePath, toast, copyPlainText, switchNode, loadList, checkAllHealth, loadQuota,
     launchAgentClient, queueDeliveryNotice,
-    jumpToSession,
+    jumpToSession, latest, nextPage, historyJump: t => readPage('jump', t),
+    flowContext: () => ({node:curNode,agent:curTab,sid:cur,ws:curWsPath,project:curProjectName,
+      live:curLive,web:webMode,past:!!historyPage,messages:historyPage?.messages || msgData}),
+    flowFold: (n,t,id,expanded)=>{if(['pinned','none'].includes(id)||String(id).startsWith('p_')) gs(t,n)[id]=expanded;},
+    flowSeen: (n,t,id,ts) => {const k=readKey(id,t,n); if (ts > (readMap[k] || 0)) { readMap[k]=ts; saveRead(); }},
+    flowStatus: (nodeId,tab,id)=>api(buildTranscriptUrl(tab,id,1,'&fresh=1'),{nodeId,cache:'no-store'}),
+    stopPath: agent=>AGENTS[agent].stop,
+    refreshInboxList: () => isSideHoldActive() ? scheduleDeferredRenderGroups() : renderGroups(),
+    syncInboxCards: renderInteractiveHost,
+    getPendingDeliveries: () => outboxCache.map(normalizeOutbox),
+    getInboxBucket: (n, a) => getSessionBucket(a, n, false),
+    getInboxLive: (n, a, s) => n === curNode && a === curTab ? effectiveSessionLive(s) : s.live,
+    getInboxListUrl: (a, ver) => AGENTS[a].sessions(false, ver || '', false),
+    cacheInboxList: (n, a, j) => applySessionPayloadToCache(n, a, false, j.sessions, j.projects || [],
+      { ver:j.ver, mirrored:j.mirrored }),
+    isSessionRunningState, isMobile,
     getCurTab: () => curTab,
     getCurId: () => cur,
     getSessionTitle: (tab, id) => getSessionBucket(tab, curNode, false)?.all?.find(s => s.id === id)?.title,
@@ -9325,9 +9513,6 @@
     openLocalFileLink,
     focusComposerWith: (txt) => insertIntoComposer(txt),
     onPlanApproved: () => { curSessionMode = curTab === 'workbuddy' ? 'craft' : 'default'; updateModeTogglePill(); },
-    pushModalState: (modalName) => {
-      if (history.state?.modal !== modalName) pushNavState(location.hash, modalName);
-    },
     isWeakNetwork: () => isWeakNetwork(),
   };
 
@@ -9442,7 +9627,7 @@
         node: curNode, tab: curTab, sid: cur, live: curLive, running: isSessionRunningState(curLive),
         activity: curLastActivityTs, ws: curWsPath, queued: curQueuedMsgs.length, web: webMode,
       }),
-      getOutputs: () => getCurrentTurnModelMsgs().map(m => m.text || m.content || '').join('\n'),
+      getOutputs: () => getCurrentTurnModelMsgs(historyPage?.messages || msgData).map(m => m.text || m.content || '').join('\n'),
       restore: () => {
         if (cur && !webMode) {
           resetSseBackoff();
@@ -9452,6 +9637,7 @@
       },
     });
     initMobileBottomNav();
+    bindSendOptions();
     for (const sheet of document.querySelectorAll('#mobileSheet, #msgActionSheet')) {
       let pressedBackdrop = false;
       sheet.addEventListener('pointerdown', (e) => { pressedBackdrop = e.target === sheet; });
@@ -9693,12 +9879,12 @@
           UI.lightbox.close();
           return;
         }
-        if (isMobile() && dismissMobileLayer()) {
+        if ((isMobile() || history.state?.layer) && dismissMobileLayer()) {
           e.preventDefault();
           return;
         }
         closePopMenus();
-        ['cmdPalette', 'newChatModal', 'queueModal', 'codeFullModal', 'filePreviewModal', 'eventsModal', 'webMountModal', 'updateModal', 'remotePanel', 'inboxModal'].forEach(closeModal);
+        ['cmdPalette', 'newChatModal', 'queueModal', 'codeFullModal', 'filePreviewModal', 'eventsModal', 'webMountModal', 'updateModal', 'remotePanel', 'inboxModal', 'flowPanel'].forEach(closeModal);
         closeSheet('msgActionSheet'); closeSheet('mobileSheet');
         if (webMode && window.BridgeMounts && BridgeMounts.isFullscreen()) BridgeMounts.toggleFullscreen(false);
       }

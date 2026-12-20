@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
+from unittest.mock import patch
 
 from codex_writer_e2e import Responses, ResponsesServer, isolate, wait_until
 
@@ -64,6 +65,27 @@ def check(bridge):
     wait_until(finished, "resume", 20)
     assert bridge._codex_review_mode(tid)["enabled"]
     print("PASS: Codex app-server approval, denial, draft promotion and protected resume")
+
+    draft = bridge.codex_create_session(bridge.HERE)
+    bridge._codex_prefs_set(draft["id"], {"reviewPolicy": "readonly"})
+    with patch.object(bridge, "_verify_codex_review", wraps=bridge._verify_codex_review) as verified:
+        tid = bridge.codex_send(draft["id"], "read-only review", mid="test-read-1")["id"]
+        wait_until(finished, "read-only thread/start and turn/start", 20)
+        assert bridge._codex_review_mode(tid)["readOnly"]
+        bridge.codex_send(tid, "resume read-only", mid="test-read-2")
+        wait_until(finished, "read-only thread/resume", 20)
+        assert verified.call_count == 2
+        for call in verified.call_args_list:
+            policy = call.args[0]["result"]
+            assert policy["approvalPolicy"] == "never"
+            assert policy["sandbox"]["type"] == "readOnly" and not policy["sandbox"].get("networkAccess")
+    try:
+        bridge._codex_review_mode(tid, {"enabled": False, "confirmed": True, "version": "initial"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Read-only review must not be escalated")
+    print("PASS: real Codex read-only start, resume and rejection of permission upgrade")
 
 
 if __name__ == "__main__":

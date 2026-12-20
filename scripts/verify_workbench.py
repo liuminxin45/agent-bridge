@@ -33,7 +33,7 @@ def verify(port, version, prev_pid=0, desktop=False):
         raise ValueError("等待旧进程排空")
     checks = ["进程版本"]
     idx = get(port, "/").decode("utf-8")
-    for name in ("remote.js", "remote.css", "inbox.js", "inbox.css", "main.js", "uploads.js"):
+    for name in ("remote.js", "remote.css", "inbox.js", "inbox.css", "main.js", "uploads.js", "flow.css", "flow.js"):
         match = re.search(r"/static/app/" + re.escape(name) + r"\?v=[0-9.]+", idx)
         if not match or len(get(port, match.group())) < 100:
             raise ValueError("静态文件缺失 " + name)
@@ -43,6 +43,16 @@ def verify(port, version, prev_pid=0, desktop=False):
     if b"ABUI" not in get(port, "/static/ui-kit.html"):
         raise ValueError("组件库加载失败")
     checks.append("静态资源与组件库")
+    conn = HTTPConnection("127.0.0.1", port, timeout=8)
+    try:
+        conn.request("POST", "/api/reading", json.dumps({"op":"list","profile":uuid.uuid4().hex + uuid.uuid4().hex}),
+                     {"Content-Type":"application/json"})
+        r = json.loads(conn.getresponse().read())
+        if not r.get("ok") or r.get("records") != []:
+            raise ValueError("阅读记录隔离检查失败")
+    finally:
+        conn.close()
+    checks.append("独立阅读记录")
     data = request("/api/workbench")
     for _ in range(10):
         if not data.get("refreshing"):

@@ -34,10 +34,11 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=7.21">
-  <link rel="stylesheet" href="/static/app/theme.css?v=7.21">
-  <link rel="stylesheet" href="/static/app/remote.css?v=7.21">
-  <link rel="stylesheet" href="/static/app/inbox.css?v=7.21">
+  <link rel="stylesheet" href="/static/app/ui.css?v=7.22">
+  <link rel="stylesheet" href="/static/app/theme.css?v=7.22">
+  <link rel="stylesheet" href="/static/app/remote.css?v=7.22">
+  <link rel="stylesheet" href="/static/app/inbox.css?v=7.22">
+  <link rel="stylesheet" href="/static/app/flow.css?v=7.22">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -53,7 +54,7 @@
         <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
           <span class="tab-logo">
             <svg id="qring-agy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/antigravity.svg?v=7.21" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/antigravity.svg?v=7.22" alt="" draggable="false">
             <span id="dot-agy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Antigravity</span>
@@ -61,7 +62,7 @@
         <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
           <span class="tab-logo">
             <svg id="qring-codex" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/codex.png?v=7.21" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/codex.png?v=7.22" alt="" draggable="false">
             <span id="dot-codex" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Codex</span>
@@ -69,7 +70,7 @@
         <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
           <span class="tab-logo">
             <svg id="qring-workbuddy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=7.21" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=7.22" alt="" draggable="false">
             <span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">WorkBuddy</span>
@@ -205,12 +206,13 @@
         <div id="msgScroll" class="msg-scroll">
           <div class="msg-container">
             <div id="msgList"></div>
+            <div id="pageNext" class="load-older" hidden><button onclick="BridgeApp.nextPage()">加载后续消息</button></div>
             <div id="sseStreamHost"></div>
             <div id="convCardsHost"></div>
           </div>
         </div>
 
-        <button id="scrollBottomBtn" type="button" class="scroll-bottom-btn" title="回到底部" aria-label="回到底部" onclick="scrollToBottom(true)">
+        <button id="scrollBottomBtn" type="button" class="scroll-bottom-btn" title="回到底部" aria-label="回到底部" onclick="BridgeApp.latest()">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
         </button>
       </div>
@@ -329,7 +331,7 @@
 <div id="eventsModal" class="ab-modal" onclick="if(event.target===this)closeEventsModal()">
   <div class="ab-dialog wide">
     <div class="ab-dialog-head">
-      <span>通知中心</span>
+      <span>通知设置</span>
       <div class="ab-dialog-head-acts">
         <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeEventsModal()">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -356,6 +358,7 @@
       <div class="ab-field">
         <input id="cmdInput" type="search" placeholder="搜索设备、会话、项目和文件…" oninput="renderCmdPalette()">
       </div>
+      <div id="flowFilters"></div>
       <div id="cmdList" class="ab-menu-list"></div>
     </div>
   </div>
@@ -535,6 +538,12 @@
 </div>
 
 <!-- ================= Mobile Sheets & Lightbox & Toast ================= -->
+<div id="flowPanel" class="ab-modal" role="dialog" aria-modal="true" aria-labelledby="flowHeading" onclick="if(event.target===this)closeModal('flowPanel')">
+  <div class="ab-dialog">
+    <div class="ab-dialog-head"><strong id="flowHeading"></strong><button class="icon-btn" id="flowDismiss" aria-label="关闭" onclick="closeModal('flowPanel')"></button></div>
+    <div class="ab-dialog-body" id="flowContent"></div>
+  </div>
+</div>
 <div id="remotePanel" class="ab-modal" role="dialog" aria-modal="true" aria-labelledby="remoteHeading">
   <div class="ab-dialog" id="remoteContent"></div>
 </div>
@@ -564,15 +573,16 @@
 <div id="abNotifStack" class="ab-notif-stack" aria-live="polite"></div>
 
 <script src="/static/marked.min.js" defer></script>
-<script src="/static/app/idb.js?v=7.21" defer></script>
-<script src="/static/app/ui.js?v=7.21" defer></script>
-<script src="/static/app/cards.js?v=7.21" defer></script>
-<script src="/static/app/inbox.js?v=7.21" defer></script>
-<script src="/static/app/remote.js?v=7.21" defer></script>
-<script src="/static/app/webhooks.js?v=7.21" defer></script>
-<script src="/static/app/mounts.js?v=7.21" defer></script>
-<script src="/static/app/updater.js?v=7.21" defer></script>
-<script src="/static/app/uploads.js?v=7.21" defer></script>
-<script src="/static/app/main.js?v=7.21" defer></script>
+<script src="/static/app/idb.js?v=7.22" defer></script>
+<script src="/static/app/ui.js?v=7.22" defer></script>
+<script src="/static/app/cards.js?v=7.22" defer></script>
+<script src="/static/app/inbox.js?v=7.22" defer></script>
+<script src="/static/app/remote.js?v=7.22" defer></script>
+<script src="/static/app/webhooks.js?v=7.22" defer></script>
+<script src="/static/app/mounts.js?v=7.22" defer></script>
+<script src="/static/app/updater.js?v=7.22" defer></script>
+<script src="/static/app/uploads.js?v=7.22" defer></script>
+<script src="/static/app/flow.js?v=7.22" defer></script>
+<script src="/static/app/main.js?v=7.22" defer></script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'agent-bridge-shell-v7.21';
+const CACHE_NAME = 'agent-bridge-shell-v7.22';
 const PRECACHE_URLS = [
   '/',
   '/static/manifest.json',
@@ -6,41 +6,42 @@ const PRECACHE_URLS = [
   '/static/marked.min.js',
   '/static/fonts/PlusJakartaSans-latin.woff2',
   '/static/fonts/JetBrainsMono-latin.woff2',
-  '/static/brands/antigravity.svg?v=7.21',
-  '/static/brands/codex.png?v=7.21',
-  '/static/brands/workbuddy.svg?v=7.21',
-  '/static/app/ui.css?v=7.21',
-  '/static/app/theme.css?v=7.21',
-  '/static/app/idb.js?v=7.21',
-  '/static/app/ui.js?v=7.21',
-  '/static/app/cards.js?v=7.21',
-  '/static/app/remote.css?v=7.21',
-  '/static/app/inbox.css?v=7.21',
-  '/static/app/inbox.js?v=7.21',
-  '/static/app/remote.js?v=7.21',
-  '/static/qr.js?v=7.21',
-  '/static/sha256-worker.js?v=7.21',
-  '/static/app/webhooks.js?v=7.21',
-  '/static/app/mounts.js?v=7.21',
-  '/static/app/updater.js?v=7.21',
-  '/static/app/uploads.js?v=7.21',
-  '/static/app/main.js?v=7.21',
+  '/static/brands/antigravity.svg?v=7.22',
+  '/static/brands/codex.png?v=7.22',
+  '/static/brands/workbuddy.svg?v=7.22',
+  '/static/app/ui.css?v=7.22',
+  '/static/app/theme.css?v=7.22',
+  '/static/app/idb.js?v=7.22',
+  '/static/app/ui.js?v=7.22',
+  '/static/app/cards.js?v=7.22',
+  '/static/app/remote.css?v=7.22',
+  '/static/app/inbox.css?v=7.22',
+  '/static/app/inbox.js?v=7.22',
+  '/static/app/remote.js?v=7.22',
+  '/static/qr.js?v=7.22',
+  '/static/sha256-worker.js?v=7.22',
+  '/static/app/webhooks.js?v=7.22',
+  '/static/app/mounts.js?v=7.22',
+  '/static/app/updater.js?v=7.22',
+  '/static/app/uploads.js?v=7.22',
+  '/static/app/flow.css?v=7.22',
+  '/static/app/flow.js?v=7.22',
+  '/static/app/main.js?v=7.22',
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)).catch(() => {})
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)).then(() => self.skipWaiting())
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith('agent-bridge-shell-') && k !== CACHE_NAME).map((k) => caches.delete(k)))
     )
   );
-  self.clients.claim();
+  event.waitUntil(self.clients.claim());
 });
 
 function networkWithCacheFallback(req, timeoutMs) {
@@ -55,7 +56,7 @@ function networkWithCacheFallback(req, timeoutMs) {
     netPromise,
     new Promise((_, reject) => setTimeout(() => reject(new Error('sw-timeout')), timeoutMs)),
   ]).catch(() =>
-    caches.match(req).then((cached) => cached || netPromise).catch(() => caches.match('/'))
+    caches.match(req,{cacheName:CACHE_NAME}).then((cached) => cached || netPromise).catch(() => req.mode === 'navigate' ? caches.match('/',{cacheName:CACHE_NAME}) : Response.error())
   );
 }
 
@@ -81,7 +82,7 @@ self.addEventListener('fetch', (event) => {
     (url.pathname.startsWith('/static/') && url.searchParams.has('v'));
   if (isImmutableAsset) {
     event.respondWith(
-      caches.match(req).then((cached) => cached || fetch(req).then((resp) => {
+      caches.match(req,{cacheName:CACHE_NAME}).then((cached) => cached || fetch(req).then((resp) => {
         if (resp && resp.ok) {
           const clone = resp.clone();
           caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});

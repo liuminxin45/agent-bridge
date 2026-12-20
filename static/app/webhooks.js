@@ -12,7 +12,10 @@
   let lastSeq = 0;
   let liveEvents = [];
   let cachedHooks = [];
-  let activeSubTab = 'notify'; // 'notify' | 'webhooks' | 'stream'
+  let activeSubTab = 'notify';
+  const recentNotifications = new Map();
+  const quietTime = value => /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : '';
+  const mergeWindow = value => [0,30,120,300].includes(Number(value)) ? Number(value) : 30;
   let editingHookId = '';
   let typeFilter = 'all';
   let audioCtx = null;
@@ -97,6 +100,7 @@
         enabled: legacyOn,
         sound: true,
         vibrate: true,
+        quietFrom:'', quietTo:'', merge:30,
         scopes: DEFAULT_SCOPES.slice(),
       };
     }
@@ -107,6 +111,7 @@
       enabled: typeof raw.enabled === 'boolean' ? raw.enabled : legacyOn,
       sound: raw.sound !== false,
       vibrate: raw.vibrate !== false,
+      quietFrom:quietTime(raw.quietFrom), quietTo:quietTime(raw.quietTo), merge:mergeWindow(raw.merge),
       scopes,
     };
   }
@@ -116,6 +121,7 @@
       enabled: !!prefs.enabled,
       sound: prefs.sound !== false,
       vibrate: prefs.vibrate !== false,
+      quietFrom:quietTime(prefs.quietFrom), quietTo:quietTime(prefs.quietTo), merge:mergeWindow(prefs.merge),
       scopes: Array.isArray(prefs.scopes) ? prefs.scopes.slice() : DEFAULT_SCOPES.slice(),
     };
     try {
@@ -358,14 +364,24 @@
     const label = EVENT_LABELS[ev.type] || ev.type || '新通知';
     const title = `Agent Bridge · ${label}`;
     const body = o.isTest ? '通知功能可用' : '打开 Agent Bridge 查看详情';
-    const target = { nodeId: o.nodeId || 'local', agent: d.agent || '', sessionId: d.sessionId || '',
+    const target = { nodeId: o.nodeId || 'local', type: ev.type, agent: d.agent || '', sessionId: d.sessionId || '',
       ts: ev.ts_ms || d.ts, durationMs: d.durationMs, interactionId: d.interactionId };
 
     const env = detectNotificationEnv();
     const tag = ev.id || `ab-${Date.now()}`;
+    if (!o.isTest) {
+      const clock = new Date().toTimeString().slice(0,5);
+      const {quietFrom:start,quietTo:end} = prefs;
+      if (start && end && (start <= end ? clock >= start && clock < end : clock >= start || clock < end)) return;
+      const group = JSON.stringify([target.nodeId,target.agent,target.sessionId,ev.type]);
+      const prev = recentNotifications.get(group);
+      if (prev && (prev.id === tag || Date.now() - prev.at < prefs.merge * 1000)) return;
+      recentNotifications.set(group,{id:tag,at:Date.now()});
+      if (recentNotifications.size > 256) recentNotifications.delete(recentNotifications.keys().next().value);
+    }
 
     // Channel 1: Native JS Bridge (e.g. WebToApp WebView container with bridge)
-    if (env.nativeBridge) {
+    if (env.nativeBridge && (document.hidden || o.isTest)) {
       try {
         env.nativeBridge.target[env.nativeBridge.method](title, body);
       } catch (e) {
@@ -403,7 +419,7 @@
     }
 
     // Channel 3: In-App Banner + Sound + Vibrate (always active in WebToApp/HTTP or foreground/test)
-    if (o.isTest || o.forceInApp || !document.hidden || env.mode !== 'web_granted') {
+    if (o.isTest || o.forceInApp || !document.hidden) {
       showInAppBanner(title, body, target);
     }
     if (prefs.sound) playSoftChime();
@@ -416,7 +432,7 @@
 
   function shouldKeepEventStream() {
     const modal = document.getElementById('eventsModal');
-    if (modal && modal.classList.contains('on')) return true;
+    if (modal && modal.classList.contains('on') && activeSubTab === 'stream') return true;
     return !IS_EMBEDDED && loadPrefs().enabled;
   }
 
@@ -572,13 +588,16 @@
   function renderTabsHeader() {
     const bar = document.getElementById('evModalTabs');
     if (!bar) return;
+    const advanced = activeSubTab !== 'notify';
     bar.innerHTML = [
-      ['notify', '通知'],
-      ['webhooks', 'Webhook'],
-      ['stream', '事件流'],
+      ['notify', '提醒'],
+      ['history', '高级'],
     ].map(([id, lbl]) => (
-      `<button type="button" class="ev-tab${activeSubTab === id ? ' active' : ''}" data-evtab="${id}">${lbl}</button>`
-    )).join('');
+      `<button type="button" class="ev-tab${advanced === (id === 'history') ? ' active' : ''}" data-evtab="${id}">${lbl}</button>`
+    )).join('') + (advanced ? '<select class="ctl-select" id="evAdvanced" aria-label="高级通知选项">' +
+      [['history','通知历史'],['webhooks','Webhook'],['stream','事件记录']].map(([id,label]) =>
+        '<option value="' + id + '"' + (activeSubTab === id ? ' selected' : '') + '>' + label + '</option>').join('') + '</select>' : '');
+    if (advanced) bar.querySelector('#evAdvanced').onchange = e => { activeSubTab = e.target.value; renderModalBody(); };
     bar.querySelectorAll('.ev-tab').forEach((b) => {
       b.onclick = () => {
         activeSubTab = b.dataset.evtab;
@@ -654,12 +673,19 @@
       `<div class="ev-notif-banner-body">` +
       `<div class="ev-notif-banner-head">${ui().badge({ text: env.badge, variant: env.variant, pill: true })}</div>` +
       `<div class="ev-notif-banner-desc">${esc(env.desc)}</div>` +
+      '<div class="ev-notif-banner-desc">网页关闭或被系统暂停后，重新打开可补看通知。持续推送可在高级选项配置独立的 Webhook。</div>' +
       `</div></div>` +
       `<div class="ev-notif-banner-acts">${extraCta}${ui().button({ id: 'evTestNotifBtn', label: '测试通知', variant: 'tonal', size: 'sm', icon: 'exec' })}</div>` +
       `</div>` +
       `<div class="ev-sec">` +
       `<div class="ev-sec-title">提醒方式</div>` +
       switchesHtml +
+      '<div class="ix-preference"><span>本机免打扰</span>' +
+      '<input id="evQuietFrom" type="time" aria-label="免打扰开始" value="' + prefs.quietFrom + '"> 至 ' +
+      '<input id="evQuietTo" type="time" aria-label="免打扰结束" value="' + prefs.quietTo + '"></div>' +
+      '<label class="ix-preference"><span>合并同会话同类提醒</span><select id="evMerge">' +
+      [[0,'不合并'],[30,'30 秒'],[120,'2 分钟'],[300,'5 分钟']].map(([val,label]) =>
+        '<option value="' + val + '"' + (val === prefs.merge ? ' selected' : '') + '>' + label + '</option>').join('') + '</select></label>' +
       `</div>` +
       `<div class="ev-sec">` +
       `<div class="ev-sec-title">通知事件范围</div>` +
@@ -667,6 +693,9 @@
       `</div>`;
 
     document.getElementById('evTestNotifBtn').onclick = triggerTestNotification;
+    for (const [id,field] of [['evQuietFrom','quietFrom'],['evQuietTo','quietTo'],['evMerge','merge']]) {
+      document.getElementById(id).onchange = e => savePrefs({...loadPrefs(),[field]:e.target.value});
+    }
 
     const goWhBtn = document.getElementById('evGoWebhookBtn');
     if (goWhBtn) {
@@ -691,7 +720,7 @@
             app().toast && app().toast('未获浏览器系统授权，已保留应用内提醒');
           }
         } catch (e) {}
-        renderNotifyTab();
+        if (activeSubTab === 'notify') renderNotifyTab();
       };
     }
 
@@ -707,7 +736,7 @@
       if (shouldKeepEventStream()) startGlobalEventStream();
       else stopGlobalEventStream();
       app().toast && app().toast(wantOn ? '已开启实时通知' : '已关闭实时通知');
-      renderNotifyTab();
+      if (activeSubTab === 'notify') renderNotifyTab();
     };
 
     document.getElementById('evNotifSound').onchange = (ev) => {
@@ -736,6 +765,7 @@
   }
 
   function renderStreamTab() {
+    if (activeSubTab !== 'stream') return;
     const body = document.getElementById('evModalBody');
     if (!body) return;
     const filtered = liveEvents.filter((e) => eventMatchesStreamFilter(e, typeFilter));
@@ -771,7 +801,9 @@
     let data;
     try {
       data = await fetch('/api/webhooks').then((r) => r.json());
+      if (activeSubTab !== 'webhooks') return;
     } catch (e) {
+      if (activeSubTab !== 'webhooks') return;
       body.innerHTML = ui().emptyState({ icon: 'warn', title: '读取 Webhook 列表失败', compact: false });
       return;
     }
@@ -1002,8 +1034,13 @@
 
   function renderModalBody() {
     renderTabsHeader();
+    if (shouldKeepEventStream()) startGlobalEventStream();
+    else stopGlobalEventStream();
     if (activeSubTab === 'notify') {
       renderNotifyTab();
+    } else if (activeSubTab === 'history') {
+      document.getElementById('evModalBody').innerHTML = '<section id="ixHistory" aria-label="通知历史"></section>';
+      window.BridgeInbox?.mountHistory();
     } else if (activeSubTab === 'webhooks') {
       renderWebhooksTab();
     } else {
@@ -1012,27 +1049,19 @@
   }
 
   window.openEventsModal = function (tabName) {
-    if (tabName === 'notify' || tabName === 'webhooks' || tabName === 'stream') {
+    if (['notify','history','webhooks','stream'].includes(tabName)) {
       activeSubTab = tabName;
     } else if (tabName === 'docs') {
       activeSubTab = 'webhooks';
     }
     const modal = document.getElementById('eventsModal');
     if (!modal) return;
-    const wasOn = modal.classList.contains('on');
-    modal.classList.add('on');
-    if (!wasOn && app().pushModalState) app().pushModalState('events');
-    startGlobalEventStream();
+    window.openModal('eventsModal');
     renderModalBody();
   };
 
-  window.closeEventsModal = function (fromHistory) {
-    if (!fromHistory && history.state && history.state.abNav && history.state.modal === 'events' && history.state.depth > 0) {
-      history.back();
-      return;
-    }
-    const modal = document.getElementById('eventsModal');
-    if (modal) modal.classList.remove('on');
+  window.closeEventsModal = function () {
+    window.closeModal('eventsModal');
     if (!shouldKeepEventStream()) stopGlobalEventStream();
   };
 

@@ -22,9 +22,11 @@ STATES = {'completed': 'completed', 'error': 'failed', 'cancelled': 'interrupted
 
 _status = {'ts': 0, 'value': None}
 _status_lock = threading.Lock()
-_send_lock = threading.Lock()
-_sent = {}          # (tid, content_hash) -> ts  （轻量去重，避免重复提交）
-_SENT_TTL = 120
+_send_locks = [threading.RLock() for _ in range(64)]
+
+
+def send_guard(tid):
+    return _send_locks[hash(tid) % len(_send_locks)]
 
 
 def project_key(path):
@@ -115,7 +117,7 @@ def _wb_stale_running(state, upd_ms):
     except Exception:
         u = 0
     if u > 0 and (int(time.time() * 1000) - u) > 300000:
-        return 'idle'
+        return 'unknown'
     return state
 
 
@@ -143,7 +145,7 @@ def sessions(project=None, search='', archived=False):
     return {'ok': True, 'sessions': rows[:200]}
 
 
-def transcript(tid, limit=100, full=False):
+def transcript(tid, limit=100, full=False, *, history_only=False):
     require_ready()
     try:
         client().require_thread_protocol(tid)
@@ -160,13 +162,13 @@ def transcript(tid, limit=100, full=False):
     msgs = []
     live_steps = []
     for turn in rows:
-        ts = turn.get('timestamp') or 0
+        ts = int(turn.get('timestamp') or 0)
         user_text = _text(turn.get('userMessage'))
         if user_text:
             msgs.append({'role': 'user', 'text': user_text, 'ts': ts})
         state = STATES.get(turn.get('state'), 'inProgress')
         reply = _text(turn.get('assistantMessage'))
-        if state == 'completed':
+        if state == 'completed' and not history_only:
             reply, _ = capture_files(tid, reply)
         steps = []
         for idx_b, b in enumerate((turn.get('assistantMessage') or {}).get('content', [])):
@@ -216,6 +218,8 @@ def transcript(tid, limit=100, full=False):
         att_mod.attach_sidecar_to_msgs(tid, msgs)
     except Exception:
         pass
+    if history_only:
+        return {'ok': True, 'messages': msgs}
     ws_cwd = (info.get('space') or {}).get('cwd', '')
     proj_name = pathlib.PureWindowsPath(ws_cwd).name if ws_cwd else ''
     cfg = {}
@@ -234,7 +238,7 @@ def transcript(tid, limit=100, full=False):
             'lastProgressTs': upd,
             'progressSig': f"wb:{state}:{upd}",
             'mode': mode, 'thoughtLevel': thought_level,
-            'messages': msgs[-limit:], 'liveSteps': live_steps,
+            'messages': msgs if limit is None else msgs[-limit:], 'liveSteps': live_steps,
             'liveStepCount': len(live_steps),
             'history_ready': bool(native.get('historyReady') or native.get('historyKnownEmpty')),
             'pending': bool(result.get('pending'))}
@@ -365,16 +369,8 @@ def send(tid, content, mid='', attachments=None):
         text = raw_text
     if not text.strip():
         raise WBError('unsupported', '消息内容为空')
-    content_hash = hashlib.sha256((tid + '\x00' + text).encode()).hexdigest()
-    now = time.time()
-    with _send_lock:
-        for k in [k for k, ts in _sent.items() if now - ts > _SENT_TTL]:
-            _sent.pop(k, None)
-        key = (tid, content_hash)
-        if key in _sent and mid:
-            return {'ok': True, 'duplicate': True}
-        # 先记录再发送：写操作发出后断线不重放
-        _sent[key] = now
+    # The Bridge reserves (agent, session, mid) before entering this adapter.
+    # Identical text sent under another mid is a new request.
     blocks = [{'type': 'text', 'text': text}]
     native_id = 'wb-' + uuid.uuid4().hex
     result = client().call('conversationPrompt',
@@ -387,7 +383,9 @@ def send(tid, content, mid='', attachments=None):
             att_mod.record_msg_attachments(tid, raw_text, att_metas)
         except Exception:
             pass
-    return {'ok': True, 'accepted': bool(result and result.get('accepted')), 'native_id': native_id}
+    if not result or result.get('accepted') is not True:
+        raise RuntimeError('WorkBuddy 未确认接收，请核对会话记录')
+    return {'ok': True, 'accepted': True, 'native_id': native_id}
 
 
 def mark_read(tid):
@@ -409,21 +407,47 @@ def stop(tid):
 
 
 def is_running(tid):
+    """True running, False confirmed terminal, None unavailable or stale."""
     try:
         st = status()
         if st.get('state') != 'ready':
-            return False
+            return None
         res = client().call('conversationGet', [tid], timeout=8) or {}
         info = res.get('info') or {}
         upd = int(info.get('updatedAt') or 0)
-        if upd > 0 and (int(time.time() * 1000) - upd) > 300000:
-            return False
-        if STATES.get(info.get('state')) == 'inProgress':
-            return True
         rows = (res.get('history') or {}).get('requests', []) or []
-        return any(STATES.get(r.get('state')) == 'inProgress' for r in rows)
+        state = STATES.get(info.get('state'), info.get('state'))
+        if state == 'inProgress' or any(STATES.get(r.get('state'), r.get('state')) == 'inProgress' for r in rows):
+            return None if _wb_stale_running('inProgress', upd) == 'unknown' else True
+        if state in ('idle', 'completed', 'failed', 'interrupted'):
+            return False
+        if rows and STATES.get(rows[-1].get('state')) in ('completed', 'failed', 'interrupted'):
+            return False
+        return None
     except Exception:
-        return False
+        return None
+
+
+def require_idle(tid, *, confirm_stop=False, timeout=12):
+    busy = is_running(tid)
+    if busy is False:
+        return
+    if busy is None:
+        raise ValueError('暂时无法确认 WorkBuddy 状态，未发送')
+    if not confirm_stop:
+        raise ValueError('WorkBuddy 不支持原生引导，请先确认停止当前回合')
+    try:
+        result = stop(tid)
+    except Exception as exc:
+        raise ValueError('未确认 WorkBuddy 已停止，未发送') from exc
+    if not result.get('ok'):
+        raise ValueError('停止 WorkBuddy 失败，未发送')
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if is_running(tid) is False:
+            return
+        time.sleep(0.4)
+    raise ValueError('等待 WorkBuddy 停止超时，未发送')
 
 
 def pin(tid, pinned=True):

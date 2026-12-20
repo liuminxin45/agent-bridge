@@ -22,7 +22,18 @@ class SendReceipts:
             agent TEXT, sid TEXT, mid TEXT, stamp INTEGER NOT NULL,
             fingerprint TEXT NOT NULL, receipt TEXT NOT NULL,
             PRIMARY KEY (agent, sid, mid))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS session_aliases (
+            agent TEXT, draft TEXT, sid TEXT NOT NULL, PRIMARY KEY(agent,draft))""")
         return db
+
+    @staticmethod
+    def _resolve(db, agent, sid, mid):
+        row = db.execute("SELECT sid FROM session_aliases WHERE agent=? AND draft=?", (agent, sid)).fetchone()
+        return agent, row[0] if row else sid, mid
+
+    def resolve(self, agent, sid):
+        with closing(self._open()) as db:
+            return self._resolve(db, agent, sid, "")[1]
 
     @staticmethod
     def _key(agent, sid, mid):
@@ -34,6 +45,7 @@ class SendReceipts:
     def lookup(self, agent, sid, mid):
         key = self._key(agent, sid, mid)
         with closing(self._open()) as db:
+            key = self._resolve(db, *key)
             row = db.execute("SELECT receipt FROM sends WHERE agent=? AND sid=? AND mid=?", key).fetchone()
         return json.loads(row[0]) if row else {"status": "missing"}
 
@@ -48,17 +60,26 @@ class SendReceipts:
         if not mid:  # legacy clients
             return send()
         key = self._key(agent, data["id"], mid)
-        fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        def digest(sid):
+            body = json.dumps({**data, "id": sid}, sort_keys=True, separators=(",", ":"))
+            return hashlib.sha256(body.encode()).hexdigest()
         stamp = int(time.time())
         with closing(self._open()) as db, db:
-            db.execute("DELETE FROM sends WHERE stamp < ?", (stamp - self.retention,))
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""DELETE FROM sends WHERE stamp < ?
+                          AND json_extract(receipt,'$.status') IN ('accepted','rejected')
+                          AND COALESCE(json_extract(receipt,'$.result.deliveryUnknown'),0)=0""",
+                       (stamp - self.retention,))
+            key = self._resolve(db, *key)
+            fingerprint = digest(key[1])
             owned = db.execute("INSERT OR IGNORE INTO sends VALUES (?,?,?,?,?,?)",
                                (*key, stamp, fingerprint, '{"status":"pending"}')).rowcount
             if not owned:
                 prior, receipt = db.execute(
                     "SELECT fingerprint, receipt FROM sends WHERE agent=? AND sid=? AND mid=?", key
                 ).fetchone()
-                if prior != fingerprint:
+                if prior != fingerprint and not any(prior == digest(row[0]) for row in db.execute(
+                        "SELECT draft FROM session_aliases WHERE agent=? AND sid=?", key[:2])):
                     return {"ok": False, "code": "MESSAGE_CONFLICT", "error": "消息编号已用于其他内容"}
                 replay = json.loads(receipt)
                 return {"ok": replay["status"] == "accepted", "mid": mid, "replayed": True,
@@ -66,7 +87,7 @@ class SendReceipts:
 
         try:
             result = send()
-            state = "accepted" if result.get("ok") else "rejected"
+            state = "unknown" if result.get("deliveryUnknown") else "accepted" if result.get("ok") else "rejected"
         except Exception as exc:
             result = on_error(exc)
             # A transport exception may have happened after the agent accepted.
@@ -75,7 +96,10 @@ class SendReceipts:
                                          "transport", "deliveryUnknown") if k in result}
         try:
             with closing(self._open()) as db, db:
-                db.execute("UPDATE sends SET receipt=? WHERE agent=? AND sid=? AND mid=?",
+                db.execute("BEGIN IMMEDIATE")
+                key = self._resolve(db, *key)
+                db.execute("""UPDATE sends SET receipt=? WHERE agent=? AND sid=? AND mid=?
+                              AND receipt='{"status":"pending"}'""",
                            (json.dumps({"status": state, "result": summary}), *key))
         except (OSError, sqlite3.Error):
             # The pending reservation still blocks duplicates. Preserve the

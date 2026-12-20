@@ -5,6 +5,7 @@ import json
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 
 
 def compute_ver(payload):
@@ -22,6 +23,66 @@ def apply_delta_transcript(msgs, after_idx):
     return filtered, total, True
 
 
+def transcript_page(messages, query, limit):
+    """Page a contiguous, zero-based transcript without renumbering its rows.
+
+    Legacy after_idx requests deliberately return the entire missing suffix.
+    """
+    total = len(messages)
+    limit = max(1, min(100, int(limit)))
+    start, end, delta = max(0, total - limit), total, False
+    if "before_idx" in query:
+        end = max(0, min(total, int(query["before_idx"][0])))
+        start = max(0, end - limit)
+    elif "around_idx" in query:
+        pivot = int(query["around_idx"][0])
+        start = max(0, min(total - limit, pivot - limit // 2))
+        end = min(total, start + limit)
+    elif "after_idx" in query:
+        after = int(query["after_idx"][0])
+        start = max(0, min(total, after + 1))
+        delta = after >= 0
+    return {"messages": messages[start:end], "totalCount": total, "delta": delta,
+            "hasBefore": start > 0, "hasAfter": end < total}
+
+
+class _Observation:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.watchers = 0
+        self.expires = 0
+        self.value = None
+
+    def sample(self, read, interval=0.85):
+        # Only the first subscriber in a polling interval reads the source.
+        # Network writes and sleeps always happen outside this lock.
+        with self.lock:
+            if time.monotonic() >= self.expires:
+                self.value = read()
+                self.expires = time.monotonic() + interval
+            return self.value
+
+
+class DesktopObservers:
+    """Share one demand-driven observation per source and release it on detach."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._active = {}
+
+    @contextmanager
+    def watch(self, key):
+        with self._lock:
+            observer = self._active.setdefault(key, _Observation())
+            observer.watchers += 1
+        try:
+            yield observer
+        finally:
+            with self._lock:
+                observer.watchers -= 1
+                if not observer.watchers:
+                    del self._active[key]
+
+
 class SseReplayBuffer:
     """Per-session bounded ring buffer assigning monotonic event_id for Last-Event-ID resume."""
 
@@ -29,6 +90,7 @@ class SseReplayBuffer:
         self.maxlen = int(maxlen)
         self._lock = threading.Lock()
         self._seq = {}      # key -> int
+        self._watermark = 0
         self._buf = {}      # key -> deque[(eid, dict)]
         self._updated = {}  # key -> float
 
@@ -36,12 +98,17 @@ class SseReplayBuffer:
         now = time.time()
         with self._lock:
             self._prune_unlocked(now)
-            eid = self._seq.get(key, 0) + 1
-            self._seq[key] = eid
             dq = self._buf.get(key)
-            if dq is None:
+            if not dq or dq[-1][1].get("type") in ("done", "error") or (ev or {}).get("type") == "turn_handoff":
+                # Retain numeric Last-Event-ID compatibility (JS safe integer).
+                # A previous process, expired ring or terminal turn cannot resume.
+                # Leave a gap between generations, including clear/expiry.
+                self._seq[key] = max(time.time_ns() // 1000, self._watermark + 2)
                 dq = deque(maxlen=self.maxlen)
                 self._buf[key] = dq
+            eid = self._seq[key] + 1
+            self._watermark = max(self._watermark, eid)
+            self._seq[key] = eid
             item = dict(ev or {})
             item["event_id"] = eid
             dq.append((eid, item))
@@ -56,7 +123,7 @@ class SseReplayBuffer:
             if not dq or last_event_id is None or last_event_id <= 0:
                 return False, [], latest
             oldest_id = dq[0][0]
-            if last_event_id + 1 < oldest_id:
+            if last_event_id > latest or last_event_id + 1 < oldest_id:
                 return False, [], latest
             missed = [dict(ev) for eid, ev in dq if eid > last_event_id]
             return True, missed, latest

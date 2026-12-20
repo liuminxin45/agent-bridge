@@ -158,19 +158,30 @@
     return all.join('');
   }
   function sections(c, s) {
-    const pending = window.BridgeInbox?.count?.() || 0;
-    return '<section><h3>当前会话</h3>' + row('目标设备', name(c)) + row('执行状态', s.live) +
-      (c.running && c.activity ? row('最近活动', when(c.activity),'rmActivity') : '') +
-      (c.queued ? row('正在排队', c.queued + ' 条') : '') + row('最近同步', s.sync, 'rmAge') +
-      action('inbox', 'inboxGroup', '待处理', pending ? '有请求需要你处理' : '查看确认与通知') + '</section>' +
-      '<section><h3>连接</h3>' + row('入口请求', s.entry) +
-      (c.node !== 'local' ? row('目标响应', s.hop) : '') + row('当前路径', s.route) +
-      action('network', 'pulse', '连接诊断', weak() ? '正在节流' : '自动调整加载策略') + '</section>' +
-      '<section><h3>改动与产物</h3>' + links() +
-      (c.ws ? action('git','code','工作区当前差异') + action('files','folder','项目文件') : '') +
+    const d = BridgeFlow.details();
+    return '<section><h3>本轮结果</h3>' +
+      (d.last ? action('review','check',d.status || '查看回复与验收','第 '+(d.last.idx+1)+' 条消息') : row('执行状态',s.live)) +
+      links() + action('outline','list','会话目录',d.waits.length ? '有版本等待验收' : d.children.length || d.parent ? '查看关联会话' : '按提问定位原文') +
+      '</section><section><h3>工作区当前状态</h3>' +
+      (c.ws ? action('git','code','Git 差异','改动归属需核对')+action('files','folder','项目文件') : '') +
       action('artifacts','file','会话产物') + '</section>' +
-      '<section>' + action('desktop','external','打开远程桌面','在 TailRemote 查看 ' + name(c)) +
-      action('phone','newChat','连接手机') + '</section>';
+      '<section><h3>执行与权限</h3>' + row('目标设备',name(c)) +
+      (d.last ? row('执行状态',s.live) : '') +
+      (c.running && c.activity ? row('最近活动',when(c.activity),'rmActivity') : '') +
+      (c.queued ? row('正在排队',c.queued+' 条') : '') + row('最近同步',s.sync,'rmAge') +
+      (c.tab==='codex' ? action('policy','check','执行权限') : '') +
+      (weak() || s.off ? action('network','pulse','连接诊断',s.route) : '') + '</section>';
+  }
+  function workspace(opened) {
+    const dr=$('wsDrawer');
+    if (!opened) { $('remoteInspector').after(dr); refresh(); return; }
+    const useRail=wide.matches && !$('splitPane')?.classList.contains('on') && !$('remotePanel').classList.contains('on');
+    if (useRail) {
+      show=true; render(); $('remoteInspector').append(dr);
+    } else {
+      if (overlay !== 'task' || !$('remotePanel').classList.contains('on')) open('task');
+      $('remoteBody').append(dr);
+    }
   }
   function refresh() {
     if (dirty || !hooks) return;
@@ -230,6 +241,7 @@
       ...(c.node === 'local' ? [] : [['目标路径', s.route]]),
       ['路径采样', when(facts.sampled)],
       ['发送回执耗时', s.ack],
+      ...BridgeFlow.timings(),
       ['最近分块上传', lastUpload?.node === c.node ? lastUpload.rate + ' KB/s' : '暂无记录'],
       ['会话同步', s.sync],
       ['重连次数', String(reconnects)],
@@ -344,11 +356,13 @@
     }
   }
   function close() {
+    if ($('remoteBody')?.contains($('wsDrawer'))) { toggleWsDrawer(false); return; }
     panelEpoch++;
     window.closeModal('remotePanel');
     focusFrom?.focus?.({ preventScroll: true });
   }
   function open(id) {
+    if ($('wsDrawer').classList.contains('on')) toggleWsDrawer(false);
     const panel = $('remotePanel'), shell = $('remoteContent'), c = ctx();
     const epoch = ++panelEpoch;
     if (!panel.classList.contains('on')) focusFrom = document.activeElement;
@@ -361,7 +375,7 @@
           '<p id="rmHealth"></p><div class="rm-pair"><span>加载策略</span><span id="rmStrategy"></span></div>' +
           '<div class="rm-select">' + ['自动','节流'].map((m,i) => '<button type="button" data-remote="' + (i ? 'save' : 'auto') + '" aria-pressed="' + (manual === !!i) + '">' + m + '</button>').join('') +
           '</div><p>节流时减少预加载，原图按需打开。文字和审批照常同步。</p>' +
-          action('phone','newChat','连接手机') + action('desktop','external','打开远程桌面') +
+          action('phone','newChat','连接手机') + action('pair','refresh','同步阅读进度') +
           '<div class="rm-buttons">' + btn('diagnostic','脱敏诊断','copy') + btn('retry','重新检查','refresh',true) + '</div>';
         break;
       case 'diagnostic':
@@ -381,7 +395,8 @@
     if (id === 'phone') phone(epoch);
   }
   function toggle() {
-    if (!wide.matches || $('wsDrawer')?.classList.contains('on') || $('splitPane')?.classList.contains('on')) return open('task');
+    if ($('wsDrawer')?.classList.contains('on')) return toggleWsDrawer(false);
+    if (!wide.matches || $('splitPane')?.classList.contains('on')) return open('task');
     show = !show;
     storage.set('rail',show ? 'on' : 'off');
     refresh();
@@ -406,13 +421,19 @@
           bridge().toast(isOffline(ctx().node) ? '尚未恢复连接' : '已更新连接状态');
         } finally { target.disabled = false; }
         break;
-      case 'inbox': close(); window.BridgeInbox.open(); break;
+      case 'policy': close(); window.BridgeInbox.openPolicy(); break;
+      case 'pair': close(); BridgeFlow.pair(); break;
+      case 'outline': close(); BridgeFlow.outline(); break;
+      case 'review': {
+        const m=BridgeFlow.details().last;
+        close(); if(m) BridgeFlow.review(m); break;
+      }
       case 'launch': launch(ctx()); break;
       case 'forget':
         storage.set(bindingKey(ctx()), '');
         $('remoteBody').innerHTML = desktopControls(ctx(), '', false);
         break;
-      case 'git': case 'files': case 'artifacts': close(); window.openWsTabFromMenu(id); break;
+      case 'git': case 'files': case 'artifacts': window.openWsTabFromMenu(id); break;
       default: open(id);
     }
   }
@@ -421,7 +442,11 @@
     $('queuedTurnsTray').insertAdjacentHTML('beforebegin','<div id="remoteBanner" role="status" hidden><span id="rmNotice"></span>' + btn('retry','重连','refresh') + '</div>');
     for (const el of [$('remotePanel'), $('remoteInspector'), $('remoteBanner')]) el.addEventListener('click',handle);
     $('remotePanel').addEventListener('click', ev => { if (ev.target === $('remotePanel')) close(); });
-    wide.addEventListener('change',refresh);
+    wide.addEventListener('change',()=>{if($('wsDrawer')?.classList.contains('on')) toggleWsDrawer(false); refresh();});
+    const title=$('chatTitle');
+    title.tabIndex=0; title.role='button'; title.title='会话详情';
+    title.onclick=()=>{if(ctx().sid) toggle();};
+    title.onkeydown=ev=>{if(ev.key==='Enter' || ev.key===' '){ev.preventDefault(); title.click();}};
     window.addEventListener('ab:inbox', refresh);
     window.addEventListener('offline',connectionChanged);
     window.addEventListener('online', () => { hooks.loadNodes(); connectionChanged(); });
@@ -436,7 +461,7 @@
     }, 5000);
     refresh();
   }
-  window.BridgeRemote = { init, refresh, changed, open, toggle, sample, ack, synced, nodes, isOffline, saving, isDesktopMount,
+  window.BridgeRemote = { init, workspace, refresh, changed, open, toggle, sample, ack, synced, nodes, isOffline, saving, isDesktopMount,
     uploaded(node, bytes, ms) {
       if (ms > 0 && bytes > 0) lastUpload = { node, rate: Math.max(1,Math.round(bytes * 1000 / 1024 / ms)) };
     },

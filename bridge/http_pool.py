@@ -11,13 +11,6 @@ import time
 from urllib.parse import urlparse
 
 _POOL_IDLE_MAX_SEC = 25.0
-_STALE_CONN_ERRORS = (
-    http.client.RemoteDisconnected,
-    http.client.BadStatusLine,
-    ConnectionResetError,
-    ConnectionAbortedError,
-    BrokenPipeError,
-)
 
 
 def _is_pooled_socket_alive(sock):
@@ -209,10 +202,8 @@ def pool_request(url, method="GET", body=None, timeout=15, content_type="applica
         return st, raw, ct
     except (http.client.HTTPException, ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError) as err:
         was_reused = bool(getattr(err, "_ab_was_reused", False))
-        should_retry = (
-            (allow_retry and (was_reused or not isinstance(err, TimeoutError)))
-            or (was_reused and not isinstance(err, TimeoutError) and isinstance(err, _STALE_CONN_ERRORS))
-        )
+        # A reset after sending bytes cannot tell us whether a write ran.
+        should_retry = allow_retry and (was_reused or not isinstance(err, TimeoutError))
         if not should_retry:
             raise
         # Kept-alive socket might have been closed by peer; force a brand-new connection once.

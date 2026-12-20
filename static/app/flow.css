@@ -1,0 +1,40 @@
+/* Reuse the workbench's type, surface and action tokens. */
+#chatTitle[role=button] {cursor:pointer}
+.flow-tabs,.flow-fields {display:flex; gap:6px; flex-wrap:wrap; margin:8px 0}
+.flow-fields[hidden],#pageNext[hidden],.reading-past :is(#sseStreamHost,#convCardsHost) {display:none!important}
+.flow-tab,.flow-back {padding:7px 14px; color:var(--ink-secondary); background:none; font-size:var(--text-md); border:0; border-radius:24px; cursor:pointer}
+.flow-tab[aria-pressed=true],.flow-back {color:var(--accent); background:color-mix(in srgb,var(--accent) 13%,var(--bg-sidebar))}
+.flow-back {position:absolute; bottom:16px; left:50%; transform:translateX(-50%); z-index:2; box-shadow:0 2px 8px #0002}
+.flow-fields>* {flex:1 1 100px; min-width:0}
+#flowContent :is(input,select,textarea),.flow-fields>* {color:var(--ink); background:var(--bg-sidebar); border:1px solid var(--line); border-radius:var(--radius-md); padding:9px 10px; font:inherit}
+#flowContent :is(input,select,textarea) {width:100%; display:block; margin:8px 0}
+#flowContent textarea {resize:vertical; line-height:1.6}
+.flow-row {color:var(--ink); width:100%; display:block; font:inherit; font-size:var(--text-base); text-align:left; line-height:1.55; background:none; padding:12px; cursor:pointer; border:0; border-bottom:1px solid var(--line-subtle); overflow-wrap:anywhere}
+.flow-row:hover,.flow-line:hover,.flow-line:focus-visible {background:var(--bg-hover)}
+.flow-row:disabled {opacity:.65}
+.flow-row small,#flowContent>p,#cmdList p {display:block; color:var(--ink-secondary); font-size:var(--text-md); margin:4px 0; overflow-wrap:anywhere; line-height:1.6}
+#flowContent>p,#cmdList p {padding:6px 10px}
+#flowPanel .ab-dialog {width:min(560px,calc(100vw - 24px))}
+#flowPanel .flow-response {max-height:44dvh; max-width:100%; overflow:auto; padding:12px; overflow-wrap:anywhere}
+#flowContent button:focus-visible,.flow-tab:focus-visible,#chatTitle:focus-visible {outline:2px solid var(--accent); outline-offset:-2px}
+.flow-line {cursor:pointer}
+.flow-block {display:contents}
+#msgList .flow-hit {outline:2px solid color-mix(in srgb,var(--accent) 35%,transparent); outline-offset:4px; border-radius:var(--radius-md)}
+.reading-past [data-reading-idx]:not(:focus-within):not(:has(video,audio,.ab-steps-card)) {content-visibility:auto; contain-intrinsic-size:auto 140px}
+#msgList [data-reading-idx] {scroll-margin-block-start:14px}
+#remoteInspector:has(>#wsDrawer.on),#remoteBody:has(>#wsDrawer.on) {display:flex!important; flex-direction:column; min-height:0; padding:0}
+#remoteInspector:has(>#wsDrawer.on)>:not(#wsDrawer),#remoteBody:has(>#wsDrawer.on)>:not(#wsDrawer) {display:none}
+#remoteInspector #wsDrawer,#remoteBody #wsDrawer {position:static; display:flex; flex-direction:column; flex:1 1 auto; min-height:0; max-width:none; width:100%; border:0; transform:none; box-shadow:none}
+#remoteBody:has(>#wsDrawer.on) {height:68dvh}
+#wsDrawer .ws-body {overscroll-behavior:contain; min-width:0}
+@media(max-width:680px){
+  .flow-tab,.flow-back {min-height:40px}
+  #flowContent :is(input,textarea),.flow-fields>* {font-size:16px}
+  #flowPanel .ab-dialog {width:100%}
+}
+#pageNext {padding-bottom:62px}
+#pageNext button {scroll-margin-block-end:68px}
+.reading-past ~ .scroll-bottom-btn {left:auto;right:16px;transform:none}
+#flowContent details {margin:8px 0; padding:12px; border-block:1px solid var(--line-subtle); overflow-wrap:anywhere}
+#flowContent summary {cursor:pointer; color:var(--accent); list-style:none}
+#flowContent details p {font-size:var(--text-md); color:var(--ink-secondary); line-height:1.5}

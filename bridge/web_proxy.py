@@ -31,6 +31,7 @@ import uuid
 import zlib
 
 from .diag_log import diag_log
+from .node_routes import TARGET_HEADER
 from .wal import atomic_json_save, safe_json_load
 
 _MOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -48,13 +49,6 @@ _MAX_REWRITE_BYTES = 10 * 1024 * 1024
 _MAX_REQ_BODY_BYTES = 64 * 1024 * 1024
 _POOL_IDLE_MAX_SEC = 25.0
 _LOOPBACK_POOL_IDLE_MAX_SEC = 4.0
-_STALE_CONN_ERRORS = (
-    http.client.RemoteDisconnected,
-    http.client.BadStatusLine,
-    ConnectionResetError,
-    ConnectionAbortedError,
-    BrokenPipeError,
-)
 
 _HOP_BY_HOP = frozenset({
     "connection",
@@ -827,7 +821,7 @@ def _upstream_open(scheme, netloc, path_qs, method, req_headers, body, proxy_url
                 conn.close()
             except Exception:
                 pass
-            if reused and ((allow_stale_retry and not isinstance(exc, TimeoutError)) or isinstance(exc, _STALE_CONN_ERRORS)):
+            if reused and allow_stale_retry and not isinstance(exc, TimeoutError):
                 # Dial a brand-new connection; never re-acquire from the same stale pool.
                 conn2, _ = pool.acquire(timeout, fresh=True)
                 try:
@@ -843,12 +837,12 @@ def _upstream_open(scheme, netloc, path_qs, method, req_headers, body, proxy_url
             raise exc
 
     is_stream = hasattr(body, "read")
-    can_retry = (not is_stream) and (method.upper() in ("GET", "HEAD", "OPTIONS") or body is None or len(body) == 0)
+    can_retry = (not is_stream) and method.upper() in ("GET", "HEAD", "OPTIONS")
     try:
         pool, conn, resp = _try_once(proxy_url, can_retry)
         return pool, conn, resp, proxy_url
     except ConnectionRefusedError:
-        if not proxy_url:
+        if not proxy_url or not can_retry:
             raise
         pool, conn, resp = _try_once(None, can_retry)
         return pool, conn, resp, None
@@ -2508,6 +2502,14 @@ def _handle_local_http_proxy(handler, method, mount, cur_scheme, cur_netloc, pat
 
 def _handle_remote_relay(handler, method, node, remote_subpath, query):
     _set_tcp_nodelay(getattr(handler, "connection", None))
+    if "instanceId" in node or "candidates" in node:
+        try:
+            node = handler._resolve_remote_node(node, method)
+        except (ValueError, ConnectionError) as e:
+            handler.close_connection = True
+            _send_json_err(handler, 502, str(e))
+            return
+    expected = node.get("instanceId")
     node_url = (node.get("url") or "").rstrip("/")
     nu = urlsplit(node_url)
     r_scheme = (nu.scheme or "http").lower()
@@ -2526,12 +2528,14 @@ def _handle_remote_relay(handler, method, node, remote_subpath, query):
         r_host = (nu.hostname or "").strip("[]")
         r_port = nu.port or (443 if r_scheme == "https" else 80)
         try:
-            up_sock = _open_upstream_socket(r_scheme, r_host, r_port, proxy_url=None, insecure_tls=True, timeout=15)
+            up_sock = _open_upstream_socket(r_scheme, r_host, r_port, proxy_url=None, insecure_tls=not expected, timeout=15)
         except Exception as e:
             _send_json_err(handler, 502, f"节点 WebSocket 中继连接失败 ({node.get('name', node['id'])}): {e}")
             return
         try:
             lines = [f"GET {up_path} HTTP/1.1", f"Host: {r_netloc}", f"X-AB-Proxy-Prefix: {prefix_hdr}"]
+            if expected:
+                lines.append(f"{TARGET_HEADER}: {expected}")
             for k, v in handler.headers.items():
                 kl = k.lower()
                 if kl in ("host", "x-ab-proxy-prefix", "proxy-connection", "keep-alive", "accept-encoding"):
@@ -2583,6 +2587,8 @@ def _handle_remote_relay(handler, method, node, remote_subpath, query):
         req_hdrs[k] = v
     req_hdrs["Host"] = r_netloc
     req_hdrs["X-AB-Proxy-Prefix"] = prefix_hdr
+    if expected:
+        req_hdrs[TARGET_HEADER] = expected
     if req_len is not None:
         req_hdrs["Content-Length"] = str(req_len)
 
@@ -2592,7 +2598,7 @@ def _handle_remote_relay(handler, method, node, remote_subpath, query):
     try:
         # Bypass system proxy for Tailscale inter-node calls (proxy_url=None)
         pool, conn, resp, _ = _upstream_open(
-            r_scheme, r_netloc, up_path, method, req_hdrs, req_body, None, True, timeout
+            r_scheme, r_netloc, up_path, method, req_hdrs, req_body, None, not expected, timeout
         )
     except Exception as e:
         if is_stream:

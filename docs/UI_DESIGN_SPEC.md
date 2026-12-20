@@ -168,3 +168,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
    - 执行 `python scripts/build_release.py --check-only` 通过全量 Python / JS / `index.html` / `static/ui-kit.html` / `PROXY_SHIM_JS` 语法校验；
    - 使用无头 Edge CDP 验证 Light/Dark 主应用与 `/static/ui-kit.html`（确认零控制台异常、组件间距/行高与十项交互契约达标）；
    - 通过 `.\deploy.ps1` 部署至 `D:\Services\AgentBridge` 走优雅排空重启。
+
+## 工作台资源 7.22
+
+沿用三项手机导航。对话列表承载原位筛选，原会话承载审批和回复验收。顶部标题与详情按钮打开同一会话详情，工作区内容作为子视图使用同一容器。应用页通过 TailRemote 卡打开独立标签。搜索、阅读位置、收藏、分支和验收共用 flow.js 与 flow.css。界面组件与静态版本在 index.html、static/sw.js、static/app/ui.js 和 static/ui-kit.html 同步维护。

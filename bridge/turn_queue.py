@@ -1,6 +1,8 @@
-"""Thread-safe per-session native turn queue manager (stdlib-only) with durable JSON backing."""
+"""Per-session FIFO. Only a persisted claim may hand off a message to an agent."""
 
 import copy
+import hashlib
+import json
 import os
 import threading
 import time
@@ -8,6 +10,7 @@ import uuid
 from contextlib import contextmanager
 
 from .wal import atomic_json_save, safe_json_load
+from .queue_store import QueueStore
 
 
 class QueueVersionError(ValueError):
@@ -22,12 +25,14 @@ def _check_version(item, expected):
 class TurnQueueManager:
     """Durable per-(agent, session_id) FIFO queue supporting pause/resume, recall, drag reorder, edit, and steer."""
 
-    def __init__(self, persist_path=""):
+    def __init__(self, persist_path="", *, sqlite=False):
         self._lock = threading.RLock()
         self._queues = {}  # (agent, sid) -> list[dict]
         self._paused = set()  # set of (agent, sid)
         self._editing = {}  # (agent, sid) -> set[item_id] (in-memory only)
+        self._claims = {}
         self._persist_path = str(persist_path or "").strip()
+        self._store = QueueStore(self._persist_path) if sqlite and self._persist_path else None
         if self._persist_path:
             with self._lock:
                 self._load_locked()
@@ -81,9 +86,22 @@ class TurnQueueManager:
         return out, paused
 
     def _load_locked(self):
-        self._queues, self._paused = self._read_disk_state()
+        if self._store:
+            self._queues, self._paused, self._claims = self._store.load()
+        else:
+            self._queues, self._paused = self._read_disk_state()
+            raw = safe_json_load(self._persist_path, {}) or {}
+            self._claims = {tuple(k.split(":", 1)): v for k, v in raw.get("claims", {}).items()}
+        # No lease expiry: a write may have reached an external process before
+        # we lost the ack. Only an explicit reconciliation may clear this.
+        for key, claim in self._claims.items():
+            claim["deliveryUnknown"] = True
+            self._paused.add(key)
 
-    def _save_locked(self):
+    def _save_locked(self, keys, alias=None):
+        if self._store:
+            self._store.save(keys, self._queues, self._paused, self._claims, alias)
+            return
         if not self._persist_path:
             return
         serialized = {
@@ -96,16 +114,19 @@ class TurnQueueManager:
             for (ag, sid) in self._paused
             if ag and sid and self._queues.get((ag, sid))
         )
-        atomic_json_save(self._persist_path, {"queues": serialized, "paused": paused_list}, indent=1)
+        claims = {f"{ag}:{sid}": it for (ag, sid), it in self._claims.items()}
+        atomic_json_save(self._persist_path, {"queues": serialized, "paused": paused_list,
+                                              "claims": claims}, indent=1)
 
     @contextmanager
-    def _mutation(self, *keys, disk_state=None):
+    def _mutation(self, *keys, disk_state=None, alias=None):
         """Restore touched sessions if their synchronous write fails."""
         with self._lock:
             path = self._persist_path
             previous = {
                 key: (copy.deepcopy(self._queues.get(key)),
-                      key in self._paused, self._editing.get(key, set()).copy())
+                      key in self._paused, self._editing.get(key, set()).copy(),
+                      copy.deepcopy(self._claims.get(key)))
                 for key in keys
             }
             try:
@@ -115,13 +136,18 @@ class TurnQueueManager:
                 else:
                     changed = any(
                         self._queues.get(key) != queue or (key in self._paused) != paused
-                        for key, (queue, paused, _) in previous.items()
+                        or claim != self._claims.get(key)
+                        for key, (queue, paused, _, claim) in previous.items()
                     )
-                if changed:
-                    self._save_locked()
+                if changed or alias:
+                    self._save_locked(keys, alias)
             except Exception:
                 self._persist_path = path
-                for key, (queue, paused, editing) in previous.items():
+                for key, (queue, paused, editing, claim) in previous.items():
+                    if claim:
+                        self._claims[key] = claim
+                    else:
+                        self._claims.pop(key, None)
                     if queue is None:
                         self._queues.pop(key, None)
                     else:
@@ -169,6 +195,9 @@ class TurnQueueManager:
         iid = str(item.get("id") or "")
         return {
             "id": iid,
+            **({"deliveryUnknown": True, "canSteer": False, "canEdit": False,
+                "canStart": False, "canRemove": True, "canRecall": False,
+                "canReorder": False} if item.get("deliveryUnknown") else {}),
             "mid": str(item.get("mid") or ""),
             "text": text_val,
             "rawText": raw_val,
@@ -183,7 +212,71 @@ class TurnQueueManager:
 
     def _public_list_locked(self, k):
         ed = self._editing.get(k) or ()
-        return [self.to_public(it, ed) for it in (self._queues.get(k) or ())]
+        items = [self.to_public(it, ed) for it in (self._queues.get(k) or ())]
+        claim = self._claims.get(k)
+        if claim and claim.get("deliveryUnknown"):
+            items.insert(0, self.to_public(claim))
+        return items
+
+    def _version(self, key):
+        order = [(it["id"], it.get("updatedAt")) for it in self._queues.get(key, ())]
+        claim = self._claims.get(key, {})
+        raw = [order, key in self._paused, claim.get("_claim"), claim.get("deliveryUnknown")]
+        return hashlib.sha256(json.dumps(raw).encode()).hexdigest()[:24]
+
+    def _check_queue_version(self, key, expected):
+        if expected and self._version(key) != expected:
+            raise QueueVersionError("队列已在其他设备更新，请核对后重试")
+
+    def snapshot(self, agent, sid):
+        key = self._key(agent, sid)
+        with self._lock:
+            return self._public_list_locked(key), key in self._paused, self._version(key)
+
+    def claim(self, agent, sid, item_id=None, *, expected=None, force=False):
+        """Atomically reserve one item. Only its token can settle this handoff."""
+        key = self._key(agent, sid)
+        with self._mutation(key):
+            queue = self._queues.get(key, [])
+            if key in self._claims or (key in self._paused and not force):
+                return None, self._public_list_locked(key)
+            index = next((i for i, it in enumerate(queue) if item_id is None or it["id"] == item_id), None)
+            if index is None or queue[index]["id"] in self._editing.get(key, ()):
+                return None, self._public_list_locked(key)
+            item = queue[index]
+            _check_version(item, expected)
+            self._claims[key] = {**queue.pop(index), "_claim": uuid.uuid4().hex}
+            if not queue:
+                self._queues.pop(key, None)
+            return copy.deepcopy(self._claims[key]), self._public_list_locked(key)
+
+    def settle(self, agent, sid, item, outcome):
+        """Release only an explicit rejection. An ambiguous send freezes this FIFO."""
+        if not item or not item.get("_claim"):
+            return False
+        key = self._key(agent, sid)
+        with self._mutation(key):
+            claim = self._claims.get(key)
+            if not claim or claim["_claim"] != item["_claim"] or claim.get("deliveryUnknown"):
+                return False
+            if outcome == "unknown":
+                claim["deliveryUnknown"] = True
+                claim["updatedAt"] = max(int(time.time() * 1000), int(claim.get("updatedAt") or 0) + 1)
+                self._paused.add(key)
+            elif outcome in ("accepted", "rejected"):
+                self._claims.pop(key)
+                if outcome == "rejected":
+                    claim.pop("_claim")
+                    self._queues.setdefault(key, []).insert(0, claim)
+                elif not self._queues.get(key):
+                    self._paused.discard(key)
+            else:
+                raise ValueError("无效的投递结果")
+            return True
+
+    def has_claim(self, agent, sid):
+        with self._lock:
+            return self._key(agent, sid) in self._claims
 
     def _clear_editing_id_locked(self, k, item_id):
         s = self._editing.get(k)
@@ -226,16 +319,20 @@ class TurnQueueManager:
         """List durable, unpaused queues to resume after a clean restart."""
         with self._lock:
             return [sid for (ag, sid), items in self._queues.items()
-                    if ag == agent and items and (ag, sid) not in self._paused]
+                    if ag == agent and items and (ag, sid) not in self._paused
+                    and (ag, sid) not in self._claims]
 
     def is_paused(self, agent, sid):
         k = self._key(agent, sid)
         with self._lock:
             return k in self._paused
 
-    def set_paused(self, agent, sid, paused):
+    def set_paused(self, agent, sid, paused, *, expected=None):
         k = self._key(agent, sid)
         with self._mutation(k):
+            self._check_queue_version(k, expected)
+            if not paused and self._claims.get(k, {}).get("deliveryUnknown"):
+                raise QueueVersionError("上一条投递结果未知，请核对记录并移除待核对项")
             if paused:
                 self._paused.add(k)
             else:
@@ -253,6 +350,9 @@ class TurnQueueManager:
         raw_str = str(raw_text if raw_text is not None else text_str)
         now_ms = int(time.time() * 1000)
         with self._mutation(k):
+            claimed = self._claims.get(k)
+            if claimed and clean_mid and clean_mid in (claimed.get("mid"), claimed.get("id")):
+                return self.to_public(claimed), self._public_list_locked(k)
             q = self._queues.setdefault(k, [])
             if clean_mid:
                 for idx, existing in enumerate(q):
@@ -260,7 +360,7 @@ class TurnQueueManager:
                         if front and idx > 0:
                             q.pop(idx)
                             q.insert(0, existing)
-                        return self.to_public(existing), [self.to_public(it) for it in q]
+                        return self.to_public(existing), self._public_list_locked(k)
             item = {
                 "id": "q_" + uuid.uuid4().hex[:12],
                 "mid": clean_mid,
@@ -277,7 +377,7 @@ class TurnQueueManager:
                 q.insert(0, item)
             else:
                 q.append(item)
-            return self.to_public(item), [self.to_public(it) for it in q]
+            return self.to_public(item), self._public_list_locked(k)
 
     def pop_next(self, agent, sid):
         k = self._key(agent, sid)
@@ -315,6 +415,11 @@ class TurnQueueManager:
         if not isinstance(raw_item, dict):
             return None, self.list_items(agent, sid)
         k = self._key(agent, sid)
+        if raw_item.get("_claim"):
+            # Only a pending steer that has not been written can be restored.
+            # A completed or unknown token cannot be released by a late caller.
+            self.settle(agent, sid, raw_item, "rejected")
+            return None, self.list_items(agent, sid)
         restored = copy.deepcopy(raw_item)
         if not restored.get("id"):
             restored["id"] = "q_" + uuid.uuid4().hex[:12]
@@ -331,16 +436,24 @@ class TurnQueueManager:
             q.insert(0, restored)
             return self.to_public(restored), [self.to_public(it) for it in q]
 
-    def extract(self, agent, sid, item_id, *, expected=None):
+    def extract(self, agent, sid, item_id, *, expected=None, dismiss=False):
         k = self._key(agent, sid)
         target = str(item_id or "").strip()
         if not target:
             return None, self.list_items(agent, sid)
         with self._mutation(k):
+            claim = self._claims.get(k)
+            if claim and claim["id"] == target:
+                if not (dismiss and claim.get("deliveryUnknown") and expected is not None):
+                    raise QueueVersionError("消息正在交接或待核对，不能执行该操作")
+                _check_version(claim, expected)
+                self._claims.pop(k)
+                if not self._queues.get(k):
+                    self._paused.discard(k)
+                return claim, self._public_list_locked(k)
             q = self._queues.get(k)
             if not q:
-                self._paused.discard(k)
-                return None, []
+                return None, self._public_list_locked(k)
             for idx, it in enumerate(q):
                 if it.get("id") == target:
                     _check_version(it, expected)
@@ -348,16 +461,18 @@ class TurnQueueManager:
                     self._clear_editing_id_locked(k, target)
                     if not q:
                         self._queues.pop(k, None)
-                        self._paused.discard(k)
+                        if k not in self._claims:
+                            self._paused.discard(k)
                         self._editing.pop(k, None)
                         return removed, []
                     return removed, self._public_list_locked(k)
             return None, self._public_list_locked(k)
 
-    def reorder(self, agent, sid, ordered_ids):
+    def reorder(self, agent, sid, ordered_ids, *, expected=None):
         k = self._key(agent, sid)
         ids = [str(x or "").strip() for x in (ordered_ids or []) if str(x or "").strip()]
         with self._mutation(k):
+            self._check_queue_version(k, expected)
             q = self._queues.get(k)
             if not q:
                 return []
@@ -403,9 +518,12 @@ class TurnQueueManager:
     def update_text(self, agent, sid, item_id, text):
         return self.update_item(agent, sid, item_id, text=text)
 
-    def clear(self, agent, sid):
+    def clear(self, agent, sid, *, expected=None):
         k = self._key(agent, sid)
         with self._mutation(k):
+            self._check_queue_version(k, expected)
+            if k in self._claims:
+                raise QueueVersionError("正在交接或待核对的消息不可批量清除")
             self._queues.pop(k, None)
             self._paused.discard(k)
             self._editing.pop(k, None)
@@ -416,11 +534,17 @@ class TurnQueueManager:
         k_new = self._key(agent, new_sid)
         if k_old == k_new:
             return
-        with self._mutation(k_old, k_new):
+        with self._mutation(k_old, k_new, alias=(k_old, k_new)):
+            if k_old in self._claims:
+                if k_new in self._claims:
+                    raise QueueVersionError("目标会话已有消息正在交接")
+                self._claims[k_new] = self._claims.pop(k_old)
             old_q = self._queues.pop(k_old, None)
             was_paused = k_old in self._paused
             old_editing = self._editing.pop(k_old, None)
             self._paused.discard(k_old)
+            if was_paused:
+                self._paused.add(k_new)
             if not old_q:
                 return
             dst = self._queues.setdefault(k_new, [])
@@ -428,8 +552,6 @@ class TurnQueueManager:
             for it in old_q:
                 if it.get("id") not in seen_ids:
                     dst.append(it)
-            if was_paused:
-                self._paused.add(k_new)
             if old_editing:
                 self._editing.setdefault(k_new, set()).update(old_editing)
 
@@ -443,7 +565,7 @@ def get_turn_queue(base_dir=""):
     persist_path = os.path.join(base_dir, "data", "turn_queues.json") if base_dir else ""
     with _GLOBAL_TURN_QUEUE_LOCK:
         if _GLOBAL_TURN_QUEUE is None:
-            _GLOBAL_TURN_QUEUE = TurnQueueManager(persist_path=persist_path)
+            _GLOBAL_TURN_QUEUE = TurnQueueManager(persist_path=persist_path, sqlite=True)
         elif persist_path and not _GLOBAL_TURN_QUEUE._persist_path:
             _GLOBAL_TURN_QUEUE.bind_persist_path(persist_path)
         return _GLOBAL_TURN_QUEUE

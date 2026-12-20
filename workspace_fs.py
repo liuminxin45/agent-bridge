@@ -259,7 +259,9 @@ def git_diff(ws, rel_path=""):
     truncated = len(raw_bytes) > MAX_DIFF_BYTES
     if truncated:
         diff_text = raw_bytes[:MAX_DIFF_BYTES].decode("utf-8", errors="replace") + "\n... (Diff 过长已截断)"
-    return {"ok": True, "ws": root, "file": target_rel, "diff": diff_text, "truncated": truncated}
+    import hashlib
+    version = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()[:16]
+    return {"ok": True, "ws": root, "file": target_rel, "diff": diff_text, "truncated": truncated, "version": version}
 
 
 def list_files(ws, query="", limit=60):
