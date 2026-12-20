@@ -111,7 +111,136 @@
     }
   }
 
-  function create({ path, conservative, prepare, change, complete, fail }) {
+  // Small synchronous records let the composer block a partial send immediately on
+  // reload. File bytes live in a separate opt-in, bounded IndexedDB store only.
+  const KEY = 'ab_upload_v1_';
+  const RETAIN = 'ab_remember_uploads';
+  const TTL = 24 * 3600 * 1000;
+  const budget = 50 * 1024 * 1024;
+  const remember = () => {
+    try { return localStorage.getItem(RETAIN) === '1'; } catch (_) { return false; }
+  };
+  let dbPromise;
+  function cache(op, id, task) {
+    try { if (!window.indexedDB) return Promise.resolve(null); }
+    catch (_) { return Promise.resolve(null); }
+    if (!dbPromise) dbPromise = new Promise(resolve => {
+      const req = indexedDB.open('agent_bridge_uploads', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('files');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = req.onblocked = () => resolve(null);
+    });
+    return dbPromise.then(db => !db ? null : new Promise(resolve => {
+      let result = null;
+      const tx = db.transaction('files', 'readwrite');
+      const store = tx.objectStore('files');
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = () => resolve(null);
+      if (op === 'clear') store.clear();
+      else if (op === 'delete') store.delete(id);
+      else if (op === 'read') {
+        const req = store.get(id);
+        req.onsuccess = () => {
+          const entry = req.result;
+          if (entry?.expires > Date.now() && entry.session === task.sessionKey && remember()) result = entry.blob;
+          else store.delete(id);
+        };
+      } else {
+        let bytes = 0;
+        const cursor = store.openCursor();
+        cursor.onsuccess = () => {
+          const row = cursor.result;
+          if (row) {
+            if (row.value.expires <= Date.now()) row.delete();
+            else if (row.key !== id) bytes += row.value.blob.size;
+            row.continue();
+          } else if (op === 'put' && !task.cancelled && remember() &&
+                     bytes + task.prepared.blob.size <= budget) {
+            // A File may be backed by a path on the device. Copy the bytes into
+            // a Blob so later filesystem edits cannot change a resumed slice.
+            store.put({ expires: task.expires, session: task.sessionKey, blob: task.prepared.blob }, id);
+            result = true;
+          }
+        };
+      }
+    })).catch(() => null);
+  }
+  function setRemember(on) {
+    try { localStorage.setItem(RETAIN, on ? '1' : '0'); } catch (_) {}
+    if (!on) cache('clear');
+    return remember();
+  }
+  let saved = null;
+  window.addEventListener('storage', e => {
+    if (!e.key || e.key.startsWith(KEY)) saved = null;
+  });
+  function records() {
+    if (saved) return saved.filter(t => t.expires > Date.now());
+    const items = [];
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (!key?.startsWith(KEY)) continue;
+        let row;
+        try { row = JSON.parse(localStorage.getItem(key)); } catch (_) {}
+        if (!row || !/^[0-9a-f]{32}$/.test(row.serverUid) || key !== KEY + row.serverUid ||
+            !(row.expires > Date.now()) || !Number.isSafeInteger(row.sequence) || !row.cid ||
+            !Array.isArray(row.order) || row.order.some(pair => !Array.isArray(pair) || !Number.isSafeInteger(pair[1]))) {
+          localStorage.removeItem(key);
+          continue;
+        }
+        items.push(row);
+      }
+    } catch (_) {}
+    saved = items.sort((a, b) => a.sequence - b.sequence);
+    return saved;
+  }
+  function save(task) {
+    if (!task?.persist || task.cancelled || !task.serverUid || task.expires <= Date.now()) return;
+    const { nodeId, tab, cid, sequence, serverUid, expires, name, size, workspace, legacy, preparedInfo, error } = task;
+    saved = null;
+    try {
+      localStorage.setItem(KEY + serverUid, JSON.stringify({
+        nodeId, tab, cid, sequence, serverUid, expires, name, size, workspace, legacy, preparedInfo,
+        order: [...task.order.entries()], error: !!error,
+      }));
+    } catch (_) { /* Browser storage unavailable. Keep in-page retries available. */ }
+  }
+  function forget(task) {
+    if (!task?.persist) return;
+    saved = null;
+    try { localStorage.removeItem(KEY + task.serverUid); } catch (_) {}
+    if (task.cached || task.recovered) cache('delete', task.serverUid);
+  }
+  function cleanup() { saved = null; records(); cache(remember() ? 'prune' : 'clear'); }
+  cleanup();
+  setInterval(cleanup, 15 * 60 * 1000);
+
+  async function fingerprint(blob) {
+    if (!crypto.subtle) {
+      // Tailscale IP addresses are often opened over HTTP. The worker only
+      // reads bytes locally. If unavailable, require a new upload ID.
+      return new Promise(resolve => {
+        let worker, timeout;
+        const finish = value => {
+          clearTimeout(timeout);
+          worker?.terminate();
+          resolve(value || '');
+        };
+        try {
+          worker = new Worker('/static/sha256-worker.js?v=' + window.ABUI.VERSION);
+          timeout = setTimeout(() => finish(''), 30000);
+          worker.onmessage = e => finish(e.data);
+          worker.onerror = () => finish('');
+          worker.postMessage(blob);
+        } catch (_) { finish(''); }
+      });
+    }
+    const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+    return Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2, '0')).join('');
+  }
+
+  function create({ path, conservative, prepare, change, complete, fail, notify }) {
     const waiting = [];
     let running = 0;
     let slowUntil = 0;
@@ -135,6 +264,8 @@
       }
       // Only old nodes use multipart. They cannot deduplicate ambiguous writes.
       async function legacy() {
+        task.legacy = true;
+        save(task);
         const form = new FormData();
         form.append('files', blob, name);
         task.status = 'transferring';
@@ -155,6 +286,9 @@
             await waitForRetry(5000, signal);
             continue;
           }
+          // An unreachable target must not monopolize the mobile upload slot
+          // once the user explicitly switches to another machine.
+          if (window.BridgeRemote?.isOffline?.(task.nodeId)) throw failure('目标离线，重连后重试');
           if (!state) {
             state = await check(statusUrl, signal, !task.started);
             if (signal.aborted) break;
@@ -183,6 +317,7 @@
             isLocal ? statusUrl : localProgress, signal, report, offset, isLocal);
           if (!state.found || !(state.received > offset)) throw failure('未确认上传进度', true);
           const elapsed = Date.now() - start;
+          window.BridgeRemote?.uploaded(task.nodeId, state.received - offset, elapsed);
           if (elapsed > 6000) {
             slowUntil = Date.now() + 60000;
             size = Math.max(16 * KiB, size / 2);
@@ -202,22 +337,92 @@
       }
     }
 
+    async function recover(task, signal) {
+      if (task.legacy) throw failure('旧节点回执未知，请核对');
+      const info = task.preparedInfo;
+      const url = path(task.nodeId, '/api/upload-status?uid=' + task.serverUid);
+      const status = await check(url, signal, true);
+      if (signal.aborted) return;
+      if (status?.found && (!info || status.total !== info.size)) throw failure('上传记录不匹配');
+      if (status?.stage === 'done') {
+        const meta = status.files?.[0];
+        if (!meta?.id || meta.size !== info?.size) throw failure('附件回执无效');
+        return meta;
+      }
+      if (info && remember()) {
+        const blob = await cache('read', task.serverUid, task);
+        if (blob?.size === info.size && (!info.hash || await fingerprint(blob) === info.hash)) {
+          task.prepared = { blob, name: info.name, mime: info.mime };
+        }
+      }
+      if (!task.prepared) {
+        task.needFile = true;
+        throw failure(info?.hash ? '重选原文件续传' : '重选文件重新上传');
+      }
+    }
+
+    async function prepareFile(task) {
+      const f = task.file;
+      const prepared = task.workspace ? { blob: f, name: f.name, mime: f.type } : await prepare(f);
+      if (task.cancelled) return;
+      if (task.persist) {
+        const hash = await fingerprint(prepared.blob);
+        if (task.cancelled) return;
+        if (task.needFile) {
+          const info = task.preparedInfo;
+          if (f.name !== task.name || f.size !== task.size || (info?.hash && hash &&
+              (info.hash !== hash || info.size !== prepared.blob.size || info.name !== prepared.name))) {
+            task.file = null;
+            throw failure('文件不同，请重选原件');
+          }
+          if (!info?.hash || !hash) {
+            forget(task);
+            task.serverUid = newId();
+          }
+          task.needFile = false;
+        }
+        task.preparedInfo = { hash, size: prepared.blob.size, name: prepared.name, mime: prepared.mime };
+        save(task);
+        if (remember()) {
+          prepared.blob = new Blob([await prepared.blob.arrayBuffer()], { type: prepared.mime });
+          task.prepared = prepared;
+          task.cached = await cache('put', task.serverUid, task);
+          if (!task.cached && !task.cancelled && remember()) notify?.('暂存空间不足，刷新后需重新选择文件');
+        }
+      }
+      task.prepared = prepared;
+    }
+
     async function run(task) {
       const ctrl = new AbortController();
       task.controller = ctrl;
       try {
         task.status = 'preparing';
         change(task);
-        if (!task.prepared) task.prepared = await prepare(task.file);
+        let meta;
+        if (!task.file && !task.prepared) {
+          task.status = 'checking';
+          change(task);
+          meta = await recover(task, ctrl.signal);
+        }
         if (task.cancelled) return;
-        if (!task.serverUid) task.serverUid = newId();
-        task.status = 'transferring';
-        task.indeterminate = true;
-        change(task);
-        const meta = await transfer(task, ctrl.signal);
-        if (!task.cancelled) complete(task, meta);
+        if (!meta) {
+          if (!task.prepared) await prepareFile(task);
+          if (task.cancelled) return;
+          task.status = 'transferring';
+          task.indeterminate = true;
+          change(task);
+          meta = await transfer(task, ctrl.signal);
+        }
+        if (!task.cancelled) {
+          await complete(task, meta);
+          forget(task);
+        }
       } catch (err) {
-        if (!task.cancelled) fail(task, err.retryable ? '连接中断，请重试' : err.message || '读取文件失败');
+        if (!task.cancelled) {
+          fail(task, task.legacy ? '旧节点回执未知，请核对' : err.retryable ? '连接中断，请重试' : err.message || '读取文件失败');
+          save(task);
+        }
       } finally {
         task.controller = null;
         running--;
@@ -235,7 +440,17 @@
     }
 
     return {
+      save,
+      restore(nodeId, tab, cid) {
+        return records().filter(t => t.nodeId === nodeId && t.tab === tab && t.cid === cid)
+          .map(t => ({ ...t, persist: true, recovered: true, error: '', order: new Map(t.order) }));
+      },
       enqueue(task) {
+        if (!task.serverUid) {
+          task.serverUid = newId();
+          task.expires = Date.now() + TTL;
+        }
+        save(task);
         task.status = 'queued';
         task.indeterminate = false;
         waiting.push(task);
@@ -243,11 +458,12 @@
       },
       cancel(task) {
         task.cancelled = true;
+        forget(task);
         const index = waiting.indexOf(task);
         if (index >= 0) waiting.splice(index, 1);
         task.controller?.abort();
       },
     };
   }
-  window.BridgeUploads = { create };
+  window.BridgeUploads = { create, remember, setRemember, records };
 })();

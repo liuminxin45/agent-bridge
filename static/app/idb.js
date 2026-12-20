@@ -121,6 +121,7 @@
         lastTurnPlanSteps: payload.lastTurnPlanSteps || [],
         lastTurnPlanExplanation: payload.lastTurnPlanExplanation || '',
         pendingInteractions: payload.pendingInteractions || [],
+        pendingUserMessages: payload.pendingUserMessages || [],
         queuedMessages: Array.isArray(payload.queuedMessages) ? payload.queuedMessages : [],
         queuePaused: Boolean(payload.queuePaused),
         goal: payload.goal || null,
@@ -161,6 +162,33 @@
     },
     async saveOutbox(list) {
       await idbSet('outbox', 'queue', Array.isArray(list) ? list : []);
+    },
+    // A split pane, two tabs and a delayed receipt may all finish together.
+    // Read and modify the row inside one readwrite transaction.
+    async changeOutbox(mid, item) {
+      const change = (rows) => {
+        const list = (Array.isArray(rows) ? rows : []).filter((entry) => entry.mid !== mid);
+        if (item) list.push(item);
+        return list;
+      };
+      const db = await openDb();
+      if (!db) {
+        try {
+          const key = 'idb_outbox_queue';
+          localStorage.setItem(key, JSON.stringify(change(JSON.parse(localStorage.getItem(key) || '[]'))));
+          return true;
+        } catch (_) { return false; }
+      }
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction('outbox', 'readwrite');
+          const store = tx.objectStore('outbox');
+          const req = store.get('queue');
+          req.onsuccess = () => store.put(change(req.result), 'queue');
+          tx.oncomplete = () => resolve(true);
+          tx.onabort = tx.onerror = () => resolve(false);
+        } catch (_) { resolve(false); }
+      });
     },
   };
 })();

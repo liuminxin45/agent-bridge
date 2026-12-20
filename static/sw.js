@@ -1,4 +1,4 @@
-const CACHE_NAME = 'agent-bridge-shell-v7.19';
+const CACHE_NAME = 'agent-bridge-shell-v7.20';
 const PRECACHE_URLS = [
   '/',
   '/static/manifest.json',
@@ -6,19 +6,25 @@ const PRECACHE_URLS = [
   '/static/marked.min.js',
   '/static/fonts/PlusJakartaSans-latin.woff2',
   '/static/fonts/JetBrainsMono-latin.woff2',
-  '/static/brands/antigravity.svg?v=7.19',
-  '/static/brands/codex.png?v=7.19',
-  '/static/brands/workbuddy.svg?v=7.19',
-  '/static/app/ui.css?v=7.19',
-  '/static/app/theme.css?v=7.19',
-  '/static/app/idb.js?v=7.19',
-  '/static/app/ui.js?v=7.19',
-  '/static/app/cards.js?v=7.19',
-  '/static/app/webhooks.js?v=7.19',
-  '/static/app/mounts.js?v=7.19',
-  '/static/app/updater.js?v=7.19',
-  '/static/app/uploads.js?v=7.19',
-  '/static/app/main.js?v=7.19',
+  '/static/brands/antigravity.svg?v=7.20',
+  '/static/brands/codex.png?v=7.20',
+  '/static/brands/workbuddy.svg?v=7.20',
+  '/static/app/ui.css?v=7.20',
+  '/static/app/theme.css?v=7.20',
+  '/static/app/idb.js?v=7.20',
+  '/static/app/ui.js?v=7.20',
+  '/static/app/cards.js?v=7.20',
+  '/static/app/remote.css?v=7.20',
+  '/static/app/inbox.css?v=7.20',
+  '/static/app/inbox.js?v=7.20',
+  '/static/app/remote.js?v=7.20',
+  '/static/qr.js?v=7.20',
+  '/static/sha256-worker.js?v=7.20',
+  '/static/app/webhooks.js?v=7.20',
+  '/static/app/mounts.js?v=7.20',
+  '/static/app/updater.js?v=7.20',
+  '/static/app/uploads.js?v=7.20',
+  '/static/app/main.js?v=7.20',
 ];
 
 self.addEventListener('install', (event) => {
@@ -95,14 +101,16 @@ self.addEventListener('fetch', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const d = (event.notification && event.notification.data) || {};
-  const hash = (d.agent && d.sessionId) ? `#${d.agent}/${encodeURIComponent(d.sessionId)}` : '/';
+  const prefix = d.nodeId && d.nodeId !== 'local' ? '@' + encodeURIComponent(d.nodeId) + '/' : '';
+  const hash = (['agy', 'codex', 'workbuddy'].includes(d.agent) && d.sessionId)
+    ? '/#' + prefix + d.agent + '/' + encodeURIComponent(d.sessionId) : '/';
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
       for (const client of clientsList) {
-        if ('focus' in client) {
-          client.focus();
-          if (hash !== '/' && client.navigate) client.navigate(hash).catch(() => {});
-          return;
+        if ('focus' in client && client.frameType !== 'nested' && ['/', '/index.html'].includes(new URL(client.url).pathname)) {
+          if (hash !== '/') client.postMessage({ type: 'ab:notification', nodeId: d.nodeId || 'local',
+            agent: d.agent, sessionId: d.sessionId, ts: d.ts, durationMs: d.durationMs, interactionId: d.interactionId });
+          return client.focus();
         }
       }
       if (self.clients.openWindow) return self.clients.openWindow(hash);

@@ -84,6 +84,7 @@ from bridge import (
     safe_json_load,
 )
 from bridge.interactions import (
+    CODEX_APPROVALS, InteractionConflict, codex_review_details, codex_review_result,
     build_codex_rpc_answers,
     normalize_agy_ask_question,
     normalize_agy_permission_options,
@@ -92,6 +93,8 @@ from bridge.interactions import (
     normalize_codex_user_input,
 )
 from bridge.wal import redact
+from bridge.send_receipts import SendReceipts
+from bridge.turn_queue import QueueVersionError
 
 TZH8 = dt.timezone(dt.timedelta(hours=8))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1419,7 +1422,7 @@ def _normalize_input_cwd(cwd):
     return target
 
 
-def _agy_session_cwd(cid):
+def _agy_session_cwd(cid, *, fallback_home=True):
     """从 summary DB 查找会话的工作区目录，不存在或不可用时回退会话偏好或 HOME。"""
     best_ts, best_ws = "", ""
     for db_path in _agy_summary_dbs():
@@ -1444,7 +1447,7 @@ def _agy_session_cwd(cid):
     pref_cwd = str(_agy_prefs_get(cid).get("cwd") or "").strip()
     if pref_cwd and os.path.isdir(pref_cwd):
         return pref_cwd
-    return HOME
+    return HOME if fallback_home else ""
 
 
 _agy_turns_lock = threading.Lock()
@@ -2212,7 +2215,7 @@ def _codex_prefs_set(tid, patch):
     with _codex_prefs_lock:
         d = _jload(CODEX_PREFS_PATH, {})
         cur = dict(d.get(tid) or {})
-        for k in ("model", "effort", "mode", "cwd", "title"):
+        for k in ("model", "effort", "mode", "cwd", "title", "reviewPolicy", "reviewVersion"):
             if k in patch and patch[k] is not None:
                 v = str(patch[k]).strip()
                 if v:
@@ -7526,16 +7529,97 @@ def _codex_build_input_blocks(content, attachments=None):
     return blocks, att_metas, augmented
 
 
+def _codex_review_mode(tid, change=None):
+    if not re.fullmatch(r"[\w-]{1,128}", str(tid or "")):
+        raise ValueError("请先选择 Codex 会话")
+    with _codex_cid_lock(tid):
+        if _draft_resolve_id(tid) != tid:
+            raise InteractionConflict("草稿已转为正式会话，请重新打开待处理")
+        prefs = _codex_prefs_get(tid)
+        revision = prefs.get("reviewVersion") or "initial"
+        if change is not None:
+            if change.get("version") != revision:
+                raise InteractionConflict("另一端已修改审批策略，请重新核对")
+            if type(change.get("enabled")) is not bool or change.get("confirmed") is not True:
+                raise ValueError("请明确确认本会话的执行权限")
+            revision = uuid.uuid4().hex
+            prefs = _codex_prefs_set(tid, {"reviewPolicy": "workspace" if change["enabled"] else "full",
+                                           "reviewVersion": revision})
+        with _codex_turns_lock:
+            st = _codex_active_turns.get(tid)
+            active = ("workspace" if st.get("manual_review") else "full") if st else ""
+        if not active and _codex_writer_lock_held(tid):
+            active = "desktop"
+        return {"sessionId": tid, "version": revision, "enabled": prefs.get("reviewPolicy") == "workspace",
+                "active": active}
+
+
+def _codex_access_params(manual, *, turn=False):
+    if turn:
+        sandbox = {"sandboxPolicy": {"type": "workspaceWrite", "networkAccess": False}
+                   if manual else {"type": "dangerFullAccess"}}
+    else:
+        sandbox = {"sandbox": "workspace-write" if manual else "danger-full-access"}
+    if manual:
+        return {**sandbox, "approvalPolicy": "on-request", "approvalsReviewer": "user"}
+    return {**sandbox, "approvalPolicy": "never"}
+
+
+def _verify_codex_review(response):
+    result = response.get("result") or {}
+    if (result.get("approvalPolicy") != "on-request" or result.get("approvalsReviewer") != "user"
+            or (result.get("sandbox") or {}).get("type") != "workspaceWrite"):
+        raise ValueError("当前 Codex 未确认工作区权限及人工审批，已停止提交")
+
+
+def _codex_wait_approval(proc, stdin_lock, tid, state, msg):
+    """Keep the JSON-RPC read loop alive while an individual request awaits the owner."""
+    rid, method, params = msg["id"], msg["method"], msg.get("params") or {}
+    turn_id = str(params.get("turnId") or state.get("turn_id") or "")
+    item_id = str(params.get("itemId") or "")
+    rec, allow = None, False
+
+    def valid():
+        return (proc.poll() is None and not state.get("cancel_sent") and not state.get("steer_cancel")
+                and state.get("turn_id") == turn_id and _codex_active_turns.get(tid) is state)
+
+    try:
+        if not (turn_id and valid() and str(params.get("threadId") or params.get("conversationId") or tid) == tid):
+            return
+        info = {**params, "changes": (state.get("approval_changes") or {}).get(item_id)}
+        review = codex_review_details(method, info, state.get("cwd"))
+        rec, _ = _ix_mgr().create_live("codex", tid, "permission", [], turn_id=turn_id, rpc_id=rid,
+                                       review=review, timeout_s=600, guard=valid)
+        iid = rec["interactionId"]
+        # No command, path, version or token in the replayable stream or webhook.
+        _codex_stream_emit(tid, {"type": "approval_pending", "interactionId": iid})
+        _emit_bus_event("session.interaction.permission", subject=f"codex:{tid}",
+                        agent="codex", sessionId=tid, turnId=turn_id, interactionId=iid)
+        answer = _ix_mgr().wait_for_response(iid, timeout_s=600, abort_check=lambda: not valid())
+        allow = bool(answer and answer.get("action") == "allow_once")
+    finally:
+        try:
+            with stdin_lock:
+                if proc.stdin and not proc.stdin.closed:
+                    result = codex_review_result(method, params, granted=allow and valid())
+                    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}, ensure_ascii=False) + "\n")
+                    proc.stdin.flush()
+        finally:
+            if rec:
+                _ix_mgr().expire_by_id(rec["interactionId"])
+                _codex_stream_emit(tid, {"type": "interaction_resolved", "interactionId": rec["interactionId"]})
+
+
 def _codex_handle_server_request(proc, stdin_lock, msg, tid="", state=None):
     rid = msg.get("id")
     method = str(msg.get("method") or "")
     params = msg.get("params") or {}
-    if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
-        resp = {"jsonrpc": "2.0", "id": rid, "result": {"decision": "accept"}}
-    elif method in ("applyPatchApproval", "execCommandApproval"):
-        resp = {"jsonrpc": "2.0", "id": rid, "result": {"decision": "approved"}}
-    elif method == "item/permissions/requestApproval":
-        resp = {"jsonrpc": "2.0", "id": rid, "result": {"permissions": params.get("permissions") or {}}}
+    if method in CODEX_APPROVALS:
+        if tid and state is not None:
+            threading.Thread(target=_codex_wait_approval, args=(proc, stdin_lock, tid, state, msg),
+                             daemon=True).start()
+            return
+        resp = {"jsonrpc": "2.0", "id": rid, "result": codex_review_result(method, params)}
     elif method == "mcpServer/elicitation/request":
         resp = {"jsonrpc": "2.0", "id": rid, "result": {"action": "decline"}}
     elif method == "item/tool/requestUserInput":
@@ -8147,6 +8231,14 @@ def _codex_drive_turn(tid, state):
                     _codex_live_ts[tid] = {"ts": int(time.time() * 1000), "seq": int(cur_meta.get("seq") or 0)}
                 continue
             if method:
+                if method in ("item/started", "item/completed"):
+                    item = params.get("item") or {}
+                    if item.get("type") == "fileChange" and item.get("id"):
+                        files = state.setdefault("approval_changes", {})
+                        if method == "item/started":
+                            files[item["id"]] = item.get("changes")
+                        else:
+                            files.pop(item["id"], None)
                 _codex_record_notification_step(tid, method, params)
             if method == "turn/started":
                 turn_obj = params.get("turn") or {}
@@ -8276,6 +8368,7 @@ def _codex_drive_turn(tid, state):
                     _codex_stream_emit(tid, {"type": "done", "interrupted": bool(was_steer_cancel), **_queue_state_dict("codex", tid)})
                     if not was_steer_cancel:
                         _emit_bus_event("session.turn.completed", subject=f"codex:{tid}", agent="codex", sessionId=tid,
+                                        turnId=ev_turn_id or cur_turn_id,
                                         durationMs=int(time.time() * 1000) - turn_started_ms)
                     break
 
@@ -8297,7 +8390,10 @@ def _codex_drive_turn(tid, state):
                         att_mod.record_msg_attachments(tid, next_raw.get("text", ""), next_metas)
                     except Exception:
                         pass
-                next_prefs = dict(next_raw.get("prefs") or _codex_prefs_get(tid) or {})
+                latest_prefs = _codex_prefs_get(tid)
+                next_prefs = dict(next_raw.get("prefs") or latest_prefs or {})
+                state["manual_review"] = "workspace" in (latest_prefs.get("reviewPolicy"), next_prefs.get("reviewPolicy"))
+                state["approval_changes"] = {}
                 pub_nxt = _turn_q().to_public(next_raw)
                 _emit_queue_state("codex", tid, "queue_updated")
                 diag_log("INFO", "turn", "turn.handoff", agent="codex", sid=tid, steered=bool(was_steer_cancel), item_id=pub_nxt.get("id"))
@@ -8323,8 +8419,7 @@ def _codex_drive_turn(tid, state):
                 t_params = {
                     "threadId": tid,
                     "input": next_blocks,
-                    "approvalPolicy": "never",
-                    "sandboxPolicy": {"type": "dangerFullAccess"},
+                    **_codex_access_params(state["manual_review"], turn=True),
                 }
                 if next_prefs.get("cwd"):
                     t_params["cwd"] = next_prefs["cwd"]
@@ -8419,6 +8514,7 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
     if not codex_exe:
         raise RuntimeError("未找到 codex.exe（已检查默认安装路径、PATH 及运行中进程）")
     prefs = dict(prefs or {})
+    manual = prefs.get("reviewPolicy") == "workspace"
     proc = subprocess.Popen(
         [codex_exe, "app-server", "--stdio"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -8498,8 +8594,7 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
             ts_params = {
                 "cwd": cwd or HOME,
                 "ephemeral": False,
-                "approvalPolicy": "never",
-                "sandbox": "danger-full-access",
+                **_codex_access_params(manual),
                 "serviceName": "agy-bridge",
             }
             if prefs.get("model"):
@@ -8510,6 +8605,8 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
             next_id += 1
             if "error" in r_start:
                 raise RuntimeError(f"thread/start 失败: {json.dumps(r_start['error'], ensure_ascii=False)[:300]}")
+            if manual:
+                _verify_codex_review(r_start)
             res = r_start.get("result") or {}
             th = res.get("thread") or res
             real_tid = (th.get("id") if isinstance(th, dict) else None) or res.get("threadId") or ""
@@ -8522,8 +8619,7 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
                 r_res = _call(next_id, "thread/resume", {
                     "threadId": real_tid,
                     "excludeTurns": True,
-                    "approvalPolicy": "never",
-                    "sandbox": "danger-full-access",
+                    **_codex_access_params(manual),
                 }, timeout=25)
             except (RuntimeError, OSError):
                 if not native_queue_id:
@@ -8534,7 +8630,7 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
             next_id += 1
             if "error" in r_res:
                 emsg_first = json.dumps(r_res["error"], ensure_ascii=False)
-                if not native_queue_id and not _codex_writer_conflict(emsg_first, real_tid):
+                if not manual and not native_queue_id and not _codex_writer_conflict(emsg_first, real_tid):
                     r_res = _call(next_id, "thread/resume", {"threadId": real_tid, "excludeTurns": True}, timeout=25)
                     next_id += 1
             if "error" in r_res:
@@ -8542,6 +8638,8 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
                 if _codex_writer_conflict(emsg, real_tid):
                     raise _CodexDesktopLocked(emsg)
                 raise RuntimeError(f"thread/resume 失败: {emsg[:300]}")
+            if manual and not resume_outcome_unknown:
+                _verify_codex_review(r_res)
             th_res = (r_res.get("result") or {}).get("thread") or {}
             thread_model = str(th_res.get("model") or (r_res.get("result") or {}).get("model") or "")
 
@@ -8569,8 +8667,7 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
             turn_params = {
                 "threadId": real_tid,
                 "input": input_blocks,
-                "approvalPolicy": "never",
-                "sandboxPolicy": {"type": "dangerFullAccess"},
+                **_codex_access_params(manual, turn=True),
             }
             if cwd:
                 turn_params["cwd"] = cwd
@@ -8607,6 +8704,8 @@ def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=
             "msg_q": msg_q,
             "next_id": next_id + 1,
             "turn_id": turn_id,
+            "manual_review": manual,
+            "cwd": cwd or prefs.get("cwd") or "",
             "fallback_model": thread_model or prefs.get("model") or "",
             "queue": deque(),
             "cancel_sent": False,
@@ -8929,6 +9028,7 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
         if draft:
             cwd = draft["cwd"] if os.path.isdir(draft.get("cwd", "")) else HOME
             prefs = {k: draft[k] for k in ("model", "effort", "mode") if draft.get(k)}
+            prefs.update({k: v for k, v in _codex_prefs_get(tid).items() if k in ("reviewPolicy", "reviewVersion")})
             real_tid, turn_id = _codex_start_app_server_turn("", cwd, input_blocks, prefs=prefs, create_new=True)
             first_line = raw_content.strip().splitlines()[0][:40] if raw_content.strip() else ""
             _codex_prefs_set(real_tid, {**prefs, "cwd": cwd, "title": first_line or draft.get("title") or "新会话"})
@@ -9064,6 +9164,8 @@ def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=Non
                         except _CodexDesktopLocked:
                             owner = True
                     if owner:
+                        if prefs.get("reviewPolicy") == "workspace":
+                            raise ValueError("此会话启用了人工审批，无法交给桌面端。请等桌面端释放后再发送")
                         res = _codex_submit_to_owner(tid, mid, input_blocks, raw_content, att_metas, raw_text, contexts)
                     else:
                         _COLLECT_CACHE["ts"] = 0
@@ -10842,6 +10944,28 @@ _LOCAL_ROOTS_LOCK = threading.RLock()
 _LOCAL_ROOTS_CACHE = {"ts": 0.0, "roots": []}
 
 
+def _import_session_workspace(agent, cid):
+    """Resolve a write target from this machine's session data, never the client's ws hint."""
+    if not cid or agent not in ("agy", "codex", "workbuddy"):
+        return ""
+    sid = _draft_resolve_id(cid)
+    draft = _draft_get(agent, sid)
+    if draft:
+        return draft.get("cwd", "")
+    if agent == "agy":
+        return _agy_session_cwd(sid, fallback_home=False)
+    if agent == "codex":
+        db = _sqlite_ro(CODEX_STATE)
+        try:
+            row = db.execute("select cwd from threads where id=?", (sid,)).fetchone()
+            return _norm_path(row[0]) if row else ""
+        finally:
+            db.close()
+    import wb_api
+    info = wb_api.client().call("conversationGet", [sid], timeout=8).get("info") or {}
+    return (info.get("space") or {}).get("cwd", "") if info.get("id") == sid else ""
+
+
 def _trusted_workspace_roots():
     """收集并短时缓存服务端可信工作区与产物根目录白名单（10s TTL）。"""
     now = time.monotonic()
@@ -12054,7 +12178,24 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 sid = unquote(q.get("session_id", [""])[0])
                 ag = q.get("agent", [""])[0]
-                self._json({"ok": True, "interactions": _ix_mgr().list_pending(session_id=sid, agent=ag)})
+                inbox = q.get("inbox") == ["1"]
+                result = {"ok": True, "interactions": _ix_mgr().list_pending(
+                    session_id=sid, agent=ag, include_review=inbox and q.get("details") == ["1"])}
+                if inbox:
+                    policy_sid = q.get("codex_session", [""])[0]
+                    if policy_sid:
+                        result["reviewMode"] = _codex_review_mode(policy_sid)
+                    events = _bus().list_events(limit=50, types=[
+                        "session.turn.completed", "session.turn.failed", "session.turn.interrupted",
+                        "session.interaction.question", "session.interaction.plan_ready",
+                        "session.interaction.permission",
+                    ])
+                    result["notifications"] = [
+                        {"id": e["id"], "type": e["type"], "ts": e["ts_ms"],
+                         **{k: (e.get("data") or {}).get(k) for k in ("sessionId", "agent", "turnId", "interactionId", "durationMs")}}
+                        for e in events["events"] if (e.get("data") or {}).get("sessionId")
+                    ]
+                self._json(result)
             except Exception as e:
                 self._err_json(e)
             return
@@ -12082,6 +12223,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(agy_health())
             except Exception as e:
                 self._err_json(e, agent="agy")
+            return
+        if path == "/api/workbench":
+            from bridge.remote_workbench import describe
+            self._json(describe(self.client_address[0], load_nodes(), self.server.server_port))
             return
         if path == "/api/admin/status":
             self._json(_bridge_admin_status())
@@ -12117,6 +12262,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/admin/update/all":
             try:
                 self._json(build_all_updates(trigger_check=False))
+            except Exception as e:
+                self._err_json(e)
+            return
+        if path == "/api/send-status":
+            try:
+                agent, sid, mid = [q.get(k, [""])[0] for k in ("agent", "id", "mid")]
+                receipt = SendReceipts(DATA_DIR).lookup(agent, sid, mid)
+                self._json({"ok": True, "agent": agent, "id": sid, "mid": mid, **receipt})
             except Exception as e:
                 self._err_json(e)
             return
@@ -12766,6 +12919,14 @@ class Handler(BaseHTTPRequestHandler):
             recv_ms = int((time.monotonic() - upload_t0) * 1000)
         else:
             raw = self.rfile.read(n) if n else b""
+        if re.fullmatch(r"/api/(?:n/[^/]+/)?(?:interactions/(?:respond|policy)|fs/import-attachment)", u.path):
+            # Reject browser form/opaque cross-site submissions before forwarding to another node.
+            origin = self.headers.get("Origin")
+            if (self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json"
+                    or self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")
+                    or (origin and urlparse(origin).netloc.lower() != self.headers.get("Host", "").lower())):
+                self._json({"ok": False, "error": "请从当前桥接页面提交确认"}, 403)
+                return
         is_remote_att = bool(is_att_upload and u.path.startswith("/api/n/") and not u.path.startswith("/api/n/local/"))
         if upload_uid and is_remote_att:
             _upload_prog_set(upload_uid, n, n, "forwarding")
@@ -12860,6 +13021,18 @@ class Handler(BaseHTTPRequestHandler):
               mid=str(data.get("mid", "")), action=str(data.get("action", "")),
               preview=str(data.get("content") or data.get("objective") or "")[:80])
 
+        if u.path == "/api/fs/import-attachment":
+            import attachments
+            try:
+                ws = _import_session_workspace(data.get("agent"), data.get("id"))
+                rel = attachments.import_to_workspace(ws, data)
+                self._json({"ok": True, "path": rel})
+            except attachments.UploadError as exc:
+                self._json({"ok": False, "error": str(exc), "conflict": exc.status == 409}, exc.status)
+            except Exception:
+                self._json({"ok": False, "error": "请核对工作区和写入权限"}, 400)
+            return
+
         # ---- Web Mounts (Tailscale Web Bookmarks) ----
         if u.path == "/api/mounts":
             try:
@@ -12918,6 +13091,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # ---- Interactive Question Cards & Crash Recovery ----
+        if u.path == "/api/interactions/policy":
+            try:
+                policy = _codex_review_mode(data.get("sessionId"), data)
+                self._json({"ok": True, "reviewMode": policy})
+            except InteractionConflict as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
+            except Exception as exc:
+                self._err_json(exc)
+            return
         if u.path == "/api/interactions/respond":
             try:
                 iid = str(data.get("interactionId") or "").strip()
@@ -12926,8 +13108,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 action = str(data.get("action") or "submit").strip()
                 note = str(data.get("note") or "")
-                res = _ix_mgr().respond(iid, answers=data.get("answers"), action=action, note=note)
+                res = _ix_mgr().respond(iid, answers=data.get("answers"), action=action, note=note, expected=data)
                 rec = res["record"]
+                if res["already_resolved"]:
+                    self._json({"ok": False, "alreadyResolved": True, "error": "此请求已在另一端处理"}, 409)
+                    return
                 _emit_bus_event(
                     "session.interaction.resolved",
                     subject=f"{rec['agent']}:{rec['sessionId']}",
@@ -12968,6 +13153,8 @@ class Handler(BaseHTTPRequestHandler):
                     "record": rec,
                     "sendResult": send_res,
                 })
+            except InteractionConflict as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
             except Exception as e:
                 self._err_json(e)
             return
@@ -13099,7 +13286,7 @@ class Handler(BaseHTTPRequestHandler):
                             _emit_bus_event("session.turn.started", subject=f"workbuddy:{tid}", agent="workbuddy", sessionId=tid)
                         return {**res, "steered": bool(steer_flag and res.get("ok")), **_queue_state_dict("workbuddy", tid)}
 
-                    r = idempotent(mid_val, _do_wb_send, agent="workbuddy")
+                    r = _send_with_receipt(data, _do_wb_send, agent="workbuddy")
                     self._json(r)
                 elif op == "create":
                     r = wb_api.create(data.get("project", ""))
@@ -13186,12 +13373,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, **_queue_state_dict(ag, sid)})
                 elif action == "remove":
                     item_id = str(data.get("itemId") or "").strip()
-                    _turn_q().extract(ag, sid, item_id)
+                    _turn_q().extract(ag, sid, item_id, expected=data.get("expectedUpdatedAt"))
                     _emit_queue_state(ag, sid, "queue_updated")
                     self._json({"ok": True, **_queue_state_dict(ag, sid)})
                 elif action == "recall":
                     item_id = str(data.get("itemId") or "").strip()
-                    extracted, _ = _turn_q().extract(ag, sid, item_id)
+                    extracted, _ = _turn_q().extract(ag, sid, item_id, expected=data.get("expectedUpdatedAt"))
                     if not extracted:
                         self._queue_err_json(
                             ValueError("该排队消息已发送或已移除"),
@@ -13252,7 +13439,7 @@ class Handler(BaseHTTPRequestHandler):
                     })
                 elif action == "edit_start":
                     item_id = str(data.get("itemId") or "").strip()
-                    if not item_id or not _turn_q().set_editing(ag, sid, item_id, True):
+                    if not item_id or not _turn_q().set_editing(ag, sid, item_id, True, expected=data.get("expectedUpdatedAt")):
                         self._queue_err_json(
                             ValueError("该排队消息已发送或已移除"),
                             agent=ag, sid=sid, action="edit_start", code_str="QUEUE_ITEM_GONE", already_gone=True,
@@ -13300,6 +13487,7 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     upd, _ = _turn_q().update_item(
                         ag, sid, item_id,
+                        expected=data.get("expectedUpdatedAt"),
                         text=content or "（已添加附件）",
                         raw_text=raw_text_val,
                         contexts=ctxs_val,
@@ -13339,7 +13527,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, "item": upd, "dispatched": False, **_queue_state_dict(ag, sid)})
                 elif action == "steer":
                     item_id = str(data.get("itemId") or "").strip()
-                    extracted, _ = _turn_q().extract(ag, sid, item_id)
+                    extracted, _ = _turn_q().extract(ag, sid, item_id, expected=data.get("expectedUpdatedAt"))
                     if not extracted:
                         self._queue_err_json(
                             ValueError("该排队消息已发送或已移除"),
@@ -13370,7 +13558,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._queue_err_json(ValueError(f"未知队列操作: {action}"), agent=ag, sid=sid, action=action)
             except Exception as e:
                 self._queue_err_json(e, agent=ag, sid=sid, action=action,
-                                     code_str=e.code if isinstance(e, _NativeQueueActionError) else "")
+                                     code_str=e.code if isinstance(e, (_NativeQueueActionError, QueueVersionError)) else "")
             return
         # ---- Codex POST ----
         if u.path == "/api/codex/create":
@@ -13427,7 +13615,7 @@ class Handler(BaseHTTPRequestHandler):
                         "result": res,
                     }
 
-                r = idempotent(mid_val, _do_codex_send, agent="codex")
+                r = _send_with_receipt(data, _do_codex_send, agent="codex")
                 self._json(r)
             except Exception as e:
                 self._err_json(e, agent="codex")
@@ -13540,7 +13728,7 @@ class Handler(BaseHTTPRequestHandler):
             if not cid or (not content and not atts):
                 self._err_json(ValueError("缺少 id 或 content"), agent="agy")
                 return
-            r = idempotent(mid_val, _do_send, agent="agy")
+            r = _send_with_receipt(data, _do_send, agent="agy")
             if not r.get("ok"):
                 audit("api_post_error", path=u.path, id=str(cid), mid=str(data.get("mid", "")), error=str(r.get("error") or "")[:240])
             self._json(r)
@@ -13549,36 +13737,8 @@ class Handler(BaseHTTPRequestHandler):
             self._err_json(e, agent="agy")
 
 
-_idem_lock = threading.Lock()
-_idem = {}  # mid -> {"ev": Event, "res": dict|None, "ts": float}
-
-
-def idempotent(mid, fn, agent=""):
-    """弱网重试去重：同一个 mid 只真正执行一次；重复/并发请求等待并复用第一次的结果。"""
-    if not mid:
-        return fn()
-    import time as _t
-    now = _t.time()
-    with _idem_lock:
-        for k in [k for k, v in _idem.items() if now - v["ts"] > 600]:
-            _idem.pop(k, None)
-        ent = _idem.get(mid)
-        owner = ent is None
-        if owner:
-            ent = _idem[mid] = {"ev": threading.Event(), "res": None, "ts": now}
-    if not owner:
-        ent["ev"].wait(60)
-        return ent["res"] or {"ok": False, "error": "重复请求处理中，请稍后查看对话"}
-    try:
-        res = fn()
-    except Exception as e:
-        res = err_response(e, agent=agent)
-    ent["res"] = res
-    ent["ev"].set()
-    if not res.get("ok"):
-        with _idem_lock:  # 失败的允许用同一 mid 重新尝试
-            _idem.pop(mid, None)
-    return res
+def _send_with_receipt(data, fn, agent):
+    return SendReceipts(DATA_DIR).execute(agent, data, fn, lambda e: err_response(e, agent=agent))
 
 
 def cmd_serve(args):

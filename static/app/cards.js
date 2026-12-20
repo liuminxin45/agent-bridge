@@ -453,6 +453,7 @@
             body: JSON.stringify({ interactionId: iid, answers: state, action: 'submit' }),
           });
           if (j && j.ok) {
+            window.BridgeInbox?.refresh();
             if (a.toast) a.toast(j.liveDelivered ? '已实时传回 Agent 继续执行' : '已发送回复恢复会话');
             if (a.reloadCurrent) setTimeout(() => a.reloadCurrent(), 450);
           } else {
@@ -476,6 +477,7 @@
     const isResolved = pr.status === 'resolved' || !!pr.approved;
     const card = document.createElement('div');
     card.className = 'ab-card ab-plan-card';
+    if (pr.interactionId) card.dataset.iid = pr.interactionId;
     const badge = isResolved
       ? `<span class="icon-btn" style="width:22px;height:22px;color:var(--ok);pointer-events:none" title="已确认">${ui().icon('check', { size: 14, strokeWidth: 2.4 })}</span>`
       : '';
@@ -515,6 +517,7 @@
             body: JSON.stringify({ interactionId: pr.interactionId, action: 'approve' }),
           });
           if (j && j.ok) {
+            window.BridgeInbox?.refresh();
             if (a.onPlanApproved) a.onPlanApproved();
             if (a.toast) a.toast('已批准计划，已切回执行模式并继续');
             if (a.reloadCurrent) setTimeout(() => a.reloadCurrent(), 500);

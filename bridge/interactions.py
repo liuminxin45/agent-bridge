@@ -280,6 +280,52 @@ def format_fallback_reply(record, user_answers, action="submit", note=""):
     return "\n".join(lines) if lines else "请继续。"
 
 
+class InteractionConflict(ValueError):
+    """The underlying turn or another client has already settled this request."""
+
+
+CODEX_APPROVALS = {
+    "item/commandExecution/requestApproval": "command",
+    "item/fileChange/requestApproval": "files",
+    "item/permissions/requestApproval": "permissions",
+    "applyPatchApproval": "files",
+    "execCommandApproval": "command",
+}
+
+
+def codex_review_details(method, params, cwd=""):
+    """Only the pending client sees the exact requested operation. Never offer persistent grants."""
+    kind = CODEX_APPROVALS[method]
+    details = {"operation": kind, "cwd": str(params.get("cwd") or cwd or ""),
+               "reason": str(params.get("reason") or "")}
+    decisions = params.get("availableDecisions")
+    details["canApprove"] = decisions is None or (isinstance(decisions, list) and "accept" in decisions)
+    for key in ("command", "networkApprovalContext", "additionalPermissions", "permissions",
+                "grantRoot", "fileChanges", "changes", "environmentId"):
+        if params.get(key) is not None:
+            details[key] = copy.deepcopy(params[key])
+    if kind == "command" and not (params.get("command") or params.get("networkApprovalContext")):
+        details["canApprove"] = False
+    if kind == "files" and not (details.get("fileChanges") or details.get("changes")):
+        # A root alone does not identify the actual files that will be changed.
+        details["canApprove"] = False
+    if kind == "permissions" and not params.get("permissions"):
+        details["canApprove"] = False
+    return details
+
+
+def codex_review_result(method, params, granted=False):
+    """Never accept a policy amendment, an entire session or a model-supplied decision."""
+    if method == "item/permissions/requestApproval":
+        return {"permissions": (params.get("permissions") or {}) if granted else {}, "scope": "turn"}
+    if method in ("applyPatchApproval", "execCommandApproval"):
+        return {"decision": "approved" if granted else "abort"}
+    choices = params.get("availableDecisions")
+    if granted and (choices is None or "accept" in choices):
+        return {"decision": "accept"}
+    return {"decision": "cancel" if choices and "decline" not in choices else "decline"}
+
+
 class PendingInteractionManager:
     """Thread-safe manager for live suspended RPC interactions and offline cards."""
 
@@ -309,21 +355,23 @@ class PendingInteractionManager:
                     rec["live"] = False
                     if rec.get("rpcId") is not None:
                         rec["status"] = "expired"
-                # Full-permission policy: retire legacy pending permission prompts on load
+                # Approvals never cross an RPC lifetime, including legacy prompts.
                 if rec.get("kind") == "permission" and rec.get("status") == "pending":
                     rec = dict(rec)
                     rec["live"] = False
-                    rec["status"] = "resolved"
+                    rec["status"] = "expired"
                 self._records[iid] = rec
 
     def _persist_unlocked(self):
-        # Keep most recent 200 records
+        # Keep live waiters even under load. Command arguments and permission paths
+        # are private to the active RPC and must not be written to disk.
         items = sorted(self._records.items(), key=lambda kv: int(kv[1].get("createdMs") or 0))
         if len(items) > 200:
-            self._records = dict(items[-200:])
-        atomic_json_save(self.store_path, self._records)
+            self._records = dict([(i, r) for i, r in items[:-200] if i in self._waiters] + items[-200:])
+        atomic_json_save(self.store_path, {i: r for i, r in self._records.items() if r.get("kind") != "permission"})
 
-    def create_live(self, agent, session_id, kind, questions, *, turn_id="", rpc_id=None, plan=""):
+    def create_live(self, agent, session_id, kind, questions, *, turn_id="", rpc_id=None, plan="",
+                    review=None, timeout_s=900, guard=None):
         now_ms = int(time.time() * 1000)
         iid = "ix_" + uuid.uuid4().hex[:14]
         rec = {
@@ -340,23 +388,32 @@ class PendingInteractionManager:
             "createdMs": now_ms,
             "resolvedMs": 0,
             "answers": None,
+            "version": uuid.uuid4().hex,
+            "expiresMs": now_ms + int(timeout_s * 1000),
         }
+        if kind == "permission":
+            rec["review"] = copy.deepcopy(review or {})
         ev = threading.Event()
         with self._lock:
             self._ensure_loaded_unlocked()
             # Expire previous pending live interactions for same session/kind if superseded
             for prev in self._records.values():
                 if (
-                    prev.get("agent") == rec["agent"]
+                    kind != "permission" and prev.get("agent") == rec["agent"]
                     and prev.get("sessionId") == rec["sessionId"]
                     and prev.get("status") == "pending"
                     and prev.get("kind") == rec["kind"]
                 ):
                     prev["status"] = "expired"
                     prev["live"] = False
+                    waiter = self._waiters.pop(prev["interactionId"], None)
+                    if waiter:
+                        waiter["ev"].set()
             self._records[iid] = rec
-            self._waiters[iid] = {"ev": ev, "response": None}
-            self._persist_unlocked()
+            self._waiters[iid] = {"ev": ev, "response": None, "guard": guard,
+                                  "deadline": time.monotonic() + timeout_s}
+            if kind != "permission":
+                self._persist_unlocked()
         return copy.deepcopy(rec), ev
 
     def upsert_static(self, interaction_id, agent, session_id, kind, questions, *, plan="", created_ms=0):
@@ -429,7 +486,7 @@ class PendingInteractionManager:
         if not waiter:
             return None
         ev = waiter["ev"]
-        deadline = time.monotonic() + float(timeout_s)
+        deadline = min(time.monotonic() + float(timeout_s), waiter["deadline"])
         while time.monotonic() < deadline:
             if ev.wait(timeout=0.35):
                 with self._lock:
@@ -448,7 +505,7 @@ class PendingInteractionManager:
             rec = self._records.get(interaction_id)
             return copy.deepcopy(rec) if rec else None
 
-    def list_pending(self, session_id="", agent=""):
+    def list_pending(self, session_id="", agent="", *, include_review=False):
         with self._lock:
             self._ensure_loaded_unlocked()
             out = []
@@ -459,11 +516,15 @@ class PendingInteractionManager:
                     continue
                 if agent and rec.get("agent") != agent:
                     continue
-                out.append(copy.deepcopy(rec))
+                if rec.get("kind") == "permission" and not include_review:
+                    # Transcript caches and reconnect snapshots need a hint, never raw command arguments.
+                    out.append({k: rec.get(k) for k in ("interactionId", "sessionId", "agent", "kind", "status")})
+                else:
+                    out.append(copy.deepcopy(rec))
             out.sort(key=lambda r: int(r.get("createdMs") or 0))
             return out
 
-    def respond(self, interaction_id, answers=None, action="submit", note=""):
+    def respond(self, interaction_id, answers=None, action="submit", note="", *, expected=None):
         """Resolve an interaction; wakes live RPC waiter if active or builds fallback text."""
         now_ms = int(time.time() * 1000)
         with self._lock:
@@ -471,6 +532,21 @@ class PendingInteractionManager:
             rec = self._records.get(interaction_id)
             if not rec:
                 raise KeyError(f"未找到交互请求: {interaction_id}")
+            waiter = self._waiters.get(interaction_id)
+            if rec.get("kind") == "permission":
+                if not waiter or not rec.get("live") or rec.get("status") != "pending":
+                    raise InteractionConflict("授权请求已处理或已过期")
+                if not expected or any(expected.get(k) != rec.get(k) for k in ("version", "agent", "sessionId", "turnId")):
+                    raise InteractionConflict("授权请求已变化，请刷新待处理列表")
+                if action not in ("allow_once", "reject") or (action == "allow_once" and (
+                        expected.get("confirmed") is not True or not rec["review"].get("canApprove"))):
+                    raise ValueError("此请求缺少有效的单次授权确认")
+                answers, note = None, ""
+            if rec.get("status") == "expired" or (rec.get("status") == "pending" and rec.get("live") and (not waiter
+                    or time.monotonic() >= waiter["deadline"] or now_ms >= rec["expiresMs"]
+                    or (waiter["guard"] and not waiter["guard"]()))):
+                self.expire_by_id(interaction_id)
+                raise InteractionConflict("当前回合已结束或请求已过期")
             if rec.get("status") == "resolved":
                 return {
                     "ok": True,
@@ -485,7 +561,6 @@ class PendingInteractionManager:
             rec["action"] = str(action or "submit")
             rec["note"] = str(note or "")
 
-            waiter = self._waiters.get(interaction_id)
             live_delivered = False
             if waiter is not None:
                 waiter["response"] = {
@@ -495,7 +570,10 @@ class PendingInteractionManager:
                 }
                 waiter["ev"].set()
                 live_delivered = True
-            self._persist_unlocked()
+            if rec.get("kind") == "permission":
+                rec.pop("review", None)
+            else:
+                self._persist_unlocked()
             rec_copy = copy.deepcopy(rec)
 
         fallback_text = "" if live_delivered else format_fallback_reply(rec_copy, answers, action=action, note=note)
@@ -514,7 +592,10 @@ class PendingInteractionManager:
             if rec and rec.get("status") == "pending":
                 rec["status"] = "expired"
                 rec["live"] = False
-                self._persist_unlocked()
+                if rec.get("kind") == "permission":
+                    rec.pop("review", None)
+                else:
+                    self._persist_unlocked()
             w = self._waiters.pop(interaction_id, None)
             if w:
                 w["ev"].set()
@@ -527,6 +608,7 @@ class PendingInteractionManager:
                 if rec.get("agent") == agent and rec.get("sessionId") == session_id and rec.get("status") == "pending":
                     rec["status"] = "expired"
                     rec["live"] = False
+                    rec.pop("review", None)
                     w = self._waiters.pop(iid, None)
                     if w:
                         w["ev"].set()

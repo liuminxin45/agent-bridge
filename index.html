@@ -34,8 +34,10 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=7.19">
-  <link rel="stylesheet" href="/static/app/theme.css?v=7.19">
+  <link rel="stylesheet" href="/static/app/ui.css?v=7.20">
+  <link rel="stylesheet" href="/static/app/theme.css?v=7.20">
+  <link rel="stylesheet" href="/static/app/remote.css?v=7.20">
+  <link rel="stylesheet" href="/static/app/inbox.css?v=7.20">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -51,7 +53,7 @@
         <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
           <span class="tab-logo">
             <svg id="qring-agy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/antigravity.svg?v=7.19" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/antigravity.svg?v=7.20" alt="" draggable="false">
             <span id="dot-agy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Antigravity</span>
@@ -59,7 +61,7 @@
         <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
           <span class="tab-logo">
             <svg id="qring-codex" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/codex.png?v=7.19" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/codex.png?v=7.20" alt="" draggable="false">
             <span id="dot-codex" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">Codex</span>
@@ -67,7 +69,7 @@
         <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
           <span class="tab-logo">
             <svg id="qring-workbuddy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=7.19" alt="" draggable="false">
+            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=7.20" alt="" draggable="false">
             <span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span>
           </span>
           <span class="tab-single-name">WorkBuddy</span>
@@ -96,7 +98,7 @@
     </div>
 
     <div id="queueBar" class="side-pill-bar queue-bar" onclick="openQueueModal()">
-      <span class="dd-opt-row"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg><span>待重发</span></span>
+      <span class="dd-opt-row"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg><span>待核对消息</span></span>
       <span class="dd-opt-row"><strong id="queueCnt">0</strong><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
     </div>
     <div id="mirrorBadge" class="side-pill-bar mirror-bar" onclick="manualRefresh()" title="点击立即同步远端最新会话"></div>
@@ -190,6 +192,8 @@
           </div>
         </div>
         <div class="chat-actions">
+          <button type="button" id="remoteSignal" class="remote-signal" onclick="BridgeRemote.open('network')" aria-label="连接诊断"></button>
+          <button type="button" id="remoteToggle" class="icon-btn" onclick="BridgeRemote.toggle()" aria-label="任务详情" title="任务详情"></button>
           <button id="moreBtn" type="button" class="icon-btn desktop-only" title="会话信息与更多操作" aria-label="更多操作" onclick="toggleMoreMenu(event)">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
           </button>
@@ -267,6 +271,7 @@
     </section>
   </main>
 
+  <aside id="remoteInspector" aria-label="任务详情" hidden></aside>
   <!-- ================= Workspace Drawer ================= -->
   <aside id="wsDrawer" class="ws-drawer">
     <div class="ws-head">
@@ -349,7 +354,7 @@
     </div>
     <div class="ab-dialog-body">
       <div class="ab-field">
-        <input id="cmdInput" type="search" placeholder="输入命令或切换动作…" oninput="renderCmdPalette()">
+        <input id="cmdInput" type="search" placeholder="搜索设备、会话、项目和文件…" oninput="renderCmdPalette()">
       </div>
       <div id="cmdList" class="ab-menu-list"></div>
     </div>
@@ -402,7 +407,7 @@
 <div id="queueModal" class="ab-modal" onclick="if(event.target===this)closeModal('queueModal')">
   <div class="ab-dialog">
     <div class="ab-dialog-head">
-      <span>待发队列</span>
+      <span>消息回执</span>
       <div class="ab-dialog-head-acts">
         <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeModal('queueModal')">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -530,6 +535,9 @@
 </div>
 
 <!-- ================= Mobile Sheets & Lightbox & Toast ================= -->
+<div id="remotePanel" class="ab-modal" role="dialog" aria-modal="true" aria-labelledby="remoteHeading">
+  <div class="ab-dialog" id="remoteContent"></div>
+</div>
 <div id="mobileSheet" class="ab-sheet" role="dialog" aria-modal="true" aria-label="更多操作">
   <div class="ab-sheet-card">
     <div class="ab-sheet-grip"></div>
@@ -556,13 +564,15 @@
 <div id="abNotifStack" class="ab-notif-stack" aria-live="polite"></div>
 
 <script src="/static/marked.min.js" defer></script>
-<script src="/static/app/idb.js?v=7.19" defer></script>
-<script src="/static/app/ui.js?v=7.19" defer></script>
-<script src="/static/app/cards.js?v=7.19" defer></script>
-<script src="/static/app/webhooks.js?v=7.19" defer></script>
-<script src="/static/app/mounts.js?v=7.19" defer></script>
-<script src="/static/app/updater.js?v=7.19" defer></script>
-<script src="/static/app/uploads.js?v=7.19" defer></script>
-<script src="/static/app/main.js?v=7.19" defer></script>
+<script src="/static/app/idb.js?v=7.20" defer></script>
+<script src="/static/app/ui.js?v=7.20" defer></script>
+<script src="/static/app/cards.js?v=7.20" defer></script>
+<script src="/static/app/inbox.js?v=7.20" defer></script>
+<script src="/static/app/remote.js?v=7.20" defer></script>
+<script src="/static/app/webhooks.js?v=7.20" defer></script>
+<script src="/static/app/mounts.js?v=7.20" defer></script>
+<script src="/static/app/updater.js?v=7.20" defer></script>
+<script src="/static/app/uploads.js?v=7.20" defer></script>
+<script src="/static/app/main.js?v=7.20" defer></script>
 </body>
 </html>

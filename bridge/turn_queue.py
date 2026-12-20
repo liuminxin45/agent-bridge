@@ -10,6 +10,15 @@ from contextlib import contextmanager
 from .wal import atomic_json_save, safe_json_load
 
 
+class QueueVersionError(ValueError):
+    code = "QUEUE_VERSION_CONFLICT"
+
+
+def _check_version(item, expected):
+    if expected is not None and int(item.get("updatedAt") or item.get("createdAt") or 0) != int(expected):
+        raise QueueVersionError("排队消息已在其他设备更新，请核对最新内容")
+
+
 class TurnQueueManager:
     """Durable per-(agent, session_id) FIFO queue supporting pause/resume, recall, drag reorder, edit, and steer."""
 
@@ -184,7 +193,7 @@ class TurnQueueManager:
         if not s:
             self._editing.pop(k, None)
 
-    def set_editing(self, agent, sid, item_id, editing=True):
+    def set_editing(self, agent, sid, item_id, editing=True, *, expected=None):
         """标记/解除某条排队项的编辑锁定；锁定的队首项在编辑期间不会自动出队。"""
         k = self._key(agent, sid)
         target = str(item_id or "").strip()
@@ -193,8 +202,10 @@ class TurnQueueManager:
         with self._lock:
             q = self._queues.get(k) or []
             if editing:
-                if not any(it.get("id") == target for it in q):
+                item = next((it for it in q if it.get("id") == target), None)
+                if not item:
                     return False
+                _check_version(item, expected)
                 self._editing.setdefault(k, set()).add(target)
                 return True
             self._clear_editing_id_locked(k, target)
@@ -320,7 +331,7 @@ class TurnQueueManager:
             q.insert(0, restored)
             return self.to_public(restored), [self.to_public(it) for it in q]
 
-    def extract(self, agent, sid, item_id):
+    def extract(self, agent, sid, item_id, *, expected=None):
         k = self._key(agent, sid)
         target = str(item_id or "").strip()
         if not target:
@@ -332,6 +343,7 @@ class TurnQueueManager:
                 return None, []
             for idx, it in enumerate(q):
                 if it.get("id") == target:
+                    _check_version(it, expected)
                     removed = copy.deepcopy(q.pop(idx))
                     self._clear_editing_id_locked(k, target)
                     if not q:
@@ -363,7 +375,7 @@ class TurnQueueManager:
             self._queues[k] = new_q
             return [self.to_public(it) for it in new_q]
 
-    def update_item(self, agent, sid, item_id, *, text=None, raw_text=None, contexts=None, attachments=None, att_metas=None):
+    def update_item(self, agent, sid, item_id, *, text=None, raw_text=None, contexts=None, attachments=None, att_metas=None, expected=None):
         k = self._key(agent, sid)
         target = str(item_id or "").strip()
         with self._mutation(k):
@@ -371,6 +383,7 @@ class TurnQueueManager:
             q = self._queues.get(k) or []
             for it in q:
                 if it.get("id") == target:
+                    _check_version(it, expected)
                     if contexts is not None:
                         it["contexts"] = copy.deepcopy(list(contexts))
                     if text is not None:
@@ -383,7 +396,7 @@ class TurnQueueManager:
                         it["attachments"] = list(attachments)
                     if att_metas is not None:
                         it["attMetas"] = self._sanitize_att_metas(att_metas)
-                    it["updatedAt"] = int(time.time() * 1000)
+                    it["updatedAt"] = max(int(time.time() * 1000), int(it.get("updatedAt") or it.get("createdAt") or 0) + 1)
                     return self.to_public(it, self._editing.get(k)), self._public_list_locked(k)
             return None, self._public_list_locked(k)
 

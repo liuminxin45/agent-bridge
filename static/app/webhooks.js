@@ -17,7 +17,7 @@
   let typeFilter = 'all';
   let audioCtx = null;
 
-  const DEFAULT_SCOPES = ['turn_done', 'turn_fail', 'interaction', 'node'];
+  const DEFAULT_SCOPES = ['turn_done', 'turn_fail', 'interaction'];
 
   const SCOPE_CATEGORIES = [
     {
@@ -34,9 +34,9 @@
     },
     {
       key: 'interaction',
-      label: '交互 / Plan 审批',
-      desc: '等待你回答提问卡或批准计划',
-      types: ['session.interaction.question', 'session.interaction.plan_ready'],
+      label: '等待确认',
+      desc: 'Agent 提问、计划审核或执行授权',
+      types: ['session.interaction.question', 'session.interaction.plan_ready', 'session.interaction.permission'],
     },
     {
       key: 'node',
@@ -57,6 +57,7 @@
     'session.turn.failed': '回合执行失败',
     'session.turn.interrupted': '回合意外中断',
     'session.interaction.question': '等待交互确认',
+    'session.interaction.permission': '等待执行授权',
     'session.interaction.plan_ready': '计划等待审批',
     'session.interaction.resolved': '交互或计划已处理',
     'node.quality.changed': '节点连接状态变化',
@@ -331,7 +332,7 @@
         if (document.getElementById('eventsModal')?.classList.contains('on')) {
           closeEventsModal();
         }
-        app().jumpToSession('local', o.agent, o.sessionId);
+        window.BridgeInbox.jump(o.nodeId || 'local', o);
       }
     };
     card._timer = setTimeout(removeCard, 6000);
@@ -356,10 +357,9 @@
     const d = ev.data || {};
     const label = EVENT_LABELS[ev.type] || ev.type || '新通知';
     const title = `Agent Bridge · ${label}`;
-    const body = [d.title || ev.subject || '', d.reason || d.error || d.question || d.message || '']
-      .map((s) => String(s || '').trim())
-      .filter(Boolean)
-      .join(' · ');
+    const body = o.isTest ? '通知功能可用' : '打开 Agent Bridge 查看详情';
+    const target = { nodeId: o.nodeId || 'local', agent: d.agent || '', sessionId: d.sessionId || '',
+      ts: ev.ts_ms || d.ts, durationMs: d.durationMs, interactionId: d.interactionId };
 
     const env = detectNotificationEnv();
     const tag = ev.id || `ab-${Date.now()}`;
@@ -370,7 +370,7 @@
         env.nativeBridge.target[env.nativeBridge.method](title, body);
       } catch (e) {
         try {
-          env.nativeBridge.target[env.nativeBridge.method](JSON.stringify({ title, body, event: ev }));
+          env.nativeBridge.target[env.nativeBridge.method](JSON.stringify({ title, body }));
         } catch (e2) {}
       }
     }
@@ -383,7 +383,7 @@
         n.onclick = () => {
           window.focus();
           if (d.agent && d.sessionId && app().jumpToSession) {
-            app().jumpToSession('local', d.agent, d.sessionId);
+            window.BridgeInbox.jump(target.nodeId, target);
           }
         };
         sent = true;
@@ -395,7 +395,7 @@
               body,
               icon: '/static/icon.svg',
               tag,
-              data: { agent: d.agent || '', sessionId: d.sessionId || '' },
+              data: target,
             });
           }
         }).catch(() => {});
@@ -404,7 +404,7 @@
 
     // Channel 3: In-App Banner + Sound + Vibrate (always active in WebToApp/HTTP or foreground/test)
     if (o.isTest || o.forceInApp || !document.hidden || env.mode !== 'web_granted') {
-      showInAppBanner(title, body, { agent: d.agent, sessionId: d.sessionId });
+      showInAppBanner(title, body, target);
     }
     if (prefs.sound) playSoftChime();
     if (prefs.vibrate && env.canVibrate) {
@@ -539,6 +539,9 @@
           liveEvents.unshift(ev);
           if (liveEvents.length > 120) liveEvents.length = 120;
           dispatchNotification(ev);
+          if (ev.type?.startsWith('session.interaction.') && app().getCurNode?.() === 'local') {
+            window.BridgeInbox?.refresh();
+          }
           const modal = document.getElementById('eventsModal');
           if (modal && modal.classList.contains('on') && activeSubTab === 'stream') {
             prependLiveEventCard(ev);
@@ -1039,6 +1042,8 @@
     },
     open: window.openEventsModal,
     close: window.closeEventsModal,
+    notifyRemote: (nodeId, item) => dispatchNotification({ id: item.id, type: item.type, data: item }, { nodeId }),
+    accepts: (type) => isEventEnabledByPrefs(type, loadPrefs()),
     triggerTestNotification,
     _detectNotificationEnvForTest: detectNotificationEnv,
   };

@@ -1,0 +1,64 @@
+.ix-prompt, .ix-row {
+  display:flex;
+  align-items:center;
+  width:100%;
+  gap:var(--space-2);
+  text-align:left;
+  padding:10px 12px;
+  min-height:44px;
+  color:var(--ink);
+  border:0;
+  background:transparent;
+  border-radius:var(--radius-sm);
+  font:inherit;
+  font-size:var(--text-base);
+  cursor:pointer;
+}
+.ix-prompt {color:var(--warn); background:var(--warn-bg); margin:4px 0; flex-shrink:0}
+.ix-prompt[hidden] {display:none}
+.ix-prompt span, .ix-row span {flex:1; min-width:0}
+.ix-row:hover, .ix-prompt:hover {background:var(--bg-hover)}
+.ix-row > svg, .ix-prompt > svg {flex-shrink:0}
+.ix-row > svg:first-child {color:var(--accent)}
+#inboxModal .mp-seg {margin:14px 18px 0; flex-shrink:0}
+#inboxModal .mp-seg-btn {flex:1; min-height:36px; font-size:var(--text-md)}
+#inboxModal .ab-dialog-body {
+  padding:var(--space-3) 18px var(--space-5);
+  overscroll-behavior:contain;
+  overflow-wrap:anywhere;
+}
+#inboxModal p, #inboxModal small {
+  display:block;
+  margin:4px 0;
+  font-size:var(--text-md);
+  line-height:1.55;
+  color:var(--ink-secondary);
+}
+#inboxModal strong {font-size:var(--text-base); font-weight:600; line-height:1.5; display:block}
+#inboxModal [role="alert"] {color:var(--warn)}
+.ix-policy, .ix-review {
+  padding:var(--space-4) 0 0;
+}
+.ix-policy:not(:first-child), .ix-review:not(:first-child) {
+  margin-top:var(--space-4);
+  border-top:1px solid var(--line);
+}
+.ix-policy button {margin-top:var(--space-2)}
+.ix-buttons {display:flex; flex-wrap:wrap; justify-content:flex-end; gap:6px; margin-top:14px}
+.ix-buttons .ab-btn:first-child {margin-right:auto; padding:0 10px}
+.ix-review pre {
+  white-space:pre-wrap;
+  unicode-bidi:plaintext;
+  word-break:break-word;
+  font:var(--text-md)/1.6 var(--font-mono);
+  margin:0 0 10px;
+  padding:10px;
+  background:var(--bg-surface-2);
+  border-radius:var(--radius-sm);
+}
+@media (max-width:820px) {
+  #inboxModal {align-items:flex-end; padding:0}
+  #inboxModal .ab-dialog {width:100%; border-radius:var(--radius-lg) var(--radius-lg) 0 0; max-height:88dvh}
+  #inboxModal .ab-dialog-body {padding-bottom:calc(var(--space-5) + env(safe-area-inset-bottom, 0px))}
+  #inboxModal .icon-btn, #inboxModal .ab-btn {min-height:44px; min-width:44px}
+}

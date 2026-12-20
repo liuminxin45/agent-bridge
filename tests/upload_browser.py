@@ -25,15 +25,16 @@ async def verify(browser, width, theme):
                                         color_scheme=theme, service_workers="block")
     page = await context.new_page()
     page.set_default_timeout(6500)
-    session = {"id": "test", "title": "附件上传", "live": "idle"}
+    session = {"id": "test", "title": "附件上传", "live": "idle", "ws": "D:/Workspace"}
     transcript = {"ok": True, **session, "messages": [{"idx": 0, "role": "model", "text": "请上传图片。"}]}
     results, posts, sends, errors = {}, [], [], []
-    retry_ids = []
+    retry_ids, imports = [], []
     first_started = asyncio.Event()
     page.on("pageerror", lambda exc: errors.append(str(exc)))
 
     def console(msg):
-        if msg.type == "error" and "/api/upload-chunk" not in msg.location.get("url", ""):
+        if msg.type == "error" and not any(path in msg.location.get("url", "") for path in (
+                "/api/upload-chunk", "/api/fs/import-attachment")):
             errors.append(msg.text)
 
     page.on("console", console)
@@ -46,6 +47,9 @@ async def verify(browser, width, theme):
         assert 0 < size <= 512 * 1024 and offset + size <= total
         assert current["received"] == offset, (current, offset)
         posts.append((total, offset))
+        if total in (7600, 8100, 8600) and offset == 0:
+            current["received"] = 2024
+            return await route.fulfill(status=400, json={"ok": False, "error": "连接中断"})
         if total == 5000:
             return await route.fulfill(status=413, json={"ok": False, "error": "文件过大"})
         if total == 6100:
@@ -81,6 +85,8 @@ async def verify(browser, width, theme):
             return await route.fulfill(path=ROOT / path.lstrip("/"))
         if path == "/":
             return await route.fulfill(path=ROOT / "index.html")
+        if path == "/api/nodes":
+            return await route.fulfill(json={"ok": True, "nodes": [{"id": "local", "name": "Home", "online": True}]})
         if path.endswith("/health"):
             installed = path == "/api/codex/health"
             return await route.fulfill(json={"installed": installed, "ok": installed})
@@ -96,6 +102,13 @@ async def verify(browser, width, theme):
             except Exception as exc:
                 errors.append(repr(exc))
                 return await route.fulfill(status=400, json={"ok": False, "error": "Invalid chunk"})
+        if path == "/api/fs/import-attachment":
+            imports.append(route.request.post_data_json)
+            if not imports[-1]["copy"]:
+                return await route.fulfill(status=409, json={"ok": False, "conflict": True, "error": "存在同名文件"})
+            return await route.fulfill(json={"ok": True, "path": "BridgeImports/copy.png"})
+        if path == "/api/fs/files":
+            return await route.fulfill(json={"ok": True, "files": ["docs/one.md"]})
         if path.startswith("/api/attachments/"):
             return await route.fulfill(body=PNG, content_type="image/png")
         if path == "/api/codex/send":
@@ -118,12 +131,29 @@ async def verify(browser, width, theme):
         await capture("kit")
         await tray.scroll_into_view_if_needed()
         await capture("kit-queue")
-        await page.goto("http://bridge.test/#codex/test")
+        await page.goto(("http" if mobile else "https") + "://bridge.test/#codex/test")
         await page.evaluate("document.documentElement.dataset.theme = " + repr(theme))
         await expect(page.locator("#msgList")).to_contain_text("请上传图片")
         picker = page.locator("#fileInpImg")
         preview = page.locator("#attPreview")
         send = page.locator("#sendBtn")
+        if not mobile:
+            drag = await page.evaluate_handle("""() => {
+                const data = new DataTransfer();
+                data.items.add(new File(["example"], "sample.txt", {type: "text/plain"}));
+                return data;
+            }""")
+            await page.locator("#msgList").dispatch_event("dragenter", {"dataTransfer": drag})
+            zones = page.locator("#dropOverlay [data-file-action]")
+            await expect(zones).to_have_text(["附到消息", "放入工作区", "引用已有文件"])
+            await zones.nth(1).dispatch_event("dragover", {"dataTransfer": drag})
+            await capture("drop")
+            await zones.nth(1).dispatch_event("drop", {"dataTransfer": drag})
+            await expect(page.locator("#uploadDialog")).to_contain_text("sample.txt")
+            await page.keyboard.press("Escape")
+            await expect(page.locator("#uploadDialog")).to_be_hidden()
+            assert not imports and not posts
+            await drag.dispose()
         await picker.set_input_files([image(name, size) for size, name in names.items()])
         await expect(preview.locator(".att-item")).to_have_count(2)
         await asyncio.wait_for(first_started.wait(), timeout=6)
@@ -167,6 +197,78 @@ async def verify(browser, width, theme):
         async with page.expect_response("**/api/codex/send"):
             await send.click()
         assert sends == [[f"att_{size:016x}" for size in names]], sends
+        await page.reload()
+        await expect(page.locator("#msgList")).to_contain_text("请上传图片")
+        # Metadata is isolated per device, agent and session. No original bytes by default.
+        names.update({7600: "恢复.png", 7750: "后选.png", 8100: "回执.png", 8600: "缓存.png", 9100: "导入.png"})
+        await picker.set_input_files([image(names[k], k) for k in (7600, 7750)])
+        await expect(preview.locator(".is-error")).to_have_count(1)
+        await expect(preview.locator(".att-item:not([data-upload-uid])")).to_have_count(1)
+        records = await page.evaluate("BridgeUploads.records()")
+        assert len(records) == 1 and len(records[0]['preparedInfo']['hash']) == 64
+        assert "blob" not in records[0]['preparedInfo']
+        await page.reload()
+        await expect(preview).to_contain_text("重选原文件")
+        await capture("reselect")
+
+        async def reselect(file):
+            async with page.expect_file_chooser() as selection:
+                await preview.locator(".is-error .att-retry").click()
+            await (await selection.value).set_files(file)
+
+        wrong = image(names[7600], 7600)
+        wrong["buffer"] = wrong["buffer"][:-1] + b"x"
+        await reselect(wrong)
+        await expect(preview).to_contain_text("文件不同")
+        await reselect(image(names[7600], 7600))
+        await expect(preview.locator(".att-item:not([data-upload-uid])")).to_have_count(2)
+        assert [p for p in posts if p[0] == 7600] == [(7600, 0), (7600, 2024)]
+        await expect(preview.locator(".att-name")).to_have_text([names[7600], names[7750]])
+
+        # Simulate the original host committing after the browser disconnects.
+        await picker.set_input_files(image(names[8100], 8100))
+        await expect(preview.locator(".is-error")).to_have_count(1)
+        record, = await page.evaluate("BridgeUploads.records()")
+        results[record["serverUid"]].update(received=8100, stage="done",
+            files=[dict(id="att_0000000000008100", size=8100, name=names[8100], url="/api/attachments/demo")])
+        await page.reload()
+        await expect(preview.locator(".att-item:not([data-upload-uid])")).to_have_count(3)
+        assert [p for p in posts if p[0] == 8100] == [(8100, 0)]
+
+        await page.wait_for_timeout(420)
+        await page.locator("#attBtn").click()
+        await capture("actions")
+        await page.locator("#uploadOptions").click()
+        await page.locator("#uploadDialog .upd-switch-row").click()
+        assert await page.evaluate("BridgeUploads.remember()")
+        await page.locator("#uploadDialog .icon-btn").click()
+        await picker.set_input_files(image(names[8600], 8600))
+        await expect(preview.locator(".is-error")).to_have_count(1)
+        await page.reload()
+        await expect(preview.locator(".att-item:not([data-upload-uid])")).to_have_count(4)
+        assert [p for p in posts if p[0] == 8600] == [(8600, 0), (8600, 2024)]
+        await page.wait_for_timeout(420)
+        await page.locator("#attBtn").click()
+        async with page.expect_file_chooser() as selection:
+            await page.locator("#workspaceImport").click()
+        await (await selection.value).set_files(image(names[9100], 9100))
+        await expect(page.locator("#uploadDialog")).to_contain_text("BridgeImports")
+        await capture("import")
+        assert not imports
+        await page.locator("#uploadConfirm").click()
+        await expect(preview).to_contain_text("同名文件")
+        await preview.locator(".is-error .att-retry").click()
+        await page.locator("#uploadConfirm").click()
+        await expect(preview.locator("[data-upload-uid]")).to_have_count(0)
+        assert len(imports) == 2 and imports[-1]["copy"] and imports[-1]["ws"] == "D:/Workspace"
+        assert imports[0]["attachmentId"] == imports[1]["attachmentId"]
+        assert [p for p in posts if p[0] == 9100] == [(9100, 0)]
+        await page.locator("#attBtn").click()
+        await page.locator("#workspaceRef").click()
+        await page.locator("#wsFilesList button").click()
+        await expect(preview).to_contain_text("@one.md")
+        assert await page.locator("#inp").input_value() == ""
+        assert not await page.evaluate("BridgeUploads.records().length")
         assert not errors, errors
         print(width, theme, delay, "s upload, resume, lost response and failed attachment guard passed", posts)
     except Exception:

@@ -211,6 +211,48 @@ class UploadError(ValueError):
         self.reply = {**(progress or {}), "ok": False, "error": message}
 
 
+def import_to_workspace(workspace, request):
+    """Copy one verified attachment after explicit confirmation. Never overwrite."""
+    from workspace_fs import _is_sensitive_path
+    import shutil
+
+    if not workspace or request.get("confirmed") is not True or not os.path.isabs(workspace):
+        raise UploadError(403, "未确认会话的工作区")
+    root = Path(workspace).resolve(strict=True)
+    if (not root.is_dir() or root == root.parent or not os.path.isabs(request.get("ws") or "")
+            or root != Path(request["ws"]).resolve()):
+        raise UploadError(403, "会话工作区已变化，请重新选择")
+    meta, src = get_attachment(request.get("attachmentId"))
+    if not meta:
+        raise UploadError(404, "附件已失效，请重新上传")
+    name = meta["name"]
+    reserved = os.path.isreserved(name) if hasattr(os.path, 'isreserved') else Path(name).is_reserved()
+    if (name != request.get("name") or name != _sanitize_name(name) or name.startswith(".")
+            or reserved or _is_sensitive_path(str(root / name))):
+        raise UploadError(400, "请检查文件名或敏感内容")
+    if request.get("copy") is True:
+        name = f"{Path(name).stem} ({meta['id'][-8:]}){Path(name).suffix}"
+
+    # Keep imports out of executable search/config paths and disallow redirected folders.
+    folder = root / "BridgeImports"
+    folder.mkdir(exist_ok=True)
+    if folder.is_symlink() or folder.resolve(strict=True) != folder:
+        raise UploadError(403, "导入目录不能是链接")
+    target = folder / name
+    try:
+        with open(src, "rb") as inp, target.open("xb") as out:
+            try:
+                shutil.copyfileobj(inp, out)
+                out.flush()
+            except OSError:
+                out.close()
+                target.unlink(missing_ok=True)
+                raise
+    except FileExistsError:
+        raise UploadError(409, "工作区已存在同名文件")
+    return target.relative_to(root).as_posix()
+
+
 def upload_uid(query):
     values = query.get("uid", [])
     if len(values) != 1 or not re.fullmatch(r"[0-9a-f]{32}", values[0]):

@@ -231,6 +231,38 @@ class ResumableUploadTests(unittest.TestCase):
         self.assertEqual((self.root / meta["rel_path"]).read_bytes(), b"legacy")
         self.assertEqual(self.request("/attachments/progress?uid=legacy")["stage"], "done")
 
+    def test_workspace_import_requires_bound_session_and_never_overwrites(self):
+        ws = self.root / "workspace"
+        ws.mkdir()
+        sid = "draft-codex-1234"
+        payload = b"unchanged bytes"
+        result = self.request(self.chunk_path(len(payload), 0), payload)
+        meta = result["files"][0]
+        drafts = {sid: {"id": sid, "agent": "codex", "cwd": str(ws), "created_ms": int(time.time() * 1000)}}
+        (self.root / "data" / "bridge_drafts.json").write_text(json.dumps(drafts), encoding="utf-8")
+        body = dict(agent="codex", id=sid, ws=str(ws), name=meta["name"], attachmentId=meta["id"])
+
+        def submit(status, **changed):
+            return self.request("/fs/import-attachment", json.dumps({**body, **changed}).encode(),
+                                status, "application/json")
+
+        submit(403)
+        body["confirmed"] = True
+        submit(403, ws=str(self.root))
+        submit(400, name="../elsewhere.png")
+        submit(404, attachmentId="missing")
+        self.assertFalse((ws / "BridgeImports").exists())
+        rel = submit(200)["path"]
+        self.assertEqual(rel, "BridgeImports/" + meta["name"])
+        self.assertEqual((ws / rel).read_bytes(), payload)
+        (ws / rel).write_bytes(b"earlier work")
+        self.assertTrue(submit(409)["conflict"])
+        copy = submit(200, copy=True)["path"]
+        self.assertNotEqual(copy, rel)
+        self.assertEqual((ws / copy).read_bytes(), payload)
+        self.assertEqual((ws / rel).read_bytes(), b"earlier work")
+        self.assertTrue(submit(409, copy=True)["conflict"])
+
 
 if __name__ == "__main__":
     unittest.main()

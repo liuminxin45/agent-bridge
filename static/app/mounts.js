@@ -370,6 +370,14 @@
       `</button>`;
   }
 
+  function recentKeys() {
+    try {
+      const keys = JSON.parse(localStorage.getItem('ab_recent_apps') || '[]');
+      if (Array.isArray(keys)) return keys.filter(k => typeof k === 'string').slice(0, 4);
+    } catch (_) {}
+    return [];
+  }
+
   function renderGrid() {
     const host = document.getElementById('webMountsGrid');
     if (!host) return;
@@ -423,7 +431,10 @@
 
     // Group cards by mount.group (ungrouped first or grouped nicely)
     const groups = new Map();
+    const recent = q ? [] : recentKeys().map(k => cards.find(it => tabKey(it.node.id, it.mount.id) === k)).filter(Boolean);
+    if (recent.length && cards.length > 1) groups.set('最近使用', recent);
     cards.forEach((item) => {
+      if (groups.has('最近使用') && recent.includes(item)) return;
       const g = (item.mount.group || '').trim() || '全部应用';
       if (!groups.has(g)) groups.set(g, []);
       groups.get(g).push(item);
@@ -933,6 +944,10 @@
     closeMenus();
     activeTabKey = key;
     tab.lastUsed = Date.now();
+    try {
+      const recent = [key, ...recentKeys().filter(k => k !== key)].slice(0, 4);
+      localStorage.setItem('ab_recent_apps', JSON.stringify(recent));
+    } catch (_) {}
     viewMode = 'viewer';
 
     openTabs.forEach((t, k) => {

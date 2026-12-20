@@ -30,6 +30,7 @@ SUPPORTED_EVENT_TYPES = [
     {"type": "session.turn.failed", "desc": "回合执行失败"},
     {"type": "session.turn.interrupted", "desc": "回合因异常中断并已保留半截内容"},
     {"type": "session.interaction.question", "desc": "Agent 发起交互提问卡等待输入"},
+    {"type": "session.interaction.permission", "desc": "Codex 请求人工授权"},
     {"type": "session.interaction.plan_ready", "desc": "Agent 提交 Plan 计划等待审批"},
     {"type": "session.interaction.resolved", "desc": "交互提问或 Plan 已被响应"},
     {"type": "node.quality.changed", "desc": "远端节点网络可达性状态变化"},
