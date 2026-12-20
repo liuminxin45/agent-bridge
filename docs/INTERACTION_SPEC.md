@@ -203,4 +203,6 @@ AI 完成回复、页面刷新、重开软件重进会话或守护进程重启�
    - 跨域直连模式下隐藏无效的前进/后退菜单项、修复跨域 SPA `#hash` 重载。直连等待 4.5 秒后先撤下幕布，10 秒仍未完成加载才显示 `.web-direct-hint` 并发起连通性检测。慢加载不会自动切换或重载。「临时用反代」只对当前标签生效，关闭后重新打开仍按原设置连接。通过右上角 `…` 菜单手动切换才持久保存，临时反代设为默认时保留当前页面。用安装了 Playwright 和 Edge 的环境执行 `python tests/mount_retry_browser.py` 可验证以上行为。
    - `probe_mount_url` 自动识别 `X-Frame-Options` / `CSP frame-ancestors` 及 Windows 本机端口监听进程的 Defender 防火墙入站 `Block` 规则（返回 `firewallBlocked`、`firewallExe`、`firewallFixCmd`），在连通测试弹窗与直连超时浮层中提供「复制放行命令」并保留反代回退路径；兼容反代通道对 `> 1MB` 上传请求体采用 `_LimitedBodyReader` 64KB 流式直发上游。
 
+3. **TailRemote 独立打开**。TailRemote 的私网 HTTPS 服务会拒绝 iframe。使用已识别的主机地址，或通过应用名和标识识别使用标准私网入口的 TailRemote 卡片。点击卡片、菜单直连和命令面板均直接在新标签打开原地址，保留工作台页面。已有的反代配置不触发内嵌或临时反代。旧链接、刷新、前进和后退只定位应用卡片，等待用户主动连接。运行 `python tests/tailremote_mount_browser.py` 验证手机与桌面端行为。
+
 网页应用启动与刷新时，后台 Agent 可用性检查只调整对话页的默认选项，不得改写当前网页地址、隐藏网页或切回对话列表。

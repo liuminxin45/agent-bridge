@@ -76,6 +76,10 @@
     return (mount && mount.openMode === 'proxy') ? 'proxy' : 'direct';
   }
 
+  function needsOwnTab(mount) {
+    return !!window.BridgeRemote?.isDesktopMount(mount);
+  }
+
   function resolveDirectTargetUrl(nodeId, mount, locObj) {
     const raw = (mount && mount.url) || '';
     if (!raw) return '';
@@ -219,6 +223,7 @@
   }
 
   function directNodeUrl(nodeId, mount, livePath) {
+    if (needsOwnTab(mount)) return mount.url;
     if (getMountOpenMode(mount) === 'direct') {
       return resolveDirectTargetUrl(nodeId, mount) || ((mount && mount.url) || '');
     }
@@ -446,7 +451,6 @@
       const cardsHtml = items.map(({ node, mount }) => {
         const key = tabKey(node.id, mount.id);
         const isLive = openTabs.has(key);
-        const fav = mountFaviconUrl(node.id, mount);
         const letter = esc((mount.name || mount.id || '?').trim().charAt(0).toUpperCase());
         const [c1, c2] = monoColors(mount.id + mount.name);
         const nodeChip = multiNode
@@ -468,8 +472,20 @@
           onclick: `BridgeMounts.toggleCardMenu(event,'${esc(node.id)}','${esc(mount.id)}')`,
         });
 
+        // A native link preserves the user's tap on mobile. Neither history
+        // restoration nor the app grid itself may start a remote session.
+        if (needsOwnTab(mount)) {
+          const title = esc(mount.name || mount.id);
+          return `<div class="web-card web-standalone" oncontextmenu="BridgeMounts.openCardMenuAt(event,'${esc(node.id)}','${esc(mount.id)}')">` +
+            `<a class="web-standalone-link" href="${esc(mount.url)}" target="_blank" rel="noopener noreferrer" data-app-key="${esc(key)}" aria-label="${title}，在新标签页打开">` +
+            `<span class="web-card-ico">${ui().icon('external', { size: 20 })}</span>` +
+            `<span class="web-card-body"><span class="web-card-title"><span class="web-card-name">${title}</span></span>` +
+            `<span class="web-card-sub">${nodeChip}<span class="web-card-url">新标签打开 · ${esc(hostSummary(mount.url))}</span></span></span></a>` +
+            `<div class="web-card-acts">${moreBtn}</div></div>`;
+        }
+        const fav = mountFaviconUrl(node.id, mount);
         return (
-          `<div class="web-card${isLive ? ' is-open' : ''}" role="button" tabindex="0" onclick="BridgeMounts.openTab('${esc(node.id)}','${esc(mount.id)}')" oncontextmenu="BridgeMounts.openCardMenuAt(event,'${esc(node.id)}','${esc(mount.id)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();BridgeMounts.openTab('${esc(node.id)}','${esc(mount.id)}');}">` +
+          `<div class="web-card${isLive ? ' is-open' : ''}" role="button" tabindex="0" onclick="BridgeMounts.openTab('${esc(node.id)}','${esc(mount.id)}')" oncontextmenu="BridgeMounts.openCardMenuAt(event,'${esc(node.id)}','${esc(mount.id)}')" onkeydown="if(event.target===this&&(event.key==='Enter'||event.key===' ')){event.preventDefault();BridgeMounts.openTab('${esc(node.id)}','${esc(mount.id)}');}">` +
           `<div class="web-card-ico">` +
           `<img src="${esc(fav)}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">` +
           `<span class="web-card-mono" style="display:none;background:linear-gradient(135deg,${c1},${c2})">${letter}</span>` +
@@ -938,16 +954,20 @@
     renderDirectHint();
   }
 
+  function rememberApp(key) {
+    try {
+      const recent = [key, ...recentKeys().filter(k => k !== key)].slice(0, 4);
+      localStorage.setItem('ab_recent_apps', JSON.stringify(recent));
+    } catch (_) {}
+  }
+
   function activateTabInternal(key, pushHistory = true) {
     const tab = openTabs.get(key);
     if (!tab) return;
     closeMenus();
     activeTabKey = key;
     tab.lastUsed = Date.now();
-    try {
-      const recent = [key, ...recentKeys().filter(k => k !== key)].slice(0, 4);
-      localStorage.setItem('ab_recent_apps', JSON.stringify(recent));
-    } catch (_) {}
+    rememberApp(key);
     viewMode = 'viewer';
 
     openTabs.forEach((t, k) => {
@@ -1018,6 +1038,19 @@
       return;
     }
     const key = tabKey(nid, m.id);
+    if (needsOwnTab(m)) {
+      if (pushHistory) return openCardExternal(nid, m.id);
+      // Old #web/... bookmarks and browser back/forward are not user clicks.
+      filterNode = 'all';
+      searchQ = '';
+      syncSearchUI();
+      showHome(false);
+      app().syncWebHash?.('', '', false);
+      const link = Array.from(document.querySelectorAll('.web-standalone-link')).find(el => el.dataset.appKey === key);
+      link?.focus();
+      toast('请点击 ' + (m.name || m.id) + ' 在新标签页打开');
+      return;
+    }
     let tab = openTabs.get(key);
     if (!tab) {
       evictOldestTabIfNeeded();
@@ -1164,10 +1197,28 @@
     }
   }
 
+  function standaloneForm(url, title = '') {
+    return needsOwnTab({
+      url,
+      name: title || document.getElementById('wmName')?.value,
+      id: editingTarget?.mount?.id || document.getElementById('wmId')?.value,
+    });
+  }
+
   function refreshModalModeHint() {
     const hint = document.getElementById('wmModeHint');
     if (!hint) return;
     const rawUrl = ((document.getElementById('wmUrl') && document.getElementById('wmUrl').value) || '').trim();
+    const standalone = standaloneForm(rawUrl);
+    const modes = document.getElementById('wmModeSeg');
+    if (modes) modes.style.display = standalone ? 'none' : '';
+    const opts = document.getElementById('wmProxyOnlyOpts');
+    if (opts) opts.style.display = !standalone && modalOpenMode === 'proxy' ? '' : 'none';
+    if (standalone) {
+      hint.className = 'wm-mode-hint';
+      hint.textContent = 'TailRemote 不允许嵌入，点击应用将在新标签页打开远程桌面。';
+      return;
+    }
     let warn = false;
     let txt = '';
     if (modalOpenMode === 'direct') {
@@ -1196,8 +1247,6 @@
         btn.classList.toggle('active', btn.dataset.mode === modalOpenMode);
       });
     }
-    const proxyOpts = document.getElementById('wmProxyOnlyOpts');
-    if (proxyOpts) proxyOpts.style.display = (modalOpenMode === 'proxy') ? '' : 'none';
     const advBox = document.getElementById('wmAdvBox');
     if (advBox && modalOpenMode === 'proxy' && editingTarget && editingTarget.mount && (editingTarget.mount.useSystemProxy === false || editingTarget.mount.proxyExternal === false || editingTarget.mount.insecureTls === false)) {
       advBox.open = true;
@@ -1215,6 +1264,7 @@
     const key = tabKey(nid, saved.id);
     const tab = openTabs.get(key);
     if (!tab) return;
+    if (needsOwnTab(saved)) return closeTab(key);
     clearTabSlowTimer(tab);
     const plan = resolveEmbedPlan(nid, temporaryProxy ? { ...saved, openMode: 'proxy' } : saved);
     // Saving the same route after a temporary switch must not reload a draft.
@@ -1372,7 +1422,10 @@
         const pxDesc = j.viaProxy && j.viaProxy !== 'direct' ? ` · 代理 ${j.viaProxy}` : ' · 直连';
         const titleDesc = j.title ? ` · 《${j.title}》` : '';
         if (resEl) {
-          if (j.frameBlocked || j.directReachable === false) {
+          if (standaloneForm(url) || standaloneForm(url, j.title)) {
+            resEl.className = 'wm-test-res ok';
+            resEl.textContent = `节点可达 · HTTP ${j.status} · TailRemote 将在新标签页打开`;
+          } else if (j.frameBlocked || j.directReachable === false) {
             resEl.className = 'wm-test-res warn';
             const recHtml = (modalOpenMode === 'direct')
               ? `<button type="button" class="wm-test-act" onclick="BridgeMounts.setModalMode('proxy')">切到兼容反代</button>`
@@ -1426,7 +1479,7 @@
       url,
       name: ((nameInp && nameInp.value) || '').trim(),
       group: ((groupInp && groupInp.value) || '').trim(),
-      openMode: modalOpenMode,
+      openMode: standaloneForm(url) ? 'direct' : modalOpenMode,
       useSystemProxy: sysChk ? sysChk.checked : true,
       proxyExternal: extChk ? extChk.checked : true,
       insecureTls: tlsChk ? tlsChk.checked : true,
@@ -1551,7 +1604,8 @@
   function openCardExternal(nodeId, mountId) {
     const m = findMount(nodeId, mountId);
     if (!m) return;
-    window.open(directNodeUrl(nodeId, m, ''), '_blank', 'noopener');
+    rememberApp(tabKey(nodeId, mountId));
+    window.open(directNodeUrl(nodeId, m, ''), '_blank', 'noopener,noreferrer');
   }
 
   function copyCardDirectUrl(nodeId, mountId) {
@@ -1650,6 +1704,18 @@
 
   function init(opt = {}) {
     initFloatCtrlDrag();
+    for (const id of ['wmName', 'wmId']) document.getElementById(id)?.addEventListener('input', refreshModalModeHint);
+    const grid = document.getElementById('webMountsGrid');
+    grid?.addEventListener('click', ev => {
+      const link = ev.target.closest('a.web-standalone-link');
+      if (link) rememberApp(link.dataset.appKey);
+    });
+    grid?.addEventListener('keydown', ev => {
+      if (ev.key === ' ' && ev.target.matches('a.web-standalone-link')) {
+        ev.preventDefault();
+        if (!ev.repeat) ev.target.click();
+      }
+    });
     window.addEventListener('message', (e) => {
       const d = e.data;
       if (!d || d.type !== 'ab_proxy_nav') return;
@@ -1680,6 +1746,7 @@
     load,
     open,
     openTab,
+    needsOwnTab,
     activateTab: (key) => activateTabInternal(key, true),
     closeTab,
     closeActiveTab,

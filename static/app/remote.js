@@ -249,6 +249,15 @@
     if (!/^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+\.ts\.net(?::[0-9]{1,5})?\/?$/i.test(trimmed)) return '';
     try { return new URL(trimmed).origin; } catch { return ''; }
   }
+  // A port alone doesn't identify a desktop. Also accept named mounts on
+  // older nodes where /api/workbench cannot discover the host.
+  function isDesktopMount(mount) {
+    const origin = privateDesktop(mount?.url);
+    if (!origin) return false;
+    if (origin === privateDesktop(facts.desktop)) return true;
+    return /(?:^|[^a-z0-9])tail[\s_-]*remote(?:$|[^a-z0-9])/i.test(
+      [mount.id, mount.name].join(' '));
+  }
   function bindingKey(c) { return 'desktop:' + JSON.stringify([c.node, name(c)]); }
   function desktopControls(c, url, discovered) {
     const state = stats(c);
@@ -427,7 +436,7 @@
     }, 5000);
     refresh();
   }
-  window.BridgeRemote = { init, refresh, changed, open, toggle, sample, ack, synced, nodes, isOffline, saving,
+  window.BridgeRemote = { init, refresh, changed, open, toggle, sample, ack, synced, nodes, isOffline, saving, isDesktopMount,
     uploaded(node, bytes, ms) {
       if (ms > 0 && bytes > 0) lastUpload = { node, rate: Math.max(1,Math.round(bytes * 1000 / 1024 / ms)) };
     },

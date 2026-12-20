@@ -1394,6 +1394,22 @@ html[data-theme="dark"] .agent-tab.active .tab-logo { color: #ffffff; }
 }
 
 /* ================= Web Mounts & Embedded Viewer ================= */
+.web-card.web-standalone { padding: 0 14px 0 0; gap: 0; }
+.web-standalone-link {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: inherit;
+  text-decoration: none;
+  color: var(--ink);
+}
+.web-standalone-link:hover { text-decoration: none; }
+.web-standalone-link .web-card-ico { color: var(--accent); }
+.web-standalone-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
 .web-pane {
   position: relative;
   flex: 1;

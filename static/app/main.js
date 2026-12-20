@@ -9018,7 +9018,11 @@
             icon: ICON_GRID,
             label: m.name || m.id,
             sub: `${wm.nodeName} · ${m.url}`,
-            fn: () => { closeModal('cmdPalette'); openWebMounts(wm.nodeId, m.id); },
+            fn: () => {
+              closeModal('cmdPalette');
+              if (BridgeMounts.needsOwnTab(m)) BridgeMounts.openCardExternal(wm.nodeId, m.id);
+              else openWebMounts(wm.nodeId, m.id);
+            },
           });
         }
       });
