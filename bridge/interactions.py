@@ -204,6 +204,32 @@ def normalize_agy_ask_question(args, msg_ts=0):
     return out
 
 
+def agy_review_details(params, cwd=""):
+    """ACP option ids are opaque. Only an unambiguous, single-use kind can be selected."""
+    tool = params.get("toolCall")
+    tool = tool if isinstance(tool, dict) else {}
+    opts = params.get("options")
+    opts = [o for o in opts if isinstance(o, dict)] if isinstance(opts, list) else []
+    ids = [o.get("optionId") for o in opts]
+    result = {}
+    for kind, action in [("allow_once", "allow_once"), ("reject_once", "reject")]:
+        candidates = [o.get("optionId") for o in opts if o.get("kind") == kind]
+        if len(candidates) == 1:
+            oid = candidates[0]
+            if isinstance(oid, str) and oid.strip() and ids.count(oid) == 1:
+                result[action] = oid
+    details = {"operation": "tool", "cwd": str(cwd or ""),
+               "reason": str(tool.get("title") or tool.get("name") or "Antigravity 请求执行工具"),
+               "command": copy.deepcopy(tool.get("rawInput")),
+               "changes": {k: copy.deepcopy(tool[k]) for k in ("locations", "content") if tool.get(k)}}
+    details["canApprove"] = bool(result.get("allow_once") and
+                                 (details["command"] or details["changes"]))
+    if not details["canApprove"]:
+        result.pop("allow_once", None)
+        details["reason"] += "。缺少可核实的操作内容或单次权限，请在原生端确认"
+    return details, result
+
+
 def normalize_agy_permission_options(params):
     """Normalize ACP `session/request_permission` request into a single interactive question."""
     tool_call = (params or {}).get("toolCall") or {}
@@ -519,7 +545,7 @@ class PendingInteractionManager:
                 if rec.get("kind") == "permission" and not include_review:
                     # Transcript caches and reconnect snapshots need a hint, never raw command arguments.
                     out.append({k: rec.get(k) for k in (
-                        "interactionId", "sessionId", "agent", "kind", "status", "createdMs", "expiresMs")})
+                        "interactionId", "sessionId", "agent", "turnId", "kind", "status", "createdMs", "expiresMs")})
                 else:
                     out.append(copy.deepcopy(rec))
             out.sort(key=lambda r: int(r.get("createdMs") or 0))

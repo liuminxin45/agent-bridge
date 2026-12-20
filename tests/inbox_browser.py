@@ -15,7 +15,7 @@ def verify(browser, width, theme):
     page.set_default_timeout(6500)
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
-    session = {"id": "example", "title": "游戏工坊 · 检查项目", "live": "running", "liveSource":"bridge"}
+    session = {"id": "example", "title": "游戏工坊 · 检查项目", "live": "running", "liveSource":"bridge", "execution":{"owner":"bridge","running":True,"canSteer":True,"canStop":True,"canSend":True,"revision":"r"}}
     pending = [{"kind": "permission", "agent": "codex", "sessionId": "example", "turnId": "t",
                 "status": "pending", "version": "v", "interactionId": "abc",
                 "expiresMs": int(time.time()*1000)+600000,
@@ -117,14 +117,16 @@ def verify(browser, width, theme):
             expect(page.locator('[data-inbox="go"]')).to_have_count(1)
             page.locator('[data-filter="waiting"]').click()
             expect(page.locator('[data-inbox="go"]')).to_have_count(1)
-            page.locator("#ixScope").select_option("nodes")
+            page.locator("#nodeSel").click()
+            page.locator('[data-pick-node=""]').click()
             expect(page.locator('[data-inbox="go"]')).to_have_count(2)
             expect(page.locator("#sideList")).to_contain_text("工作室")
             capture("nodes")
             page.locator('[data-filter="ready"]').click()
             expect(page.locator('[data-inbox="go"]')).to_have_count(2)
             page.locator('[data-filter="waiting"]').click()
-            page.locator("#ixScope").select_option("here")
+            page.locator("#nodeSel").click()
+            page.locator('[data-pick-node="local"]').click()
             expect(page.locator('[data-inbox="go"]')).to_have_count(1)
         allow = card.locator("[data-inbox=allow]")
         page.evaluate("window.dispatchEvent(new Event('offline'))")
@@ -142,12 +144,11 @@ def verify(browser, width, theme):
         if width > 820:
             expect(page.locator('[data-inbox="go"]')).to_have_count(0)
             page.locator('[data-filter="all"]').click()
-        page.evaluate("openEventsModal('notify')")
+        page.locator('[data-notice-bell]:visible').first.click()
         modal = page.locator("#eventsModal")
-        modal.locator('[data-evtab="history"]').click()
         expect(modal).to_contain_text("任务已完成")
-        modal.locator("[data-inbox=read]").click()
-        expect(modal.locator("[data-inbox=read]")).to_have_count(0)
+        modal.locator("[data-nc=read]").click()
+        expect(modal.locator("[data-nc=read]")).to_have_count(0)
         capture("history")
         page.evaluate("closeEventsModal()")
         expect(modal).not_to_be_visible()

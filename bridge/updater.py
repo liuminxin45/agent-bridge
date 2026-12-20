@@ -58,6 +58,7 @@ DEFAULT_CONFIG = {
     "checkEnabled": True,
     "autoInstall": True,
     "scheduleTime": "04:00",
+    "scheduleMode": "interval",
     "checkIntervalMin": 60,
     "idleGraceS": 15,
     "includeWorkbuddyIdleCheck": True,
@@ -443,6 +444,8 @@ class UpdateManager:
         audit_fn=None,
     ):
         self.root_dir = os.path.abspath(root_dir)
+        # A graceful restart can leave this process serving the previous build.
+        self.running_version = get_local_version(self.root_dir)
         self.data_dir = os.path.join(self.root_dir, "data")
         self.private_dir = os.path.join(self.data_dir, "private")
         self.config_path = os.path.join(self.data_dir, "updater_config.json")
@@ -494,6 +497,8 @@ class UpdateManager:
             cfg["checkEnabled"] = cfg["autoInstall"] = bool(cfg["autoUpdate"])
         else:
             cfg["autoUpdate"] = bool(cfg.get("checkEnabled") and cfg.get("autoInstall"))
+        if saved.get("scheduleMode") not in ("interval", "daily"):
+            cfg["scheduleMode"] = "daily" if cfg["checkIntervalMin"] >= 1440 else "interval"
         cfg["idleGraceS"] = max(3, min(300, int(cfg["idleGraceS"])))
         cfg["checkIntervalMin"] = max(5, min(10080, int(cfg["checkIntervalMin"])))
         if not re.match(r"^\d{2}:\d{2}$", cfg["scheduleTime"]):
@@ -552,8 +557,9 @@ class UpdateManager:
         interval_min = int(self._config.get("checkIntervalMin") or 1440)
         now_ms = int(time.time() * 1000)
 
-        # Daily mode (>= 24h): align to scheduleTime (default 04:00) with missed-window catch-up
-        if interval_min >= 1440:
+        # Explicit mode lets an interval be longer than 24 hours without becoming daily.
+        if self._config.get("scheduleMode") == "daily":
+            interval_min = 1440
             hh, mm = 4, 0
             m = re.match(r"^(\d{1,2}):(\d{2})$", str(self._config.get("scheduleTime") or "04:00"))
             if m:
@@ -666,6 +672,9 @@ class UpdateManager:
                         atomic_json_save(bi_path, bi)
             except OSError:
                 pass
+        # An equivalent tag of the very same build does not require a restart.
+        if self.running_version == ver_info["version"]:
+            self.running_version = rel_ver
         ver_info["version"] = rel_ver
         ver_info["tag"] = f"v{rel_ver}"
         return rel_ver
@@ -770,10 +779,12 @@ class UpdateManager:
             "hasToken": bool(tok),
             "tokenSource": tok_src,
             "tokenPreview": _mask_token(tok),
+            "timezone": dt.datetime.now().astimezone().strftime("UTC%z"),
         }
         return {
             "ok": True,
             "currentVersion": cur_ver,
+            "runningVersion": self.running_version,
             "versionInfo": ver_info,
             "isGitCheckout": ver_info["is_git_repo"],
             "state": st.get("state", "idle"),
@@ -821,6 +832,12 @@ class UpdateManager:
             if "allowInGitRepo" in patch:
                 cfg["allowInGitRepo"] = bool(patch["allowInGitRepo"])
 
+            if "scheduleMode" in patch:
+                if patch["scheduleMode"] not in ("daily", "interval"):
+                    raise ValueError("请选择每日或按间隔检查")
+                cfg["scheduleMode"] = patch["scheduleMode"]
+            elif patch.get("checkIntervalMin") is not None:
+                cfg["scheduleMode"] = "daily" if int(patch["checkIntervalMin"]) >= 1440 else "interval"
             sched = patch.get("scheduleTime") or patch.get("schedule_time")
             if sched is not None and str(sched).strip():
                 m = re.match(r"^(\d{1,2}):(\d{2})$", str(sched).strip())
@@ -829,9 +846,13 @@ class UpdateManager:
                 cfg["scheduleTime"] = f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
 
             if "checkIntervalMin" in patch and patch["checkIntervalMin"] is not None:
-                cfg["checkIntervalMin"] = max(5, min(10080, int(patch["checkIntervalMin"])))
+                cfg["checkIntervalMin"] = int(patch["checkIntervalMin"])
+                if not 5 <= cfg["checkIntervalMin"] <= 10080:
+                    raise ValueError("检查间隔应为 5 至 10080 分钟")
             if "idleGraceS" in patch and patch["idleGraceS"] is not None:
-                cfg["idleGraceS"] = max(3, min(300, int(patch["idleGraceS"])))
+                cfg["idleGraceS"] = int(patch["idleGraceS"])
+                if not 3 <= cfg["idleGraceS"] <= 300:
+                    raise ValueError("空闲缓冲应为 3 至 300 秒")
 
             if patch.get("clearToken") or patch.get("clear_token"):
                 try:

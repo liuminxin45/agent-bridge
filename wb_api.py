@@ -234,6 +234,7 @@ def transcript(tid, limit=100, full=False, *, history_only=False):
     state = _wb_stale_running(info.get('state', ''), upd)
     return {'ok': True, 'title': info.get('title', ''), 'ws': ws_cwd,
             'project': proj_name, 'live': state, 'model': model,
+            '_execution': execution(tid, result),
             'lastMsgTs': upd,
             'lastProgressTs': upd,
             'progressSig': f"wb:{state}:{upd}",
@@ -394,50 +395,58 @@ def mark_read(tid):
     return {'ok': True}
 
 
-def stop(tid):
+def execution(tid, result=None):
+    """Bind cancellation to exactly one active request from this conversation."""
+    try:
+        if result is None:
+            if status().get('state') != 'ready':
+                return None, ''
+            result = client().call('conversationGet', [tid], timeout=8)
+        info = result.get('info') or {}
+        if info.get('id', tid) != tid:
+            return None, ''
+        rows = (result.get('history') or {}).get('requests', []) or []
+        state = STATES.get(info.get('state'), info.get('state'))
+        active = [r.get('id') for r in rows if STATES.get(r.get('state'), r.get('state')) == 'inProgress']
+        if state == 'inProgress' or active:
+            if _wb_stale_running('inProgress', int(info.get('updatedAt') or 0)) == 'unknown':
+                return None, ''
+            return True, (active[0] or '') if len(active) == 1 else ''
+        terminal = ('idle', 'completed', 'failed', 'interrupted')
+        if state in terminal or (rows and STATES.get(rows[-1].get('state'), rows[-1].get('state')) in terminal):
+            return False, ''
+    except Exception:
+        pass
+    return None, ''
+
+
+def stop(tid, expected=None):
     require_ready()
-    # 找活动回合 id 后 cancel（严格核对，避免取消错回合）
-    result = client().call('conversationGet', [tid], timeout=20)
-    rows = (result.get('history') or {}).get('requests', []) or []
-    active = next((r.get('id') for r in rows if STATES.get(r.get('state')) == 'inProgress'), None)
-    if not active:
-        return {'ok': False, 'error': '当前没有进行中的回合'}
+    running, active = execution(tid)
+    if not running or not active:
+        return {'ok': False, 'error': '无法确认要停止的回合，请刷新后再试'}
+    if expected is not None and active != expected:
+        return {'ok': False, 'error': '当前回合已变化，未停止'}
     client().call('conversationCancel', [tid, active], timeout=20)
     return {'ok': True}
 
 
 def is_running(tid):
-    """True running, False confirmed terminal, None unavailable or stale."""
-    try:
-        st = status()
-        if st.get('state') != 'ready':
-            return None
-        res = client().call('conversationGet', [tid], timeout=8) or {}
-        info = res.get('info') or {}
-        upd = int(info.get('updatedAt') or 0)
-        rows = (res.get('history') or {}).get('requests', []) or []
-        state = STATES.get(info.get('state'), info.get('state'))
-        if state == 'inProgress' or any(STATES.get(r.get('state'), r.get('state')) == 'inProgress' for r in rows):
-            return None if _wb_stale_running('inProgress', upd) == 'unknown' else True
-        if state in ('idle', 'completed', 'failed', 'interrupted'):
-            return False
-        if rows and STATES.get(rows[-1].get('state')) in ('completed', 'failed', 'interrupted'):
-            return False
-        return None
-    except Exception:
-        return None
+    return execution(tid)[0]
 
 
-def require_idle(tid, *, confirm_stop=False, timeout=12):
+def require_idle(tid, *, confirm_stop=False, timeout=12, expected=None):
     busy = is_running(tid)
     if busy is False:
+        if expected is not None:
+            raise ValueError('原回合已结束，未自动发送')
         return
     if busy is None:
         raise ValueError('暂时无法确认 WorkBuddy 状态，未发送')
     if not confirm_stop:
         raise ValueError('WorkBuddy 不支持原生引导，请先确认停止当前回合')
     try:
-        result = stop(tid)
+        result = stop(tid, expected=expected) if expected is not None else stop(tid)
     except Exception as exc:
         raise ValueError('未确认 WorkBuddy 已停止，未发送') from exc
     if not result.get('ok'):

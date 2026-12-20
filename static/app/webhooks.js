@@ -6,60 +6,17 @@
   const IS_EMBEDDED = (function () { try { return window.self !== window.top; } catch (e) { return true; } })();
   function ui() { return window.ABUI || {}; }
   function app() { return window.BridgeApp || {}; }
-  function esc(s) { return app().esc ? app().esc(s) : String(s == null ? '' : s); }
-
-  let evSource = null;
-  let lastSeq = 0;
-  let liveEvents = [];
-  let cachedHooks = [];
-  let activeSubTab = 'notify';
-  const recentNotifications = new Map();
-  const quietTime = value => /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : '';
-  const mergeWindow = value => [0,30,120,300].includes(Number(value)) ? Number(value) : 30;
-  let editingHookId = '';
-  let typeFilter = 'all';
-  let audioCtx = null;
-
-  const DEFAULT_SCOPES = ['turn_done', 'turn_fail', 'interaction'];
-
-  const SCOPE_CATEGORIES = [
-    {
-      key: 'turn_done',
-      label: '回合完成',
-      desc: 'AI 完成生成并输出结果',
-      types: ['session.turn.completed'],
-    },
-    {
-      key: 'turn_fail',
-      label: '异常 / 中断',
-      desc: '回合执行失败或意外中断',
-      types: ['session.turn.failed', 'session.turn.interrupted'],
-    },
-    {
-      key: 'interaction',
-      label: '等待确认',
-      desc: 'Agent 提问、计划审核或执行授权',
-      types: ['session.interaction.question', 'session.interaction.plan_ready', 'session.interaction.permission'],
-    },
-    {
-      key: 'node',
-      label: '节点状态变更',
-      desc: '远端节点在线或降级变化',
-      types: ['node.quality.changed'],
-    },
-  ];
-
   const EVENT_LABELS = {
-    'session.created': '新会话已创建',
+    'review.pending': '结果可验收', 'session.created': '新会话已创建',
     'session.pinned': '会话已置顶',
     'session.unpinned': '会话已取消置顶',
     'session.archived': '会话已归档',
     'session.unarchived': '会话已恢复',
     'session.turn.started': '回合开始执行',
-    'session.turn.completed': '回合执行完成',
-    'session.turn.failed': '回合执行失败',
+    'session.turn.completed': '任务已完成',
+    'session.turn.failed': '任务失败',
     'session.turn.interrupted': '回合意外中断',
-    'session.interaction.question': '等待交互确认',
+    'session.interaction.question': '等待回答问题',
     'session.interaction.permission': '等待执行授权',
     'session.interaction.plan_ready': '计划等待审批',
     'session.interaction.resolved': '交互或计划已处理',
@@ -82,55 +39,6 @@
     ntfy: 'ntfy（开源手机推送）',
   };
 
-  const PRESET_FILTERS = [
-    ['*', '全部标准事件 (*)', '订阅所有生命周期与系统事件'],
-    ['session.turn.*', '回合结束 / 失败 / 中断', '完成、失败与意外中断'],
-    ['session.interaction.*', '提问卡 / Plan 待确认', '需要人工交互或批准时通知'],
-    ['node.quality.changed', '远端节点断连 / 恢复', '多节点可达性变化'],
-  ];
-
-  // ---------- Notification Preferences & WebToApp Environment Detection ----------
-
-  function loadPrefs() {
-    let raw = null;
-    try { raw = JSON.parse(localStorage.getItem(NOTIFY_PREFS_KEY) || 'null'); } catch (e) {}
-    const legacyOn = localStorage.getItem(NOTIFY_KEY) === '1';
-    if (!raw || typeof raw !== 'object') {
-      return {
-        enabled: legacyOn,
-        sound: true,
-        vibrate: true,
-        quietFrom:'', quietTo:'', merge:30,
-        scopes: DEFAULT_SCOPES.slice(),
-      };
-    }
-    const scopes = Array.isArray(raw.scopes)
-      ? raw.scopes.filter((k) => SCOPE_CATEGORIES.some((c) => c.key === k))
-      : DEFAULT_SCOPES.slice();
-    return {
-      enabled: typeof raw.enabled === 'boolean' ? raw.enabled : legacyOn,
-      sound: raw.sound !== false,
-      vibrate: raw.vibrate !== false,
-      quietFrom:quietTime(raw.quietFrom), quietTo:quietTime(raw.quietTo), merge:mergeWindow(raw.merge),
-      scopes,
-    };
-  }
-
-  function savePrefs(prefs) {
-    const clean = {
-      enabled: !!prefs.enabled,
-      sound: prefs.sound !== false,
-      vibrate: prefs.vibrate !== false,
-      quietFrom:quietTime(prefs.quietFrom), quietTo:quietTime(prefs.quietTo), merge:mergeWindow(prefs.merge),
-      scopes: Array.isArray(prefs.scopes) ? prefs.scopes.slice() : DEFAULT_SCOPES.slice(),
-    };
-    try {
-      localStorage.setItem(NOTIFY_KEY, clean.enabled ? '1' : '0');
-      localStorage.setItem(NOTIFY_PREFS_KEY, JSON.stringify(clean));
-    } catch (e) {}
-    return clean;
-  }
-
   function findNativeNotifyBridge() {
     const candidates = ['WebToApp', 'webToApp', 'AndroidBridge', 'Android', 'android', 'NativeBridge', 'AndroidInterface'];
     const methods = ['showNotification', 'notify', 'sendNotification', 'postNotification', 'pushNotification'];
@@ -150,127 +58,13 @@
     return null;
   }
 
-  function detectNotificationEnv() {
-    const isSecure = window.isSecureContext !== false;
-    const ua = navigator.userAgent || '';
-    const isWebView = /\bwv\b|;\s*wv\)|WebToApp/i.test(ua);
-    const hasWebNotif = ('Notification' in window);
-    const perm = hasWebNotif ? Notification.permission : 'unsupported';
-    const nativeBridge = findNativeNotifyBridge();
-    const canVibrate = typeof navigator.vibrate === 'function';
-
-    if (nativeBridge) {
-      return {
-        mode: 'native_bridge',
-        isSecure,
-        isWebView,
-        hasWebNotif,
-        perm,
-        nativeBridge,
-        canVibrate,
-        badge: '原生通知',
-        variant: 'ok',
-        bannerTone: 'is-ok',
-        desc: `已检测到原生应用桥接（${nativeBridge.name}.${nativeBridge.method}），支持直接推送系统通知。`,
-      };
-    }
-    if (isSecure && hasWebNotif && perm === 'granted') {
-      return {
-        mode: 'web_granted',
-        isSecure,
-        isWebView,
-        hasWebNotif,
-        perm,
-        nativeBridge: null,
-        canVibrate,
-        badge: '系统通知已开启',
-        variant: 'ok',
-        bannerTone: 'is-ok',
-        desc: '后台或切屏时推送至系统通知栏，当前页面内使用轻量横幅提醒。',
-      };
-    }
-    if (!isSecure) {
-      return {
-        mode: 'http_inapp',
-        isSecure,
-        isWebView,
-        hasWebNotif,
-        perm,
-        nativeBridge: null,
-        canVibrate,
-        badge: '应用内提醒',
-        variant: 'warn',
-        bannerTone: 'is-warn',
-        desc: '当前通过 HTTP 访问：WebToApp / 浏览器内核会隔离网页 Notification 接口（即使系统已授权）。已改用应用内横幅与提示音；如需锁屏/后台推送，请在「Webhook」页配置 Bark / ntfy / 飞书。',
-      };
-    }
-    if (isWebView) {
-      return {
-        mode: 'webview_inapp',
-        isSecure,
-        isWebView,
-        hasWebNotif,
-        perm,
-        nativeBridge: null,
-        canVibrate,
-        badge: '应用内提醒',
-        variant: 'warn',
-        bannerTone: 'is-warn',
-        desc: '当前处于 Android WebView（WebToApp）容器：内核未向网页开放系统 Notification 接口（独立于系统通知权限）。已启用应用内横幅与提示音；后台系统推送建议在「Webhook」页绑定 Bark / ntfy / 飞书。',
-      };
-    }
-    if (hasWebNotif && perm === 'default') {
-      return {
-        mode: 'web_default',
-        isSecure,
-        isWebView,
-        hasWebNotif,
-        perm,
-        nativeBridge: null,
-        canVibrate,
-        badge: '待授权系统通知',
-        variant: '',
-        bannerTone: '',
-        desc: '可授权浏览器系统通知，在后台切屏时也能收到完成与审批提醒；开启通知开关同时提供应用内横幅。',
-      };
-    }
-    if (hasWebNotif && perm === 'denied') {
-      return {
-        mode: 'web_denied',
-        isSecure,
-        isWebView,
-        hasWebNotif,
-        perm,
-        nativeBridge: null,
-        canVibrate,
-        badge: '浏览器已拦截',
-        variant: 'warn',
-        bannerTone: 'is-warn',
-        desc: '浏览器站点设置阻止了系统通知，请在地址栏权限中改为允许；应用内横幅与提示音仍可正常工作。',
-      };
-    }
-    return {
-      mode: 'unsupported',
-      isSecure,
-      isWebView,
-      hasWebNotif,
-      perm,
-      nativeBridge: null,
-      canVibrate,
-      badge: '应用内提醒',
-      variant: '',
-      bannerTone: '',
-      desc: '当前环境未提供网页 Notification API，已自动启用应用内横幅与提示音提醒。',
-    };
-  }
-
-  function playSoftChime() {
+  async function playSoftChime() {
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return;
+      if (!Ctx) return false;
       if (!audioCtx) audioCtx = new Ctx();
       if (audioCtx.state === 'suspended' && audioCtx.resume) {
-        audioCtx.resume().catch(() => {});
+        await audioCtx.resume();
       }
       const now = audioCtx.currentTime;
       [[660, 0, 0.11], [880, 0.09, 0.16]].forEach(([freq, offset, dur]) => {
@@ -286,794 +80,851 @@
         osc.start(now + offset);
         osc.stop(now + offset + dur + 0.02);
       });
-    } catch (e) {}
+      return true;
+    } catch (e) {return false;}
   }
 
-  function showInAppBanner(title, body, opt) {
-    const o = opt || {};
-    let stack = document.getElementById('abNotifStack');
-    if (!stack) {
-      stack = document.createElement('div');
-      stack.id = 'abNotifStack';
-      stack.className = 'ab-notif-stack';
-      stack.setAttribute('aria-live', 'polite');
-      document.body.appendChild(stack);
+
+  const $ = id => document.getElementById(id);
+  const esc = s => ui().esc(String(s ?? ''));
+  const current = () => app().getCurNode?.() || 'local';
+  const devices = () => [...new Set(['local',current(), ...((app().getNodeList?.() || []).map(n => n.id))])];
+  const visible = () => window.BridgeInbox?.targetNodes?.() || [current()];
+  const name = n => app().getNodeList?.().find(d => d.id === n)?.name || (n === 'local' ? '本机' : n);
+  const agents = {codex:'Codex',workbuddy:'WorkBuddy',agy:'Antigravity'};
+  const icon = (i,n=18) => ui().icon(i,{size:n});
+  const attr = action => 'data-nc="' + esc(action) + '"';
+  const ib = (action,i,title) => ui().iconButton({icon:i,iconSize:19,title,attrs:attr(action)});
+  const btn = (action,label,variant='') => ui().button({label,variant,attrs:attr(action)});
+  const info = s => '<p class="nc-note">'+esc(s)+'</p>';
+  const section = s => '<h3 class="nc-section">'+esc(s)+'</h3>';
+  const toggle = (id,title,checked,desc='') => ui().switchRow({id,title,checked,desc});
+  const check = (group,value,label,checked) => ui().checkbox({name:group,value,label,checked});
+  const row = (action,i,label,desc='',end=icon('chevRight',15)) =>
+    `<button type="button" class="nc-row" ${attr(action)}>${icon(i,20)}<span><strong>${esc(label)}</strong><small>${esc(desc)}</small></span>${end}</button>`;
+  const get = k => { try {return JSON.parse(localStorage.getItem(k))} catch {return null} };
+  const put = (k,v) => { try {localStorage.setItem(k,JSON.stringify(v)); return true} catch {return false} };
+  const clock = d => [d.getHours(),d.getMinutes()].map(v=>String(v).padStart(2,'0')).join(':');
+  const fmt = t => t ? new Date(t).toLocaleString('zh-CN',{hour12:false}) : '尚未同步';
+  const time = v => /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : '';
+  const mutedKey = r => JSON.stringify([r.nodeId,r.agent,r.sessionId]);
+  const dot = '<span class="nc-dot" aria-label="未读"></span>';
+  const CATEGORIES = {
+    permission:['执行授权','session.interaction.permission'],
+    question:['需要回答','session.interaction.question'],
+    plan:['计划确认','session.interaction.plan_ready'],
+    turn_fail:['执行失败','session.turn.failed'],
+    interrupted:['异常中断','session.turn.interrupted'],
+    ready:['可验收','review.pending'],
+    turn_done:['普通完成','session.turn.completed'],
+    node:['设备状态变化','node.quality.changed']
+  };
+  const types = new Set(Object.values(CATEGORIES).map(([,t])=>t));
+  const defaultScopes = ['permission','question','plan','turn_fail','interrupted','ready'];
+  const subscriptions = p => p.nodes === 'all' ? devices() : p.nodes.filter(n=>devices().includes(n));
+  let audioCtx, localPrefs;
+  function prefs() {
+    const p = localPrefs || get(NOTIFY_PREFS_KEY);
+    const legacy = get(NOTIFY_KEY) === 1;
+    // Expand the old grouped switches once, without opting anyone into new scope categories.
+    let scopes = Array.isArray(p?.scopes) ? p.scopes : p || legacy ? ['interaction','turn_done','turn_fail'] : defaultScopes;
+    if (p?.version !== 2) scopes = scopes.flatMap(k => k==='interaction' ? ['permission','question','plan'] : k==='turn_fail' ? [k,'interrupted'] : [k]);
+    return {
+      version:2, enabled:p?.enabled ?? legacy, system:p?.system ?? !!(p?.enabled || legacy),
+      sound:p?.sound !== false, vibrate:p?.vibrate !== false,
+      quiet:p?.quiet ?? !!(time(p?.quietFrom) && time(p?.quietTo)),
+      quietFrom:time(p?.quietFrom)||'22:30', quietTo:time(p?.quietTo)||'08:00',
+      merge:[0,30,120,300].includes(p?.merge)?p.merge:30,
+      scopes:[...new Set(scopes)].filter(k=>Object.hasOwn(CATEGORIES,k)),
+      nodes:Array.isArray(p?.nodes)?p.nodes:'all', muted:Array.isArray(p?.muted)?p.muted:[]
+    };
+  }
+  function save(p) {
+    localPrefs = null;
+    if (!put(NOTIFY_PREFS_KEY,p)) {localPrefs=p; app().toast('浏览器限制存储，本次设置仅在当前页有效');}
+    else put(NOTIFY_KEY,p.enabled?1:0);
+    if (!p.enabled || isQuiet(p)) $('abNotifStack')?.replaceChildren();
+    syncStream();
+  }
+  function isQuiet(p, now=new Date()) {
+    const t=clock(now), a=p.quietFrom, b=p.quietTo;
+    return p.quiet && a!==b && (a<b ? t>=a && t<b : t>=a || t<b);
+  }
+  function detectNotificationEnv() {
+    const nativeBridge=findNativeNotifyBridge(), secure=window.isSecureContext!==false;
+    const perm='Notification' in window ? Notification.permission : 'unsupported';
+    const mode=nativeBridge?'native_bridge':!secure?'http_inapp':perm==='unsupported'?'unsupported':'web_'+perm;
+    const desc={
+      native_bridge:'原生容器可请求通知，打开后从最近提醒定位原会话。声音与振动由容器控制。',
+      http_inapp:'当前 HTTP 页面仅支持应用内提醒。',
+      web_granted:'已获系统通知权限。切到后台时，通过系统通知提醒。',
+      web_default:'开启系统通知后可授权浏览器在后台提醒。',
+      web_denied:'系统通知已被拒绝。可在地址栏的站点权限中允许通知。',
+      unsupported:'当前浏览器或容器仅支持应用内提醒。'
+    };
+    return {mode, nativeBridge, perm, desc:desc[mode], canVibrate:typeof navigator.vibrate==='function'};
+  }
+
+  // All transports converge here. Store identifiers and event kinds only, never the source payload.
+  const buckets=new Map(), readCache=new Map(), historyViews=new Map(), inFlight=new Map();
+  const readKey=n=>'ab:notifications:read:'+n;
+  const sourceKey=n=>'ab:notifications:source:'+n;
+  const recordKey=r=>JSON.stringify([r.nodeId,r.id]);
+  function source(n) {
+    if(!buckets.has(n)) {
+      const saved=get(sourceKey(n));
+      buckets.set(n,{events:[],notices:Array.isArray(saved?.notices)?saved.notices.slice(0,120):[],
+        at:saved?.at||0,cursor:0,stale:!!saved,summary:0,reviews:0});
     }
-    while (stack.children.length >= 2) {
-      stack.removeChild(stack.firstElementChild);
+    return buckets.get(n);
+  }
+  function read(n) {
+    if (!readCache.has(n)) { const ids=get(readKey(n)); readCache.set(n,new Set(Array.isArray(ids)?ids:[])); }
+    return readCache.get(n);
+  }
+  const seen = r=>read(r.nodeId).has(r.id);
+  function mark(items) {
+    for (const n of new Set(items.map(x=>x.nodeId))) {
+      const ids=read(n);
+      for(const x of items) if(x.nodeId===n) ids.add(x.id);
+      put(readKey(n),Array.from(ids).slice(-500));
     }
-    const card = document.createElement('div');
-    card.className = 'ab-notif-banner';
-    card.setAttribute('role', 'status');
-    card.innerHTML =
-      `<div class="ab-notif-ico">${ui().icon('bell', { size: 15 })}</div>` +
-      `<div class="ab-notif-body">` +
-      `<div class="ab-notif-title">${esc(title)}</div>` +
-      (body ? `<div class="ab-notif-desc">${esc(body)}</div>` : '') +
-      `</div>` +
-      ui().iconButton({
-        size: 'xs',
-        icon: 'close',
-        iconSize: 12,
-        title: '关闭',
-        ariaLabel: '关闭通知',
-        className: 'ab-notif-close',
+    refreshUI();
+  }
+  function record(n,x) {
+    const d=x?.data||x;
+    if (!x?.id || !x.type || !d) return;
+    const agent=Object.hasOwn(agents,d.agent)?d.agent:'';
+    return {id:String(x.id),nodeId:n,type:String(x.type),ts:Number(x.ts_ms||x.ts||Date.now()),seq:Number(x.seq)||0,
+      agent,sessionId:agent?String(d.sessionId||''):'',turnId:String(d.turnId||''),interactionId:String(d.interactionId||''),
+      durationMs:Number(d.durationMs)||0,revision:String(d.revision||''),expiresMs:Number(d.expiresMs)||0};
+  }
+  function sameRevision(a,b) {
+    if(a.id===b.id) return true;
+    if(!a.interactionId && isRequest(a)) return false;
+    if(!a.interactionId && !a.turnId) return false;
+    return a.agent===b.agent && a.sessionId===b.sessionId && a.turnId===b.turnId && a.interactionId===b.interactionId &&
+      a.revision===b.revision && a.type===b.type;
+  }
+  const isRequest = r=>r.type.startsWith('session.interaction.')&&r.type!=='session.interaction.resolved';
+  function collect(n,items,{events=false,live=false,pending,after=0}={}) {
+    const b=source(n);
+    const fresh=[];
+    for (const x of items) {
+      const r=record(n,x);
+      if (!r) continue;
+      if(events&&!b.events.some(old=>old.id===r.id)) {
+        b.events.push(r);
+        if(r.type==='session.interaction.resolved') for(const old of b.notices)
+          if(r.interactionId && r.interactionId===old.interactionId && r.sessionId===old.sessionId && r.agent===old.agent) old.resolved=true;
+      }
+      if(!types.has(r.type)||(!r.sessionId && r.type!=='node.quality.changed')) continue;
+      const old=b.notices.find(item=>sameRevision(item,r));
+      if(old) {
+        old.turnId ||= r.turnId; old.expiresMs ||= r.expiresMs; old.durationMs ||= r.durationMs;
+        continue;
+      }
+      b.notices.push(r);
+      if(live && r.ts>=after) fresh.push(r);
+    }
+    if(Array.isArray(pending)) for(const r of b.notices) {
+      if(!isRequest(r)||!r.interactionId) continue;
+      const req=pending.find(x=>x.agent===r.agent && x.sessionId===r.sessionId && x.interactionId===r.interactionId);
+      if(req) r.expiresMs=Number(req.expiresMs)||r.expiresMs;
+      else if(r.ts<=Date.now()-1500) r.resolved=true;
+    }
+    b.notices.sort((x,y)=>y.ts-x.ts);
+    b.notices.length=Math.min(120,b.notices.length);
+    b.events.sort((x,y)=>y.seq-x.seq);
+    b.events.length=Math.min(300,b.events.length);
+    b.at=Date.now(); b.stale=false;
+    put(sourceKey(n),{at:b.at,notices:b.notices});
+    for(const r of fresh.sort((x,y)=>x.ts-y.ts)) if(!r.resolved) alertOnce(r);
+    refreshUI();
+    if(events && n===streamNode) updateStream();
+  }
+  let foregroundAt=Date.now();
+  function ingest(n,items,pending) {
+    const b=source(n);
+    collect(n,items,{live:!!b.summary && !b.stale,after:Math.max(foregroundAt,b.summary-3000),pending});
+    b.summary=Date.now();
+  }
+  function ingestReviews(n,rows) {
+    const b=source(n), items=[];
+    for(const x of rows) if(x.kind==='review') {
+      const id=JSON.stringify([x.agent,x.sid,x.ref]);
+      if(x.data.action==='pending') items.push({id:'review:'+id+':'+x.rev,revision:x.rev,agent:x.agent,sessionId:x.sid,type:'review.pending',ts:x.rev});
+      else for(const old of b.notices) if(old.id.startsWith('review:'+id+':')) old.resolved=true;
+    }
+    if(items.some(x=>!b.notices.some(r=>x.id===r.id))) collect(n,items,{live:!!b.reviews,after:Math.max(foregroundAt,b.reviews)});
+    b.reviews=Date.now();
+  }
+
+  function isFocused(r) {
+    const c=app().flowContext?.();
+    return !document.hidden && !c?.web && !c?.past && c?.node===r.nodeId && c?.agent===r.agent && c?.sid===r.sessionId &&
+      !!$('chatPane')?.getClientRects().length;
+  }
+  function eventLabel(r) {
+    if (r.resolved) return r.type==='review.pending'?'验收已更新':'请求已处理或已结束';
+    if (r.expiresMs && r.expiresMs<=Date.now()) return '请求已过期';
+    return EVENT_LABELS[r.type]||'任务状态已更新';
+  }
+  function subtitle(r) {
+    const title=app().getInboxBucket?.(r.nodeId,r.agent)?.all?.find(s=>s.id===r.sessionId)?.title;
+    return [name(r.nodeId),agents[r.agent],title|| (r.sessionId?'会话 '+r.sessionId.slice(-6):''),ui().formatAgo(r.ts)].filter(Boolean).join(' · ');
+  }
+  function banner(r,title,desc,test=false) {
+    const stack=$('abNotifStack');
+    if (!stack) return;
+    let el=stack.firstElementChild;
+    if(!el) {
+      el=document.createElement('div'); el.className='ab-notif-banner';
+      el.innerHTML=`<button type="button" class="ab-notif-body"><span class="ab-notif-title"></span><span class="ab-notif-desc"></span></button>`+
+        ib('dismiss','close','关闭提醒');
+      el.onmouseenter=el.onfocusin=()=>clearTimeout(el._timer);
+      el.onmouseleave=el.onfocusout=()=>expire();
+      el.querySelector('[data-nc=dismiss]').onclick=()=>el.remove();
+      stack.appendChild(el);
+    }
+    function expire() {
+      clearTimeout(el._timer);
+      if (!el.matches(':hover,:focus-within')) el._timer=setTimeout(()=>el.remove(),6500);
+    }
+    el.querySelector('.ab-notif-title').textContent=title;
+    el.querySelector('.ab-notif-desc').textContent=desc;
+    el.querySelector('.ab-notif-body').onclick=()=>{
+      el.remove();
+      if(test) testResult('应用内已打开');
+      else if(r) jump(r);
+      else openEventsModal('history');
+    };
+    expire();
+  }
+  const grouped = new Map();
+  function alertOnce(r) {
+    const p=prefs();
+    if(!p.enabled||!p.scopes.some(k=>CATEGORIES[k][1]===r.type)||
+      (p.nodes!=='all' && !p.nodes.includes(r.nodeId))||p.muted.includes(mutedKey(r))||isQuiet(p)||
+      isFocused(r) || (r.expiresMs && r.expiresMs<=Date.now())) return;
+    const group=JSON.stringify([mutedKey(r),r.type]), prev=grouped.get(group);
+    const urgent=r.type==='session.turn.failed'||(r.expiresMs && r.expiresMs-Date.now()<60000);
+    if(!urgent && prev && Date.now()-prev<p.merge*1000) return;
+    grouped.set(group,Date.now());
+    if(grouped.size>256) grouped.delete(grouped.keys().next().value);
+    if(document.hidden) {
+      if(p.system) sendSystem(r,p);
+    } else {
+      banner(r,eventLabel(r),subtitle(r));
+      feedback(p);
+    }
+  }
+  async function feedback(p) {
+    if(p.vibrate && navigator.vibrate) try {navigator.vibrate([60]);} catch {}
+    if(p.sound && !await playSoftChime()) return '声音受限，请检查浏览器自动播放权限';
+    return '';
+  }
+  async function sendSystem(r,p,test=false) {
+    const env=detectNotificationEnv();
+    const title='Agent Bridge · '+(test?'测试提醒':eventLabel(r)), body='打开查看';
+    const data={...r,test};
+    if(env.nativeBridge) {
+      try {
+        env.nativeBridge.target[env.nativeBridge.method](title,body);
+        return '已请求原生通知，请在容器内查看';
+      } catch {return '原生容器拒绝请求';}
+    }
+    if(env.mode!=='web_granted') return env.desc;
+    const options={body,icon:'/static/icon.svg',data,tag:'ab-'+r.id,silent:!p.sound};
+    if(p.sound && p.vibrate && env.canVibrate) options.vibrate=[60];
+    try {
+      const reg=await navigator.serviceWorker?.getRegistration();
+      if(reg?.active && reg.showNotification) await reg.showNotification(title,options);
+      else {
+        const notification=new Notification(title, options);
+        notification.onclick=()=>{window.focus();notification.close();activate(data);};
+        return '已请求系统通知';
+      }
+      return '系统已接受请求';
+    } catch {return '系统拒绝请求，请检查站点权限';}
+  }
+
+
+  // Shared pull cursor per device. Never allocate a standing SSE per remote node.
+  let streamNode, evSource, reconnect, retryTimer, initialized=false;
+  const isOpen=id=>!!$(id)?.classList.contains('on');
+  function syncNode(n,live=false) {
+    if(inFlight.has(n)) return inFlight.get(n);
+    const b=source(n);
+    const job=(async()=>{
+      let cursor=b.cursor;
+      for(let page=0;page<2;page++) {
+        const limit=cursor?300:120;
+        const r=await app().api('/api/events?limit='+limit+'&after_seq='+cursor,{nodeId:n,cache:'no-store',priority:'low',
+          signal:AbortSignal.timeout?.(12000)});
+        if(!r?.ok||!Array.isArray(r.events)) throw Error('未取得事件记录');
+        if(cursor>Number(r.latest_seq)) { b.cursor=cursor=0;continue; }
+        if(r.events.length) {
+          collect(n,r.events,{events:true,live:live && !!cursor && !b.stale,after:foregroundAt});
+          cursor=Math.max(...r.events.map(e=>+e.seq||0));
+          b.cursor=Math.max(b.cursor,cursor);
+        } else { b.stale=false; b.at=Date.now(); }
+        if(r.events.length<limit || cursor>=r.latest_seq) break;
+      }
+    })().catch(()=>{b.stale=true;}).finally(()=>{inFlight.delete(n);refreshUI();});
+    inFlight.set(n,job);
+    return job;
+  }
+  function refreshNodes(live=false,nodes) {
+    if(navigator.onLine===false) return;
+    const p=prefs();
+    const ids=nodes||[...new Set([...visible(),...(p.enabled?subscriptions(p):[])])];
+    return Promise.all(ids.map(n=>syncNode(n,live)));
+  }
+  function syncStream() {
+    const p=prefs(), env=detectNotificationEnv();
+    const n=isOpen('noticeStream')?streamNode:'local';
+    const system=p.enabled && p.system && subscriptions(p).includes(n) && ['native_bridge','web_granted'].includes(env.mode);
+    const want=!IS_EMBEDDED && navigator.onLine!==false && (system || isOpen('eventsModal') || isOpen('noticeStream'));
+    if(evSource && (!want || evSource._node!==n)) {evSource.close();evSource=null;}
+    if(!want || evSource || !window.EventSource) return;
+    clearTimeout(retryTimer);
+    const b=source(n), prefix=n==='local'?'/api':'/api/n/'+encodeURIComponent(n);
+    const s=new EventSource(prefix+'/events/stream?last_event_id='+b.cursor);
+    evSource=s; s._node=n;
+    const since=Date.now();
+    s.onopen=()=>{if(s===evSource) {reconnect=false;refreshUI();}};
+    s.onmessage=e=>{
+      if(s!==evSource) return;
+      let x;
+      try{x=JSON.parse(e.data);}catch{return;}
+      collect(n,[x],{events:true,live:true,after:since-500});
+      b.cursor=Math.max(b.cursor,+x.seq||0);
+      if(x.type?.startsWith('session.interaction.')) window.BridgeInbox?.refresh();
+    };
+    s.onerror=()=>{
+      s.close(); if(s!==evSource)return;
+      evSource=null; reconnect=true; refreshUI();
+      retryTimer=setTimeout(syncStream,6000);
+    };
+  }
+
+  // Each panel has a real history entry, including the advanced menu and callback editor.
+  const $body=id=>$(id)?.querySelector('.ab-dialog-body');
+  function panel(id,title,content,extra='') {
+    let el=$(id);
+    if(!el) {
+      el=document.createElement('div'); el.id=id; el.className='ab-modal';
+      el.innerHTML='<div class="ab-dialog"><div class="ab-dialog-head"></div><div class="ab-dialog-body"></div></div>';
+      document.body.appendChild(el);
+    }
+    el.classList.add('nc-panel');
+    el.setAttribute('role','dialog');el.setAttribute('aria-modal','true');el.setAttribute('aria-labelledby',id+'Label');
+    el.querySelector('.ab-dialog-head').innerHTML=`<span id="${id}Label">${esc(title)}</span>`+
+      '<div class="ab-dialog-head-acts">'+extra+ib('close','close','关闭')+'</div>';
+    el.onclick=e=>{
+      const action=e.target.closest('[data-nc]')?.dataset.nc;
+      if(action==='close'||e.target===el) {window.closeModal(id);return;}
+      if(action) handle(id,action,e.target.closest('[data-nc]'));
+    };
+    $body(id).innerHTML=content;
+    if(!el._nc) {
+      el._nc=new MutationObserver(()=>{
+        if(!isOpen(id)) {
+          if(id==='noticeEdit') {
+            if($('whSecret')) $('whSecret').value='';
+            if($('whUrl')) $('whUrl').value='';
+          }
+          if(id==='eventsModal') historyViews.clear();
+        } else if(id==='eventsModal') renderHistory();
+        syncStream();
       });
-
-    const removeCard = () => {
-      if (card._timer) clearTimeout(card._timer);
-      if (card.parentNode) card.parentNode.removeChild(card);
-    };
-
-    const closeBtn = card.querySelector('.ab-notif-close');
-    if (closeBtn) {
-      closeBtn.onclick = (e) => {
-        e.stopPropagation();
-        removeCard();
-      };
+      el._nc.observe(el,{attributes:true,attributeFilter:['class']});
     }
-    card.onclick = () => {
-      removeCard();
-      if (o.agent && o.sessionId && app().jumpToSession) {
-        if (document.getElementById('eventsModal')?.classList.contains('on')) {
-          closeEventsModal();
-        }
-        window.BridgeInbox.jump(o.nodeId || 'local', o);
+    window.openModal(id);
+    el.querySelector('.ab-dialog-head button')?.focus({preventScroll:true});
+    syncStream();
+    return $body(id);
+  }
+  const day = t => {
+    const d=new Date(t);
+    return d.toDateString()===new Date().toDateString()?'今天':d.toLocaleDateString('zh-CN');
+  };
+  const allVisible=()=>visible().flatMap(n=>source(n).notices).sort((a,b)=>b.ts-a.ts);
+  let displayed=[], opening=false;
+  function renderHistory() {
+    const host=$('ixHistory');
+    if (!host||!isOpen('eventsModal'))return;
+    const nodes=visible();
+    $('ncRange').textContent=nodes.map(name).join('、');
+    const records=allVisible();
+    displayed=records;
+    const active=document.activeElement;
+    const anchor=Array.from(host.children).find(el=>el.tagName==='BUTTON'&& el.getBoundingClientRect().bottom>host.parentElement.getBoundingClientRect().top);
+    const before=anchor?.getBoundingClientRect().top, scrolling=host.parentElement.scrollTop>30;
+    let previous='', idx=0;
+    const keys=new Set();
+    function place(key,tag,html) {
+      let el=historyViews.get(key);
+      if(!el) {
+        const container=document.createElement('div');container.innerHTML=tag;
+        el=container.firstElementChild;
+        historyViews.set(key,el);
       }
-    };
-    card._timer = setTimeout(removeCard, 6000);
-    stack.appendChild(card);
-  }
-
-  function isEventEnabledByPrefs(evType, prefs) {
-    const scopes = new Set(prefs.scopes || []);
-    for (let i = 0; i < SCOPE_CATEGORIES.length; i++) {
-      const cat = SCOPE_CATEGORIES[i];
-      if (scopes.has(cat.key) && cat.types.indexOf(evType) !== -1) return true;
+      keys.add(key);
+      if(el._html!==html){el.innerHTML=html;el._html=html;}
+      if(host.children[idx]!==el)host.insertBefore(el,host.children[idx]||null);
+      idx++;return el;
     }
-    return false;
-  }
-
-  function dispatchNotification(ev, opt) {
-    const o = opt || {};
-    const prefs = loadPrefs();
-    if (!o.isTest && !prefs.enabled) return;
-    if (!o.isTest && !isEventEnabledByPrefs(ev.type, prefs)) return;
-
-    const d = ev.data || {};
-    const label = EVENT_LABELS[ev.type] || ev.type || '新通知';
-    const title = `Agent Bridge · ${label}`;
-    const body = o.isTest ? '通知功能可用' : '打开 Agent Bridge 查看详情';
-    const target = { nodeId: o.nodeId || 'local', type: ev.type, agent: d.agent || '', sessionId: d.sessionId || '',
-      ts: ev.ts_ms || d.ts, durationMs: d.durationMs, interactionId: d.interactionId };
-
-    const env = detectNotificationEnv();
-    const tag = ev.id || `ab-${Date.now()}`;
-    if (!o.isTest) {
-      const clock = new Date().toTimeString().slice(0,5);
-      const {quietFrom:start,quietTo:end} = prefs;
-      if (start && end && (start <= end ? clock >= start && clock < end : clock >= start || clock < end)) return;
-      const group = JSON.stringify([target.nodeId,target.agent,target.sessionId,ev.type]);
-      const prev = recentNotifications.get(group);
-      if (prev && (prev.id === tag || Date.now() - prev.at < prefs.merge * 1000)) return;
-      recentNotifications.set(group,{id:tag,at:Date.now()});
-      if (recentNotifications.size > 256) recentNotifications.delete(recentNotifications.keys().next().value);
-    }
-
-    // Channel 1: Native JS Bridge (e.g. WebToApp WebView container with bridge)
-    if (env.nativeBridge && (document.hidden || o.isTest)) {
-      try {
-        env.nativeBridge.target[env.nativeBridge.method](title, body);
-      } catch (e) {
-        try {
-          env.nativeBridge.target[env.nativeBridge.method](JSON.stringify({ title, body }));
-        } catch (e2) {}
-      }
-    }
-
-    // Channel 2: Browser / PWA Notification API (with ServiceWorker fallback for Android Chromium)
-    if (env.mode === 'web_granted' && (document.hidden || o.isTest)) {
-      let sent = false;
-      try {
-        const n = new Notification(title, { body, icon: '/static/icon.svg', tag });
-        n.onclick = () => {
-          window.focus();
-          if (d.agent && d.sessionId && app().jumpToSession) {
-            window.BridgeInbox.jump(target.nodeId, target);
-          }
-        };
-        sent = true;
-      } catch (e) {}
-      if (!sent && navigator.serviceWorker && navigator.serviceWorker.ready) {
-        navigator.serviceWorker.ready.then((reg) => {
-          if (reg && reg.showNotification) {
-            return reg.showNotification(title, {
-              body,
-              icon: '/static/icon.svg',
-              tag,
-              data: target,
-            });
-          }
-        }).catch(() => {});
-      }
-    }
-
-    // Channel 3: In-App Banner + Sound + Vibrate (always active in WebToApp/HTTP or foreground/test)
-    if (o.isTest || o.forceInApp || !document.hidden) {
-      showInAppBanner(title, body, target);
-    }
-    if (prefs.sound) playSoftChime();
-    if (prefs.vibrate && env.canVibrate) {
-      try { navigator.vibrate([70, 35, 70]); } catch (e) {}
-    }
-  }
-
-  // ---------- SSE Stream Lifecycle ----------
-
-  function shouldKeepEventStream() {
-    const modal = document.getElementById('eventsModal');
-    if (modal && modal.classList.contains('on') && activeSubTab === 'stream') return true;
-    return !IS_EMBEDDED && loadPrefs().enabled;
-  }
-
-  function stopGlobalEventStream() {
-    if (!evSource) return;
-    try { evSource.close(); } catch (e) {}
-    evSource = null;
-  }
-
-  function fmtTime(ts) {
-    if (!ts) return '';
-    const d = new Date(ts);
-    const p = (n) => String(n).padStart(2, '0');
-    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-  }
-
-  function genSecret() {
-    const arr = new Uint8Array(24);
-    if (window.crypto && window.crypto.getRandomValues) crypto.getRandomValues(arr);
-    else for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
-    return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
-  }
-
-  function eventMatchesStreamFilter(ev, filter) {
-    if (!ev) return false;
-    if (filter === 'all') return true;
-    return String(ev.type || '').startsWith(filter);
-  }
-
-  function renderEventCardHtml(e) {
-    const d = e.data || {};
-    const label = EVENT_LABELS[e.type] || e.type || '事件';
-    const ago = ui().formatAgo ? ui().formatAgo(e.ts_ms) : '';
-    const absTime = fmtTime(e.ts_ms);
-    const seqStr = e.seq ? `#${e.seq}` : '';
-    const timeText = [seqStr, ago || absTime].filter(Boolean).join(' · ');
-    const jumpBtn = (d.agent && d.sessionId)
-      ? ui().iconButton({
-          size: 'xs',
-          icon: 'external',
-          iconSize: 13,
-          title: '跳转到对应会话',
-          ariaLabel: '跳转会话',
-          className: 'ev-jump-btn',
-          attrs: `data-agent="${esc(d.agent)}" data-sid="${esc(d.sessionId)}"`,
-        })
-      : '';
-    const copyJsonBtn = ui().iconButton({
-      size: 'xs',
-      icon: 'copy',
-      iconSize: 12,
-      title: '复制事件 JSON',
-      ariaLabel: '复制 JSON',
-      className: 'ev-copy-json-btn',
+    if(!records.length) place('empty','<p class="nc-note"></p>',inFlight.size?'正在同步提醒…':'暂无提醒');
+    records.forEach(r=>{
+      const group=day(r.ts);
+      if(group!==previous) {place(group,'<h3 class="nc-section"></h3>',esc(group));previous=group;}
+      const sym=isRequest(r)?'waitCircle':r.type.endsWith('failed')?'warn':r.type.endsWith('completed')?'check':'bell';
+      const html=icon(sym,18)+'<span><strong>'+esc(eventLabel(r))+'</strong><small>'+esc(subtitle(r))+'</small></span>'+(seen(r)?'':dot);
+      const el=place(recordKey(r),'<button type="button" class="nc-row" data-nc="notice"></button>',html);
+      el._record=r;
     });
-    const jsonText = JSON.stringify(e, null, 2);
-
-    return (
-      `<div class="ev-card ev-stream-card" data-evid="${esc(e.id || '')}">` +
-      `<div class="ev-card-head">` +
-      `<div class="ev-card-title"><strong>${esc(label)}</strong><span class="ev-type-pill">${esc(e.type)}</span></div>` +
-      `<div class="ev-card-acts">${jumpBtn}<span style="font-size:11px;color:var(--ink-muted)" title="${esc(absTime)}">${esc(timeText)}</span></div>` +
-      `</div>` +
-      (e.subject ? `<div class="ev-stream-meta"><span class="ev-stream-subj">${esc(e.subject)}</span></div>` : '') +
-      `<details class="ev-json-box"><summary>CloudEvents 负载详情</summary>` +
-      `<div class="ev-json-head">${copyJsonBtn}</div>` +
-      `<pre class="ev-json">${esc(jsonText)}</pre></details>` +
-      `</div>`
-    );
+    for(const [key,el] of historyViews) if(!keys.has(key)) {el.remove();historyViews.delete(key);}
+    if(scrolling&&anchor?.isConnected)host.parentElement.scrollTop+=anchor.getBoundingClientRect().top-before;
+    if(active?.isConnected && active.closest?.('#ixHistory') && active!==document.activeElement) active.focus({preventScroll:true});
+    const foot=$('ncRead');
+    if(records.some(r=>!seen(r))) {
+      if(!foot.children.length)foot.innerHTML=btn('read','本范围全部已读');
+    } else foot.replaceChildren();
+    $('ncSync').textContent=nodes.map(n=>name(n)+' · '+(source(n).stale?'同步失败，上次同步 ':'最近同步 ')+fmt(source(n).at)).join('\n');
+    $('ncRefresh').disabled=nodes.some(n=>inFlight.has(n));
   }
-
-  function wireStreamCardActions(containerEl) {
-    if (!containerEl) return;
-    containerEl.querySelectorAll('.ev-jump-btn').forEach((btn) => {
-      btn.onclick = () => {
-        const sid = btn.dataset.sid;
-        const ag = btn.dataset.agent || 'agy';
-        if (sid && app().jumpToSession) {
-          closeEventsModal();
-          app().jumpToSession('local', ag, sid);
-        }
-      };
-    });
-    containerEl.querySelectorAll('.ev-copy-json-btn').forEach((btn) => {
-      btn.onclick = () => {
-        const pre = btn.closest('.ev-json-box')?.querySelector('.ev-json');
-        if (pre && app().copyPlainText) app().copyPlainText(pre.textContent || '', '已复制事件 JSON');
-      };
-    });
-  }
-
-  function prependLiveEventCard(ev) {
-    if (!eventMatchesStreamFilter(ev, typeFilter)) return;
-    const wrap = document.getElementById('evRowsWrap');
-    if (!wrap) return;
-    if (wrap.querySelector('.side-empty, .web-empty')) {
-      wrap.innerHTML = '';
+  function refreshUI() {
+    if(!initialized)return;
+    const unread=allVisible().filter(r=>!seen(r));
+    for(const el of document.querySelectorAll('[data-notice-bell]')){
+      const label=unread.length?'最近提醒，有未读':'最近提醒';
+      el.classList.toggle('has-unread',!!unread.length);
+      el.setAttribute('aria-label',label);el.title=label;
     }
-    const tmp = document.createElement('div');
-    tmp.innerHTML = renderEventCardHtml(ev);
-    const node = tmp.firstElementChild;
-    if (!node) return;
-    wireStreamCardActions(node);
-    wrap.insertBefore(node, wrap.firstElementChild);
-    while (wrap.children.length > 120) {
-      wrap.removeChild(wrap.lastElementChild);
-    }
+    const pending=unread.some(r=>isRequest(r)&&!r.resolved&&(!r.expiresMs||r.expiresMs>Date.now()));
+    document.querySelector('#mobileBottomNav [data-nav-page="chats"]')?.classList.toggle('nc-pending',pending);
+    renderHistory();
+    if (isOpen('noticeStream')) $('ncStreamState').textContent=name(streamNode)+' · '+
+      (source(streamNode).stale?'设备离线':reconnect?'正在重连':evSource?.readyState===1?'已连接':'连接中');
+  }
+  function historyPanel() {
+    const html='<div class="nc-tools"><span id="ncRange"></span><span id="ncRead"></span></div>'+
+      '<section id="ixHistory" aria-label="最近提醒"></section><div class="nc-tools"><small id="ncSync"></small>'+
+      ui().iconButton({id:'ncRefresh',title:'重新同步',attrs:attr('refresh'),icon:'refresh'})+'</div>';
+    historyViews.clear();
+    panel('eventsModal','最近提醒',html,ib('prefs','sliders','通知设置'));
+    refreshUI();refreshNodes(false,visible());window.BridgeInbox?.refresh();
   }
 
-  function startGlobalEventStream() {
-    if (evSource) return;
-    const url = '/api/events/stream' + (lastSeq > 0 ? `?last_event_id=${lastSeq}` : '');
+  async function jump(r) {
+    if(opening)return;
+    if(!devices().includes(r.nodeId)||!r.sessionId||!Object.hasOwn(agents,r.agent)){
+      if(!isOpen('eventsModal'))historyPanel();
+      app().toast('请核对设备与原会话');return;
+    }
+    if(navigator.onLine===false || window.BridgeRemote?.isOffline(r.nodeId)){
+      if(!isOpen('eventsModal'))historyPanel();
+      app().toast('设备离线，恢复连接后再查看');return;
+    }
+    opening=true;
     try {
-      const es = new EventSource(url);
-      evSource = es;
-      es.onmessage = (msg) => {
-        try {
-          const ev = JSON.parse(msg.data || '{}');
-          if (ev.seq && ev.seq > lastSeq) lastSeq = ev.seq;
-          liveEvents.unshift(ev);
-          if (liveEvents.length > 120) liveEvents.length = 120;
-          dispatchNotification(ev);
-          if (ev.type?.startsWith('session.interaction.') && app().getCurNode?.() === 'local') {
-            window.BridgeInbox?.refresh();
+      await window.BridgeInbox.jump(r.nodeId,r);
+      if(current()===r.nodeId&&app().getCurTab()===r.agent&&app().getCurId()===r.sessionId) {
+        for(const el of document.querySelectorAll('.nc-panel.on'))window.closeModal(el.id);
+        mark([r]);
+      } else if(!isOpen('eventsModal')) historyPanel();
+    } catch {app().toast('未能打开原会话，提醒仍保留');}
+    finally {opening=false;}
+  }
+  let queuedTarget;
+  if(location.hash.startsWith('#abNotice=')) {
+    try {queuedTarget=JSON.parse(decodeURIComponent(location.hash.slice(10)));} catch {queuedTarget={};}
+    history.replaceState(history.state,'',location.pathname+location.search);
+  }
+  async function activate(d) {
+    if(!initialized){queuedTarget=d;return;}
+    if(d?.test){testResult('系统通知已打开');app().toast('测试通知已打开');return;}
+    const n=d?.nodeId||'local';
+    for(let i=0;i<12&&!devices().includes(n);i++) await new Promise(resolve=>setTimeout(resolve,250));
+    if(!devices().includes(n)){historyPanel();app().toast('未找到来源设备');return;}
+    await syncNode(n);
+    // Never trust the fragment as an instruction. Resolve against a real record on that device.
+    const r=source(n).notices.find(x=>x.agent===d?.agent && x.sessionId===d?.sessionId &&
+      (d.id?x.id===d.id:d.interactionId?x.interactionId===d.interactionId:x.ts===d.ts));
+    if(!r){historyPanel();app().toast('这条提醒已失效');return;}
+    await jump(r);
+  }
+  navigator.serviceWorker?.addEventListener('message',e=>{
+    if(e.data?.type==='ab:notification') activate(e.data.target || e.data);
+  });
+
+
+  function preferences() {
+    const p=prefs(), env=detectNotificationEnv(), selected=subscriptions(p);
+    const c=app().flowContext(), session=c?.sid&&!c.web?mutedKey({nodeId:c.node,agent:c.agent,sessionId:c.sid}):'';
+    const body=panel('noticePrefs','通知与免打扰',
+      toggle('evNotifEnable','本设备提醒',p.enabled,p.enabled?'应用内提醒已开启':'关闭后仍可查看记录和待处理事项')+
+      '<fieldset id="ncOptions">'+section('接收提醒的设备')+
+      check('ncNodes','*','全部设备，含新接入设备',p.nodes==='all')+
+      '<div id="ncDevices">'+devices().map(n=>check('ncNodes',n,name(n),selected.includes(n))).join('')+'</div>'+
+      (session?toggle('ncMute','当前会话静音',p.muted.includes(session),app().getSessionTitle(c.agent,c.sid)||agents[c.agent]):'')+
+      section('提醒范围')+'<div class="nc-grid">'+Object.entries(CATEGORIES).map(([k,[text]])=>check('evNotifyScope',k,text,p.scopes.includes(k))).join('')+
+      '</div><small id="ncEmpty"></small>'+section('送达方式')+
+      (['native_bridge','web_default','web_granted'].includes(env.mode)?toggle('ncSystem','系统通知',p.system&&env.mode!=='web_default',env.desc):info(env.desc))+
+      toggle('evNotifSound','提示音',p.sound)+(env.canVibrate?toggle('evNotifVibrate','振动',p.vibrate):'')+
+      '<div class="nc-tools">'+btn('preview','预览声音与振动')+btn('test','发送测试提醒','tonal')+'</div><p id="ncTest" role="status"></p>'+
+      section('打扰方式')+toggle('ncQuiet','本设备免打扰',p.quiet)+
+      `<div id="ncTimes"><div class="nc-grid"><label>开始<input type="time" class="ctl-input" id="ncFrom" value="${p.quietFrom}"></label>`+
+      `<label>结束<input type="time" class="ctl-input" id="ncTo" value="${p.quietTo}"></label></div><small role="status" id="ncUntil"></small></div>`+
+      '<label class="nc-field">同类提醒合并间隔<select id="ncMerge" class="ctl-select">'+
+      [0,30,120,300].map((v,i)=>`<option value="${v}"${p.merge===v?' selected':''}>${['不合并','30 秒','2 分钟','5 分钟'][i]}</option>`).join('')+
+      '</select></label><small id="ncExample"></small></fieldset>'+
+      info('仅当网页在运行时接收。关闭网页或被系统暂停后，可再次打开补看。独立推送由服务端另行管理。')+
+      row('advanced','sliders','高级设置','独立推送与事件记录'));
+    function reflect() {
+      $('ncOptions').disabled=!p.enabled;
+      $('evNotifEnable').closest('label').querySelector('small').textContent=p.enabled?'应用内提醒已开启':'关闭后仍可查看记录和待处理事项';
+      $('ncDevices').hidden=p.nodes==='all';
+      $('ncEmpty').textContent=!subscriptions(p).length?'未选中设备，主动提醒已暂停':!p.scopes.length?'未选择事件，主动提醒已暂停':'';
+      $('ncTimes').hidden=!p.quiet;
+      $('ncUntil').textContent=Intl.DateTimeFormat().resolvedOptions().timeZone+' · '+p.quietFrom+' 至'+(p.quietFrom>p.quietTo?'次日 ':' ')+p.quietTo+' 恢复提醒';
+      $('ncExample').textContent=p.merge?'同一会话在此期间只提示一次。每条请求都保留，新失败和即将到期的请求优先。':'每个新请求单独提示，同一条记录只提醒一次。';
+    }
+    reflect();
+    body.onchange=async e=>{
+      const el=e.target;
+      switch (el.id) {
+        case 'evNotifEnable': p.enabled=el.checked; break;
+        case 'ncSystem': {
+          const request=el.checked && env.mode==='web_default';
+          if(request) {
+            el.disabled=true;
+            try {await Notification.requestPermission();} catch {}
+            if(!el.isConnected)return;
+            el.checked=Notification.permission==='granted'; el.disabled=false;
+            el.closest('label').querySelector('small').textContent=detectNotificationEnv().desc;
           }
-          const modal = document.getElementById('eventsModal');
-          if (modal && modal.classList.contains('on') && activeSubTab === 'stream') {
-            prependLiveEventCard(ev);
-          }
-        } catch (e) {}
-      };
-      es.onerror = () => {
-        stopGlobalEventStream();
-        if (shouldKeepEventStream()) {
-          setTimeout(() => { if (!evSource && shouldKeepEventStream()) startGlobalEventStream(); }, 6000);
+          p.system=el.checked;break;
         }
-      };
-    } catch (e) {}
-  }
-
-  async function ensureInitialEvents() {
-    try {
-      const j = await fetch('/api/events?limit=60').then((r) => r.json());
-      if (j && j.ok && Array.isArray(j.events)) {
-        liveEvents = j.events;
-        lastSeq = Number(j.latest_seq || 0);
-      }
-    } catch (e) {}
-  }
-
-  // ---------- Modal Tabs & Pages ----------
-
-  function renderTabsHeader() {
-    const bar = document.getElementById('evModalTabs');
-    if (!bar) return;
-    const advanced = activeSubTab !== 'notify';
-    bar.innerHTML = [
-      ['notify', '提醒'],
-      ['history', '高级'],
-    ].map(([id, lbl]) => (
-      `<button type="button" class="ev-tab${advanced === (id === 'history') ? ' active' : ''}" data-evtab="${id}">${lbl}</button>`
-    )).join('') + (advanced ? '<select class="ctl-select" id="evAdvanced" aria-label="高级通知选项">' +
-      [['history','通知历史'],['webhooks','Webhook'],['stream','事件记录']].map(([id,label]) =>
-        '<option value="' + id + '"' + (activeSubTab === id ? ' selected' : '') + '>' + label + '</option>').join('') + '</select>' : '');
-    if (advanced) bar.querySelector('#evAdvanced').onchange = e => { activeSubTab = e.target.value; renderModalBody(); };
-    bar.querySelectorAll('.ev-tab').forEach((b) => {
-      b.onclick = () => {
-        activeSubTab = b.dataset.evtab;
-        renderModalBody();
-      };
-    });
-  }
-
-  function triggerTestNotification() {
-    dispatchNotification({
-      id: 'test_' + Date.now(),
-      type: 'session.turn.completed',
-      subject: '通知测试',
-      data: { message: '实时通知通道已就绪，回合完成与交互提醒将按此样式呈现。' },
-    }, { isTest: true });
-    const env = detectNotificationEnv();
-    app().toast && app().toast(
-      env.mode === 'web_granted'
-        ? '已发送系统通知与页面测试提醒'
-        : '已发送应用内测试提醒'
-    );
-  }
-
-  function renderNotifyTab() {
-    const body = document.getElementById('evModalBody');
-    if (!body) return;
-    const prefs = loadPrefs();
-    const env = detectNotificationEnv();
-
-    let extraCta = '';
-    if (env.mode === 'web_default') {
-      extraCta = ui().button({ id: 'evReqPermBtn', label: '开启系统授权', variant: 'primary', size: 'sm' });
-    } else if (env.mode === 'http_inapp' || env.mode === 'webview_inapp' || env.mode === 'web_denied') {
-      extraCta = ui().button({ id: 'evGoWebhookBtn', label: '配置 Webhook', size: 'sm' });
-    }
-
-    const switchesHtml =
-      ui().switchRow({
-        id: 'evNotifEnable',
-        title: '开启实时通知',
-        desc: '在回合结束、需要审批或节点异常时实时提醒',
-        checked: prefs.enabled,
-      }) +
-      ui().switchRow({
-        id: 'evNotifSound',
-        title: '提示音',
-        desc: '收到关键事件时播放柔和提示音效',
-        checked: prefs.sound,
-      }) +
-      (env.canVibrate
-        ? ui().switchRow({
-            id: 'evNotifVibrate',
-            title: '震动反馈',
-            desc: '移动端收到通知时触发短震动提示',
-            checked: prefs.vibrate,
-          })
-        : '');
-
-    const scopeSet = new Set(prefs.scopes || []);
-    const scopesHtml = SCOPE_CATEGORIES.map((cat) => ui().checkbox({
-      card: true,
-      name: 'evNotifyScope',
-      value: cat.key,
-      label: cat.label,
-      desc: cat.desc,
-      checked: scopeSet.has(cat.key),
-    })).join('');
-
-    body.innerHTML =
-      `<div class="ev-notif-banner ${esc(env.bannerTone)}">` +
-      `<div class="ev-notif-banner-main">` +
-      `<div class="ev-notif-banner-ico">${ui().icon('bell', { size: 15 })}</div>` +
-      `<div class="ev-notif-banner-body">` +
-      `<div class="ev-notif-banner-head">${ui().badge({ text: env.badge, variant: env.variant, pill: true })}</div>` +
-      `<div class="ev-notif-banner-desc">${esc(env.desc)}</div>` +
-      '<div class="ev-notif-banner-desc">网页关闭或被系统暂停后，重新打开可补看通知。持续推送可在高级选项配置独立的 Webhook。</div>' +
-      `</div></div>` +
-      `<div class="ev-notif-banner-acts">${extraCta}${ui().button({ id: 'evTestNotifBtn', label: '测试通知', variant: 'tonal', size: 'sm', icon: 'exec' })}</div>` +
-      `</div>` +
-      `<div class="ev-sec">` +
-      `<div class="ev-sec-title">提醒方式</div>` +
-      switchesHtml +
-      '<div class="ix-preference"><span>本机免打扰</span>' +
-      '<input id="evQuietFrom" type="time" aria-label="免打扰开始" value="' + prefs.quietFrom + '"> 至 ' +
-      '<input id="evQuietTo" type="time" aria-label="免打扰结束" value="' + prefs.quietTo + '"></div>' +
-      '<label class="ix-preference"><span>合并同会话同类提醒</span><select id="evMerge">' +
-      [[0,'不合并'],[30,'30 秒'],[120,'2 分钟'],[300,'5 分钟']].map(([val,label]) =>
-        '<option value="' + val + '"' + (val === prefs.merge ? ' selected' : '') + '>' + label + '</option>').join('') + '</select></label>' +
-      `</div>` +
-      `<div class="ev-sec">` +
-      `<div class="ev-sec-title">通知事件范围</div>` +
-      `<div class="ab-chk-grid" id="evNotifyScopes">${scopesHtml}</div>` +
-      `</div>`;
-
-    document.getElementById('evTestNotifBtn').onclick = triggerTestNotification;
-    for (const [id,field] of [['evQuietFrom','quietFrom'],['evQuietTo','quietTo'],['evMerge','merge']]) {
-      document.getElementById(id).onchange = e => savePrefs({...loadPrefs(),[field]:e.target.value});
-    }
-
-    const goWhBtn = document.getElementById('evGoWebhookBtn');
-    if (goWhBtn) {
-      goWhBtn.onclick = () => {
-        activeSubTab = 'webhooks';
-        renderModalBody();
-      };
-    }
-
-    const reqBtn = document.getElementById('evReqPermBtn');
-    if (reqBtn) {
-      reqBtn.onclick = async () => {
-        try {
-          const p = await Notification.requestPermission();
-          if (p === 'granted') {
-            const cur = loadPrefs();
-            cur.enabled = true;
-            savePrefs(cur);
-            if (shouldKeepEventStream()) startGlobalEventStream();
-            app().toast && app().toast('已开启系统通知');
-          } else {
-            app().toast && app().toast('未获浏览器系统授权，已保留应用内提醒');
+        case 'evNotifSound':p.sound=el.checked;break;
+        case 'evNotifVibrate':p.vibrate=el.checked;break;
+        case 'ncQuiet':p.quiet=el.checked;break;
+        case 'ncMute':p.muted=p.muted.filter(k=>k!==session);if(el.checked)p.muted.push(session);break;
+        case 'ncMerge':p.merge=Number(el.value);break;
+        case 'ncFrom':case 'ncTo': {
+          const a=time($('ncFrom').value), b=time($('ncTo').value);
+          if(!a || !b || a===b) {
+            $('ncUntil').textContent='请输入两个不同的时间。当前仍按上次保存的时段执行。';
+            return;
           }
-        } catch (e) {}
-        if (activeSubTab === 'notify') renderNotifyTab();
-      };
-    }
-
-    document.getElementById('evNotifEnable').onchange = async (ev) => {
-      const wantOn = !!ev.target.checked;
-      const cur = loadPrefs();
-      cur.enabled = wantOn;
-      savePrefs(cur);
-      const curEnv = detectNotificationEnv();
-      if (wantOn && curEnv.mode === 'web_default') {
-        try { await Notification.requestPermission(); } catch (e) {}
+          p.quietFrom=a;p.quietTo=b;break;
+        }
+        default:
+          if(el.name==='evNotifyScope') p.scopes=Array.from(body.querySelectorAll('[name=evNotifyScope]:checked'),x=>x.value);
+          if(el.name==='ncNodes') p.nodes=body.querySelector('[name=ncNodes][value="*"]').checked?'all':
+            Array.from(body.querySelectorAll('#ncDevices input:checked'),x=>x.value);
       }
-      if (shouldKeepEventStream()) startGlobalEventStream();
-      else stopGlobalEventStream();
-      app().toast && app().toast(wantOn ? '已开启实时通知' : '已关闭实时通知');
-      if (activeSubTab === 'notify') renderNotifyTab();
+      save(p);reflect();
     };
-
-    document.getElementById('evNotifSound').onchange = (ev) => {
-      const cur = loadPrefs();
-      cur.sound = !!ev.target.checked;
-      savePrefs(cur);
-    };
-
-    const vibEl = document.getElementById('evNotifVibrate');
-    if (vibEl) {
-      vibEl.onchange = (ev) => {
-        const cur = loadPrefs();
-        cur.vibrate = !!ev.target.checked;
-        savePrefs(cur);
-      };
-    }
-
-    document.querySelectorAll('#evNotifyScopes input[type="checkbox"]').forEach((inp) => {
-      inp.onchange = () => {
-        const selected = Array.from(document.querySelectorAll('#evNotifyScopes input:checked')).map((el) => el.value);
-        const cur = loadPrefs();
-        cur.scopes = selected;
-        savePrefs(cur);
-      };
-    });
   }
-
-  function renderStreamTab() {
-    if (activeSubTab !== 'stream') return;
-    const body = document.getElementById('evModalBody');
-    if (!body) return;
-    const filtered = liveEvents.filter((e) => eventMatchesStreamFilter(e, typeFilter));
-
-    body.innerHTML =
-      `<div class="ev-toolbar">` +
-      `<select id="evTypeFilter" class="ctl-select" aria-label="筛选事件类型">` +
-      `<option value="all"${typeFilter === 'all' ? ' selected' : ''}>全部事件</option>` +
-      `<option value="session.turn."${typeFilter === 'session.turn.' ? ' selected' : ''}>回合生命周期</option>` +
-      `<option value="session.interaction."${typeFilter === 'session.interaction.' ? ' selected' : ''}>交互与 Plan</option>` +
-      `<option value="node."${typeFilter === 'node.' ? ' selected' : ''}>节点状态</option>` +
-      `<option value="bridge."${typeFilter === 'bridge.' ? ' selected' : ''}>服务与更新</option>` +
-      `</select>` +
-      `<div class="ev-toolbar-acts">` +
-      ui().iconButton({ id: 'evRefreshBtn', icon: 'refresh', iconSize: 15, title: '拉取最新事件', ariaLabel: '刷新事件' }) +
-      `</div></div>` +
-      `<div id="evRowsWrap">${filtered.map(renderEventCardHtml).join('') || ui().emptyState({ icon: 'pulse', title: '暂无历史事件', subtitle: '会话运行、交互审批或节点状态变更时会实时记录于此', compact: false })}</div>`;
-
-    document.getElementById('evTypeFilter').onchange = (ev) => {
-      typeFilter = ev.target.value;
-      renderStreamTab();
-    };
-    document.getElementById('evRefreshBtn').onclick = () => ensureInitialEvents().then(renderStreamTab);
-    wireStreamCardActions(document.getElementById('evRowsWrap'));
+  function advanced() {
+    panel('noticeAdvanced','高级设置',row('hooks','external','独立推送','Webhook · 由本机桥接服务发送')+
+      row('events','list','事件记录','选择来源设备，查看脱敏详情')+
+      info('此浏览器每台设备保留最近 120 条提醒及已读状态。清除站点数据将移除本地副本，重新连接会从设备补取最近记录。'));
   }
-
-  async function renderWebhooksTab() {
-    const body = document.getElementById('evModalBody');
-    if (!body) return;
-    if (!cachedHooks.length) {
-      body.innerHTML = ui().skeletonList(['68%', '54%']);
-    }
-    let data;
+  function testResult(s) {if($('ncTest'))$('ncTest').textContent=s;}
+  async function test() {
+    const p=prefs(), el=document.querySelector('[data-nc=test]');
+    if(el?.disabled || !p.enabled)return;
+    if(el)el.disabled=true;
     try {
-      data = await fetch('/api/webhooks').then((r) => r.json());
-      if (activeSubTab !== 'webhooks') return;
-    } catch (e) {
-      if (activeSubTab !== 'webhooks') return;
-      body.innerHTML = ui().emptyState({ icon: 'warn', title: '读取 Webhook 列表失败', compact: false });
+      banner(null,'测试提醒','点击验证应用内打开',true);
+      testResult('已显示应用内提醒，正在核对系统通道…');
+      const sys=p.system?await Promise.race([sendSystem({id:'test-'+Date.now()},p,true),new Promise(r=>setTimeout(()=>r('系统结果待核对'),5000))]):'系统通知未开启';
+      testResult('应用内已显示 · '+sys+'。独立推送需在高级设置中选定目的地后单独测试。');
+    } finally {if(el)el.disabled=false;}
+  }
+
+  function events(n=current()) {
+    streamNode=n;
+    const body=panel('noticeStream','事件记录',
+      '<div class="nc-tools"><select class="ctl-select" id="ncEventNode" aria-label="来源设备">'+
+      devices().map(x=>`<option value="${esc(x)}"${x===n?' selected':''}>${esc(name(x))}</option>`).join('')+
+      '</select><select class="ctl-select" id="ncType" aria-label="筛选类型">'+
+      [['','全部事件'],['session.turn.','执行'],['session.interaction.','交互'],['node.','设备'],['bridge.','系统'],['webhook.','回调']]
+        .map(([k,t])=>`<option value="${k}">${t}</option>`).join('')+
+      '</select>'+ib('reloadStream','refresh','同步事件')+'</div><small role="status" id="ncStreamState"></small>'+
+      '<div id="ncNew" hidden>'+btn('latest','有新记录，回到顶部','tonal')+'</div><div id="ncEvents"></div>');
+    $('ncEventNode').onchange=e=>events(e.target.value);
+    $('ncType').onchange=()=>updateStream(true);
+    body.scrollTop=0;updateStream(true);refreshUI();syncNode(n);
+  }
+  function updateStream(force=false) {
+    if(!isOpen('noticeStream'))return;
+    const host=$('ncEvents'), body=$body('noticeStream');
+    const list=source(streamNode).events.filter(e=>e.type.startsWith($('ncType').value));
+    if(!force && (body.scrollTop>40 || host.querySelector('details[open]') || host.contains(document.activeElement))) {
+      if(list[0]?.id!==host._first)$('ncNew').hidden=false;
       return;
     }
-    const hooks = data.webhooks || [];
-    cachedHooks = hooks;
-    const modes = data.payload_modes || ['cloudevents', 'feishu', 'slack', 'bark', 'ntfy'];
-    const editingHook = editingHookId ? hooks.find((h) => h.id === editingHookId) : null;
-    if (editingHookId && !editingHook) editingHookId = '';
-
-    const activePatterns = new Set((editingHook && editingHook.events) || ['*']);
-    const formOpen = Boolean(editingHook || !hooks.length);
-    const formTitle = editingHook ? `编辑 Webhook · ${editingHook.name || editingHook.id}` : '添加 HTTP Webhook';
-
-    const presetsHtml = PRESET_FILTERS.map(([val, lbl, desc]) => ui().checkbox({
-      card: true,
-      name: 'whPreset',
-      value: val,
-      label: lbl,
-      desc,
-      checked: activePatterns.has(val),
-    })).join('');
-
-    const secPlaceholder = editingHook && editingHook.has_secret
-      ? `已设置 (${editingHook.secret_preview || 'HMAC'}) · 留空保持不变`
-      : '留空表示不签名（请求头 X-AgentBridge-Signature-256）';
-
-    const hooksHtml = hooks.map((h) => {
-      const st = h.stats || {};
-      const lastAgo = st.last_ts_ms ? (ui().formatAgo ? ui().formatAgo(st.last_ts_ms) : fmtTime(st.last_ts_ms)) : '';
-      const lastStatusStr = st.last_status != null
-        ? `最近 HTTP ${st.last_status}${lastAgo ? ' (' + lastAgo + ')' : ''}`
-        : '尚无投递记录';
-      const deliveries = Array.isArray(h.recent_deliveries) ? h.recent_deliveries.slice(0, 5) : [];
-      const dlvHtml = deliveries.length
-        ? `<details class="ev-wh-dlv"><summary>最近 ${deliveries.length} 条投递记录</summary><div class="ev-wh-dlv-list">` +
-          deliveries.map((dlv) => {
-            const stText = dlv.ok ? `HTTP ${dlv.status}` : (dlv.error || `HTTP ${dlv.status || 'ERR'}`);
-            return `<div class="ev-wh-dlv-row"><span>${esc(dlv.eventType || '')}</span><span>${esc(stText)} · ${dlv.latencyMs || 0}ms</span></div>`;
-          }).join('') +
-          `</div></details>`
-        : '';
-
-      return (
-        `<div class="ev-card ev-wh-card" data-whid="${esc(h.id)}">` +
-        `<div class="ev-card-head">` +
-        `<div class="ev-card-title"><strong>${esc(h.name)}</strong>${ui().badge({ text: h.payload_mode || 'cloudevents' })}${h.has_secret ? ui().badge({ text: 'HMAC' }) : ''}</div>` +
-        `<div class="ev-card-acts">` +
-        ui().iconButton({ size: 'sm', icon: 'exec', iconSize: 14, title: '发送测试事件', ariaLabel: '测试回调', attrs: `data-test="${esc(h.id)}"` }) +
-        ui().iconButton({ size: 'sm', icon: 'edit', iconSize: 14, title: '编辑配置', ariaLabel: '编辑回调', attrs: `data-edit="${esc(h.id)}"` }) +
-        `<label class="upd-toggle sm" title="${h.enabled ? '停用回调' : '启用回调'}"><input type="checkbox" data-toggle="${esc(h.id)}"${h.enabled ? ' checked' : ''} aria-label="${h.enabled ? '停用回调' : '启用回调'}"><span class="upd-slider"></span></label>` +
-        ui().iconButton({ size: 'sm', variant: 'danger', icon: 'trash', iconSize: 14, title: '删除回调', ariaLabel: '删除回调', attrs: `data-del="${esc(h.id)}"` }) +
-        `</div></div>` +
-        `<div class="ev-wh-url">${esc(h.url)}</div>` +
-        `<div class="ev-wh-meta">` +
-        `<span>事件: ${esc((h.events || ['*']).join(', '))}</span>` +
-        `<span>成功 ${st.ok_count || 0} / 失败 ${st.fail_count || 0}</span>` +
-        `<span>${esc(lastStatusStr)}${st.last_error ? ' · ' + esc(st.last_error) : ''}</span>` +
-        `</div>` +
-        dlvHtml +
-        `</div>`
-      );
-    }).join('');
-
-    body.innerHTML =
-      `<details id="whCreateBox" class="ev-wh-form"${formOpen ? ' open' : ''}>` +
-      `<summary>${esc(formTitle)}</summary>` +
-      `<div class="ev-wh-form-body">` +
-      `<div class="ab-field"><label for="whName">名称</label><input id="whName" value="${esc(editingHook ? editingHook.name : '')}" placeholder="例如：飞书值守群 / Bark 手机推送"></div>` +
-      `<div class="ab-field"><label for="whUrl">回调地址 (HTTP / HTTPS)</label><input id="whUrl" type="url" value="${esc(editingHook ? editingHook.url : '')}" placeholder="https://example.com/hook"></div>` +
-      `<div class="ab-field"><label for="whMode">负载格式</label><select id="whMode">${modes.map((m) => `<option value="${esc(m)}"${editingHook && editingHook.payload_mode === m ? ' selected' : ''}>${esc(PAYLOAD_MODE_LABELS[m] || m)}</option>`).join('')}</select></div>` +
-      `<div class="ab-field"><label>订阅事件过滤</label><div id="whPresets" class="ab-chk-grid">${presetsHtml}</div></div>` +
-      `<div class="ab-field"><label for="whSecret">HMAC-SHA256 签名密钥（可选）</label><div class="ev-wh-sec-row"><input id="whSecret" placeholder="${esc(secPlaceholder)}">${ui().iconButton({ id: 'whGenSec', size: 'sm', icon: 'shuffle', iconSize: 14, title: '随机生成密钥', ariaLabel: '随机生成密钥' })}</div></div>` +
-      `<div class="ev-wh-form-acts">` +
-      (editingHook ? ui().button({ id: 'whCancelEditBtn', label: '取消' }) : '') +
-      ui().button({ id: 'whCreateBtn', label: editingHook ? '保存修改' : '保存', variant: 'primary' }) +
-      `</div></div></details>` +
-      `<div id="whListWrap">${hooksHtml || ui().emptyState({ icon: 'bell', title: '尚未配置 Webhook', subtitle: '支持飞书、Slack、Bark、ntfy 及标准 CloudEvents 回调（协议详见 docs/WEBHOOK_PROTOCOL.md）', compact: false })}</div>`;
-
-    // Enforce smart mutual toggle between '*' (all) and specific event patterns
-    const presetInputs = Array.from(document.querySelectorAll('#whPresets input[type="checkbox"]'));
-    presetInputs.forEach((inp) => {
-      inp.onchange = () => {
-        if (inp.value === '*' && inp.checked) {
-          presetInputs.forEach((other) => {
-            if (other !== inp && other.checked) {
-              other.checked = false;
-              other.closest('.ab-chk-card')?.classList.remove('is-checked');
-            }
-          });
-        } else if (inp.value !== '*' && inp.checked) {
-          const allBox = presetInputs.find((x) => x.value === '*');
-          if (allBox && allBox.checked) {
-            allBox.checked = false;
-            allBox.closest('.ab-chk-card')?.classList.remove('is-checked');
-          }
-        }
-      };
-    });
-
-    document.getElementById('whGenSec').onclick = () => {
-      document.getElementById('whSecret').value = genSecret();
-    };
-
-    const cancelEditBtn = document.getElementById('whCancelEditBtn');
-    if (cancelEditBtn) {
-      cancelEditBtn.onclick = () => {
-        editingHookId = '';
-        renderWebhooksTab();
-      };
+    $('ncNew').hidden=true;
+    host._first=list[0]?.id;
+    const rows=new Map(Array.from(host.children,el=>[el._event?.id,el]));
+    let i=0;
+    for(const r of list) {
+      let el=rows.get(r.id);
+      if(!el) {
+        el=document.createElement('details');el._event=r;
+        const copy=JSON.stringify({source:'设备序号 '+(devices().indexOf(streamNode)+1),seq:r.seq,type:r.type,
+          time:fmt(r.ts),agent:r.agent||undefined,durationMs:r.durationMs||undefined},null,2);
+        el.innerHTML=`<summary><strong>${esc(eventLabel(r))}</strong><small>${esc([fmt(r.ts),agents[r.agent]].filter(Boolean).join(' · '))}</small></summary>`+
+          '<pre tabindex="0">'+esc(copy)+'</pre><div class="nc-tools">'+btn('copy','复制脱敏内容')+(r.sessionId?btn('origin','查看会话'):'')+'</div>';
+      }
+      if(host.children[i]!==el)host.insertBefore(el,host.children[i]||null);
+      rows.delete(r.id);i++;
     }
+    for(const el of rows.values()) el.remove();
+    if(!i)host.innerHTML=info('当前筛选暂无事件记录');
+  }
 
-    document.getElementById('whCreateBtn').onclick = async () => {
-      const checked = presetInputs.filter((el) => el.checked).map((el) => el.value);
-      const urlVal = document.getElementById('whUrl').value.trim();
-      if (!urlVal) {
-        app().toast && app().toast('请输入回调 URL');
+
+  // Server callbacks run on the gateway, independent of device scope and browser quiet hours.
+  const hooks=new Map(), hookLocks=new Set();
+  let hookEpoch=0, patterns=[], modes=[], editable=true, pendingCreate=false;
+  const hostName = h=>{try{return new URL(h.url).host}catch{return '地址不可用'}};
+  const status = d=>d?.ok?'已接受 · HTTP '+d.status:d?.status?'失败 · HTTP '+d.status:'未收到响应';
+  const recent = h=>h.recent_deliveries?.[0]?status(h.recent_deliveries[0]):'暂无投递';
+  const summary = h=>(h.events||['*']).map(k=>k==='*'?'所有事件':EVENT_LABELS[k]||k).join('、');
+  const hookMsg = text=>{if($('ncHookMsg'))$('ncHookMsg').textContent=text;};
+  async function request(path,body) {
+    return app().api('/api/webhooks'+path,{nodeId:'local',cache:'no-store',signal:AbortSignal.timeout?.(15000),
+      ...(body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});
+  }
+  function drawHooks() {
+    const area=$('ncHooks');
+    if(!area)return;
+    const y=$body('noticeHooks').scrollTop;
+    area.innerHTML=Array.from(hooks.values(),(h,i)=>
+      `<div class="nc-hook" data-hook="${esc(h.id)}"><strong>${esc(h.name)}</strong>`+
+      `<small>${esc(hostName(h))} · ${esc(h.payload_mode)} · ${esc(recent(h))}</small>`+
+      `<details><summary>事件与投递记录</summary>${info(summary(h))}`+
+      (h.recent_deliveries||[]).map(d=>info(fmt(d.ts_ms)+' · '+(EVENT_LABELS[d.eventType]||'回调')+' · '+status(d))).join('')+
+      '</details><div class="nc-tools">'+toggle('ncHook'+i,h.enabled?'已启用':'已停用',h.enabled)+
+      (editable?ib('edit','edit','编辑回调')+ib('testHook','exec','测试回调')+ib('delete','trash','删除回调'):'只读')+'</div></div>').join('')||info('尚未配置独立推送');
+    area.querySelectorAll('[data-hook]').forEach(el=>{
+      el.querySelectorAll('input,button').forEach(c=>c.disabled=!editable||hookLocks.has(el.dataset.hook));
+      el.querySelector('input').onchange=e=>modify(hooks.get(el.dataset.hook),'toggle',e.target);
+    });
+    document.querySelector('#noticeHooks [data-nc="newHook"]').disabled=!editable||pendingCreate;
+    $body('noticeHooks').scrollTop=y;
+  }
+  async function listHooks(reopen=true) {
+    if(reopen)panel('noticeHooks','独立推送',info('本机服务端发送 Webhook。网页静音、免打扰和关闭浏览器都不会停用回调。')+
+      '<div class="nc-tools"><span id="ncHookMsg" role="status"></span>'+ib('reloadHooks','refresh','刷新回调')+'</div><div id="ncHooks"></div>',
+      ib('newHook','plus','新增回调'));
+    const epoch=++hookEpoch;
+    document.querySelector('#noticeHooks [data-nc="newHook"]').disabled=true;
+    hookMsg('正在读取…');
+    try {
+      const j=await request('');
+      if(!j?.ok || !Array.isArray(j.webhooks)) throw Error();
+      if(epoch!==hookEpoch)return;
+      editable=j.readOnly!==true && j.canEdit!==false;
+      patterns=j.event_types||[];modes=j.payload_modes||Object.keys(PAYLOAD_MODE_LABELS);
+      hooks.clear();for(const h of j.webhooks)hooks.set(h.id,h);
+      pendingCreate=false;
+      drawHooks(); hookMsg(editable?'':'没有编辑权限，仅可查看');
+      return true;
+    } catch { if(epoch===hookEpoch)hookMsg('读取失败，请检查连接或管理权限。');return false; }
+  }
+  async function modify(h,action,el) {
+    if(!editable||!h||hookLocks.has(h.id))return;
+    const target=h.name+' · '+hostName(h);
+    const confirmText=action==='testHook'?`向 ${target} 发送一次 webhook.test？\n样例　Agent Bridge 测试回调 · 不含会话数据`:
+      action==='delete'?`删除 ${target}？\n删除后不会再发送新事件。`:el.checked?'向 '+target+' 启用回调？\n'+summary(h):'';
+    if(confirmText && !window.confirm(confirmText)) {
+      if(action==='toggle')el.checked=h.enabled;
+      return;
+    }
+    hookLocks.add(h.id); ++hookEpoch;
+    el.closest('[data-hook]').querySelectorAll('button,input').forEach(c=>c.disabled=true);
+    const pos=Array.from(hooks.keys()).indexOf(h.id);
+    let msg;
+    try {
+      const j=await request(action==='testHook'?'/test':action==='delete'?'/delete':'/update',
+        {id:h.id,...action==='toggle'?{enabled:el.checked}:{}});
+      if(action==='testHook' && j?.delivery)msg=status(j.delivery)+'。接收服务的响应无法确认手机是否已读。';
+      else if(!j?.ok)msg='操作失败，请核对配置与管理权限。';
+      else msg=action==='delete'?'已删除回调':'启用状态已更新';
+    } catch {msg='结果待核对，请检查投递记录或配置。';}
+    finally {
+      hookLocks.delete(h.id);
+      if(!await listHooks(false))drawHooks();
+      hookMsg(msg);
+      if(isOpen('noticeHooks')&&!isOpen('noticeEdit')){
+        const elements=Array.from($('ncHooks').querySelectorAll('input'));
+        (elements[Math.min(pos,elements.length-1)]||document.querySelector('#noticeHooks [data-nc=newHook]')).focus({preventScroll:true});
+        app().toast(msg);
+      }
+    }
+  }
+  function editHook(h) {
+    if(!editable||pendingCreate)return;
+    const active=new Set(h?.events||['session.interaction.permission','session.turn.failed']);
+    const options=new Map([['*','所有事件，含以后新增的类型'],...patterns.map(k=>[k.type,EVENT_LABELS[k.type]||k.desc])]);
+    for(const k of active)if(!options.has(k))options.set(k,k);
+    const fields=Array.from(options,([v,t])=>check('whPattern',v,t,active.has(v))).join('');
+    const body=panel('noticeEdit',h?'编辑回调':'新增回调',
+      '<form id="ncForm" autocomplete="off"><label class="nc-field">名称'+
+      `<input id="whName" maxlength="80" class="ctl-input" required value="${esc(h?.name||'')}"></label>`+
+      (h?toggle('whReplace','替换地址',false,hostName(h)+' · 已隐藏完整地址'):'')+
+      `<label id="whUrlBox" class="nc-field"${h?' hidden':''}>回调地址<input class="ctl-input" id="whUrl" type="url" placeholder="https://" autocomplete="off"></label>`+
+      '<label class="nc-field">负载格式<select class="ctl-select" id="whMode">'+
+      modes.map(m=>`<option value="${esc(m)}"${m===h?.payload_mode?' selected':''}>${esc(PAYLOAD_MODE_LABELS[m]||m)}</option>`).join('')+
+      '</select></label><small id="whExample"></small>'+section('订阅范围')+
+      '<div class="nc-tools">'+btn('selectAll','全选现有事件')+btn('clearAll','清空')+'</div><div class="nc-grid">'+fields+
+      '</div><small id="whSelection"></small>'+section('签名密钥')+
+      '<label class="nc-field">'+(h?.has_secret?'已有密钥，留空沿用':'可选，接收端需同步设置')+
+      '<input type="password" class="ctl-input" id="whSecret" maxlength="256" autocomplete="new-password"></label>'+
+      '<div class="nc-tools">'+btn('show','显示')+btn('generate','随机生成')+btn('copySecret','复制密钥')+'</div>'+
+      toggle('whEnabled','启用回调',h?.enabled??true)+'<p id="whError" role="alert"></p>'+
+      '<div class="nc-tools">'+btn('close','取消')+btn('save',h?'保存修改':'保存','primary')+'</div></form>');
+    const all=()=>Array.from(body.querySelectorAll('[name=whPattern]'));
+    const selected=()=>all().filter(el=>el.checked).map(el=>el.value);
+    const message=$('whError');
+    const saveButton=body.querySelector('[data-nc=save]');
+    function changes(e) {
+      const target=e?.target;
+      if(target?.name==='whPattern'&&target.checked) {
+        const star=target.value==='*';
+        all().forEach(x=>{if(star!==(x.value==='*'))x.checked=false;});
+      }
+      if(h)$('whUrlBox').hidden=!$('whReplace').checked;
+      $('whExample').textContent='示例　'+({cloudevents:'{"type":"session.turn.completed","data":{…}}',
+        feishu:'飞书文本消息 · 回合完成',slack:'Slack 文本消息 · 回合完成',ntfy:'ntfy 文本通知 · 回合完成',
+        bark:'Bark 标题与正文 · 回合完成'})[$('whMode').value];
+      const s=selected();
+      $('whSelection').textContent=s.length?'将发送 '+summary({events:s}):'请至少选择一种事件';
+      saveButton.disabled=!s.length;
+    }
+    for(const action of ['selectAll','clearAll'])body.querySelector('[data-nc='+action+']').onclick=()=>{
+      all().forEach(el=>el.checked=action==='selectAll'&&el.value!=='*'&& !el.value.includes('*'));changes();
+    };
+    $('ncForm').onchange=changes;
+    $('ncForm').onsubmit=e=>{e.preventDefault();saveButton.click();};
+    changes();
+    saveButton.onclick=async()=>{
+      const payload={name:$('whName').value.trim(),enabled:$('whEnabled').checked,events:selected(),payload_mode:$('whMode').value};
+      if(h)payload.id=h.id;
+      if(!payload.name){message.textContent='请输入名称';$('whName').focus();return;}
+      if(!h||$('whReplace').checked) {
+        payload.url=$('whUrl').value.trim();
+        let u;
+        try{u=new URL(payload.url);} catch {}
+        if(!u||!['http:','https:'].includes(u.protocol)||!u.hostname||u.hash) {
+          message.textContent='请输入有效的 HTTP 或 HTTPS 地址，移除片段标识。';$('whUrl').focus();return;
+        }
+        if(Array.from(hooks.values()).some(k=>k.id!==h?.id && new URL(k.url).href===u.href)){
+          message.textContent='已存在相同的回调地址。';$('whUrl').focus();return;
+        }
+      }
+      const secret=$('whSecret').value.trim();
+      if(secret)payload.secret=secret;
+      if(payload.enabled&&!window.confirm('确认启用 '+hostName(payload.url?payload:h)+' 的回调？\n'+summary(payload)))return;
+      const form=$('ncForm');
+      if(form.inert || pendingCreate)return;
+      form.inert=true;saveButton.disabled=true;message.textContent='正在保存…';
+      let result,confirmed=false;
+      try {
+        result=await request(h?'/update':'',payload);
+        confirmed=!!result?.ok;
+        if(!confirmed)message.textContent='未保存，请检查配置和管理权限。';
+      } catch {
+        if(!h) pendingCreate=true;
+        const ok=await listHooks(false);
+        if(ok)pendingCreate=false;
+        message.textContent='未收到保存回执，请先核对回调列表。';
+        if(ok&&!h&&Array.from(hooks.values()).some(k=>k.url===payload.url))confirmed=true;
+      } finally { form.inert=false;saveButton.disabled=pendingCreate; }
+      if(!confirmed)return;
+      if(isOpen('noticeEdit') && form.isConnected)window.closeModal('noticeEdit');
+      await listHooks(false);
+      const id=result?.webhook?.id || h?.id;
+      const target=Array.from($('ncHooks').children).find(el=>el.dataset.hook===id);
+      if(isOpen('noticeHooks'))target?.querySelector('input')?.focus();
+      hookMsg('已同步回调列表');
+    };
+  }
+  function handle(id,a,el) {
+    const h=hooks.get(el.closest('[data-hook]')?.dataset.hook);
+    switch(a) {
+      case 'notice':return jump(el._record);
+      case 'read':return mark(displayed);
+      case 'refresh':if(navigator.onLine===false)return app().toast('设备离线，请检查网络');el.disabled=true;window.BridgeInbox?.refresh();return refreshNodes(false,visible());
+      case 'prefs':return preferences();
+      case 'advanced':return advanced();
+      case 'hooks':return listHooks();
+      case 'reloadHooks':return listHooks(false);
+      case 'newHook':return editHook();
+      case 'edit':return editHook(h);
+      case 'delete':case 'testHook':return modify(h,a,el);
+      case 'show': {
+        const pass=$('whSecret').type==='password';$('whSecret').type=pass?'text':'password';
+        el.querySelector('span').textContent=pass?'隐藏':'显示';return;
+      }
+      case 'generate': {
+        if($('whSecret').value&&!confirm('覆盖刚输入的新密钥？'))return;
+        try {
+          const secret=Array.from(crypto.getRandomValues(new Uint8Array(24)),b=>b.toString(16).padStart(2,'0')).join('');
+          $('whSecret').value=secret;$('whError').textContent='保存后请同步更新接收端密钥。';
+        }catch{$('whError').textContent='当前环境无法生成密钥。';}
         return;
       }
-      const secVal = document.getElementById('whSecret').value.trim();
-      const bodyPayload = {
-        name: document.getElementById('whName').value.trim(),
-        url: urlVal,
-        payload_mode: document.getElementById('whMode').value,
-        events: checked.length ? checked : ['*'],
-      };
-      if (editingHook) {
-        bodyPayload.id = editingHook.id;
-        if (secVal) bodyPayload.secret = secVal;
-      } else {
-        bodyPayload.secret = secVal;
-        bodyPayload.enabled = true;
-      }
-      const btn = document.getElementById('whCreateBtn');
-      btn.disabled = true;
-      try {
-        const endpoint = editingHook ? '/api/webhooks/update' : '/api/webhooks';
-        const j = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(bodyPayload),
-        }).then((r) => r.json());
-        if (j && j.ok) {
-          app().toast && app().toast(editingHook ? 'Webhook 配置已更新' : '已添加 Webhook');
-          editingHookId = '';
-          renderWebhooksTab();
-        } else {
-          app().toast && app().toast((j && j.error) || '保存失败');
-        }
-      } catch (e) {
-        app().toast && app().toast('网络异常');
-      } finally {
-        btn.disabled = false;
-      }
-    };
-
-    body.querySelectorAll('button[data-test]').forEach((b) => {
-      b.onclick = async () => {
-        const origHtml = b.innerHTML;
-        b.disabled = true;
-        b.innerHTML = ui().icon('spin', { size: 14, strokeWidth: 2 });
-        b.classList.add('spinning');
-        try {
-          const j = await fetch('/api/webhooks/test', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: b.dataset.test }),
-          }).then((r) => r.json());
-          const dlv = j && j.delivery;
-          app().toast && app().toast(
-            j && j.ok ? `回调成功: HTTP ${dlv && dlv.status} (${dlv && dlv.latencyMs}ms)`
-              : `回调失败: ${(dlv && dlv.error) || (j && j.error) || 'HTTP 异常'}`
-          );
-          renderWebhooksTab();
-        } catch (e) {
-          app().toast && app().toast('测试请求异常');
-        } finally {
-          if (b.isConnected) {
-            b.disabled = false;
-            b.classList.remove('spinning');
-            b.innerHTML = origHtml;
-          }
-        }
-      };
-    });
-
-    body.querySelectorAll('button[data-edit]').forEach((b) => {
-      b.onclick = () => {
-        editingHookId = b.dataset.edit || '';
-        renderWebhooksTab();
-      };
-    });
-
-    body.querySelectorAll('input[data-toggle]').forEach((chk) => {
-      chk.onchange = async () => {
-        const wid = chk.dataset.toggle;
-        const enabled = !!chk.checked;
-        chk.disabled = true;
-        try {
-          await fetch('/api/webhooks/update', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: wid, enabled }),
-          });
-          app().toast && app().toast(enabled ? '已启用回调' : '已停用回调');
-          renderWebhooksTab();
-        } catch (e) {
-          chk.disabled = false;
-          chk.checked = !enabled;
-          app().toast && app().toast('切换状态失败');
-        }
-      };
-    });
-
-    body.querySelectorAll('button[data-del]').forEach((b) => {
-      b.onclick = async () => {
-        b.disabled = true;
-        await fetch('/api/webhooks/delete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: b.dataset.del }),
-        });
-        if (editingHookId === b.dataset.del) editingHookId = '';
-        app().toast && app().toast('已删除');
-        renderWebhooksTab();
-      };
-    });
-  }
-
-  function renderModalBody() {
-    renderTabsHeader();
-    if (shouldKeepEventStream()) startGlobalEventStream();
-    else stopGlobalEventStream();
-    if (activeSubTab === 'notify') {
-      renderNotifyTab();
-    } else if (activeSubTab === 'history') {
-      document.getElementById('evModalBody').innerHTML = '<section id="ixHistory" aria-label="通知历史"></section>';
-      window.BridgeInbox?.mountHistory();
-    } else if (activeSubTab === 'webhooks') {
-      renderWebhooksTab();
-    } else {
-      ensureInitialEvents().then(renderStreamTab);
+      case 'copySecret':if($('whSecret').value)app().copyPlainText($('whSecret').value,'已复制新密钥');return;
+      case 'preview':return feedback(prefs()).then(s=>app().toast(s||'已请求预览选中的反馈'));
+      case 'test':return test();
+      case 'events':return events();
+      case 'latest':$body(id).scrollTop=0;return updateStream(true);
+      case 'reloadStream':return syncNode(streamNode);
+      case 'copy':return app().copyPlainText(el.closest('details').querySelector('pre').textContent,'已复制脱敏内容');
+      case 'origin':return jump(el.closest('details')._event);
     }
   }
-
-  window.openEventsModal = function (tabName) {
-    if (['notify','history','webhooks','stream'].includes(tabName)) {
-      activeSubTab = tabName;
-    } else if (tabName === 'docs') {
-      activeSubTab = 'webhooks';
-    }
-    const modal = document.getElementById('eventsModal');
-    if (!modal) return;
-    window.openModal('eventsModal');
-    renderModalBody();
+  window.openEventsModal = tab => {
+    if(tab==='notify')preferences();
+    else if(tab==='webhooks'||tab==='docs')listHooks();
+    else if(tab==='stream')events();
+    else historyPanel();
   };
-
-  window.closeEventsModal = function () {
-    window.closeModal('eventsModal');
-    if (!shouldKeepEventStream()) stopGlobalEventStream();
-  };
-
-  window.BridgeWebhooks = {
-    init() {
-      if (shouldKeepEventStream()) startGlobalEventStream();
-    },
-    open: window.openEventsModal,
-    close: window.closeEventsModal,
-    notifyRemote: (nodeId, item) => dispatchNotification({ id: item.id, type: item.type, data: item }, { nodeId }),
-    accepts: (type) => isEventEnabledByPrefs(type, loadPrefs()),
-    triggerTestNotification,
-    _detectNotificationEnvForTest: detectNotificationEnv,
-  };
+  window.closeEventsModal = () => window.closeModal('eventsModal');
+  function init() {
+    if(IS_EMBEDDED||initialized)return;
+    initialized=true;
+    const start=()=>{foregroundAt=Date.now();refreshNodes();syncStream();};
+    document.addEventListener('visibilitychange',()=>{if(!document.hidden)start();});
+    window.addEventListener('online',start);
+    window.addEventListener('offline',()=>{for(const b of buckets.values())b.stale=true;refreshUI();syncStream();});
+    window.addEventListener('storage',e=>{
+      if(e.key===NOTIFY_PREFS_KEY){localPrefs=null;syncStream();}
+      if(e.key?.startsWith('ab:notifications:read:')){readCache.clear();refreshUI();}
+    });
+    syncStream();refreshUI();
+    if(queuedTarget)setTimeout(()=>activate(queuedTarget),0);
+    if(prefs().enabled)setTimeout(()=>refreshNodes(),1800);
+    let last=0;
+    setInterval(()=>{
+      refreshUI();
+      const p=prefs();
+      if(p.enabled && (p.system||!document.hidden) && Date.now()-last>(app().isWeakNetwork()?45000:18000)) {
+        last=Date.now();
+        refreshNodes(true,subscriptions(p).filter(n=>!evSource||n!==evSource._node||evSource.readyState!==1));
+      }
+    },5000);
+  }
+  window.BridgeWebhooks={init,open:openEventsModal,close:closeEventsModal,ingest,ingestReviews,refresh:refreshUI,
+    notifyRemote:(n,x)=>collect(n,[x],{live:true}),
+    accepts:type=>prefs().scopes.some(k=>CATEGORIES[k][1]===type),
+    triggerTestNotification:test,_detectNotificationEnvForTest:detectNotificationEnv};
 })();

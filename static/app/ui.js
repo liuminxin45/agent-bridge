@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '7.22';
+  const VERSION = '7.23';
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
@@ -670,6 +670,74 @@
     },
   };
 
+  // Local pointer capture keeps panning and pinch zoom inside the image viewer.
+  function imageGestures(img) {
+    const pointers = new Map();
+    let scale = 1, x = 0, y = 0, moved = false, first = null, lastTap = null;
+    const clamp = (n, limit) => Math.max(-limit, Math.min(limit, n));
+    const paint = () => {
+      scale = Math.max(1,Math.min(6,scale));
+      x = clamp(x, (scale-1)*img.clientWidth/2);
+      y = clamp(y, (scale-1)*img.clientHeight/2);
+      img.style.transform = 'translate3d('+x+'px,'+y+'px,0) scale('+scale+')';
+      img.style.cursor = scale === 1 ? 'zoom-in' : pointers.size ? 'grabbing' : 'grab';
+    };
+    function measure() {
+      const [a,b=a] = [...pointers.values()];
+      return {x:(a.x+b.x)/2,y:(a.y+b.y)/2,d:Math.max(1,Math.hypot(a.x-b.x,a.y-b.y))};
+    }
+    const zoom = (factor, p, to=p) => {
+      const rect = img.getBoundingClientRect();
+      const ratio = Math.max(1, Math.min(6,scale*factor)) / scale;
+      x += to.x - p.x + (1-ratio)*(p.x-rect.left-rect.width/2);
+      y += to.y - p.y + (1-ratio)*(p.y-rect.top-rect.height/2);
+      scale *= ratio; paint();
+    };
+    img.draggable = false;
+    img.tabIndex = 0;
+    img.style.touchAction = 'none';
+    img.onclick = e => e.stopPropagation();
+    img.onpointerdown = e => {
+      if (e.button || pointers.size > 1) return;
+      e.stopPropagation();
+      img.setPointerCapture(e.pointerId);
+      first = {x:e.clientX,y:e.clientY};
+      moved = pointers.size > 0;
+      pointers.set(e.pointerId,first);
+    };
+    img.onpointermove = e => {
+      if (!pointers.has(e.pointerId)) return;
+      const prev = measure();
+      pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+      const next = measure();
+      moved ||= Math.hypot(e.clientX-first.x,e.clientY-first.y)>5;
+      if (moved) zoom(next.d/prev.d,prev,next);
+    };
+    img.onpointercancel = img.onlostpointercapture = e => pointers.delete(e.pointerId);
+    img.onpointerup = e => {
+      if (!pointers.delete(e.pointerId)) return;
+      if (!moved && !pointers.size) {
+        const now = performance.now();
+        if (lastTap && now-lastTap.t < 350 && Math.hypot(first.x-lastTap.x,first.y-lastTap.y)<28) {
+          zoom(scale > 1 ? 1/scale : 2.5,first); lastTap = null;
+        } else lastTap = {...first,t:now};
+      } else lastTap = null;
+      paint();
+    };
+    img.onkeydown = e => {
+      if (!['+','=','-','0','Enter','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) return;
+      e.preventDefault();
+      if (e.key === '0') scale = 1;
+      else if (e.key === 'Enter') scale = scale > 1 ? 1 : 2.5;
+      else if (e.key.startsWith('Arrow')) {
+        x += e.key === 'ArrowLeft' ? 40 : e.key === 'ArrowRight' ? -40 : 0;
+        y += e.key === 'ArrowUp' ? 40 : e.key === 'ArrowDown' ? -40 : 0;
+      } else scale *= e.key === '-' ? .8 : 1.25;
+      paint();
+    };
+    paint();
+  }
+
   const lightbox = {
     open(src, opts) {
       const box = document.getElementById('imgLightbox');
@@ -721,19 +789,37 @@
           copyBtn.onclick = (e) => { e.stopPropagation(); o.onCopy(); };
         }
       }
+      box.querySelector('.lb-retry')?.remove();
+      if (!box.classList.contains('on')) box._origin = document.activeElement;
+      img.hidden = false;
+      img.alt = String(o.name || '图片预览');
+      img.setAttribute('aria-description','双击或按回车切换缩放，放大后可拖动或用方向键平移');
       img.onerror = () => {
-        if (!box.classList.contains('on')) return;
-        lightbox.close();
-        toast('图片无法加载或不在允许预览的目录内');
+        if (!box.classList.contains('on') || box.querySelector('.lb-retry')) return;
+        img.hidden = true;
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'ab-btn tonal lb-retry';
+        retry.textContent = '图片未加载，点击重试';
+        retry.onclick = () => { retry.remove(); img.hidden = false; img.src = src; img.focus(); };
+        box.appendChild(retry);
+        retry.focus({preventScroll:true});
       };
       img.src = src;
       box.classList.add('on');
+      imageGestures(img);
+      img.focus({preventScroll:true});
     },
     close() {
       const box = document.getElementById('imgLightbox');
       const img = document.getElementById('imgLightboxEl');
-      if (box) box.classList.remove('on');
-      if (img) img.onerror = null;
+      if (box) {
+        box.classList.remove('on');
+        box.querySelector('.lb-retry')?.remove();
+        if (box._origin?.isConnected) box._origin.focus({preventScroll:true});
+        box._origin = null;
+      }
+      if (img) { img.onerror = null; img.removeAttribute('src'); img.style.transform = ''; }
     },
     isOpen() {
       const box = document.getElementById('imgLightbox');

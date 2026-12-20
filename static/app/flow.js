@@ -41,7 +41,7 @@
     const promise=rpc(n,'list').then(j=>{
       if(profile(n)!==owner) return;
       if(!Array.isArray(j.records)) return;
-      data.set(n,j.records); refreshed.set(n,Date.now());
+      data.set(n,j.records); window.BridgeWebhooks?.ingestReviews(n,j.records); refreshed.set(n,Date.now());
       for(const r of j.records) if(r.kind==='group' && r.ref==='fold') app().flowFold(n,r.agent,r.data.source,r.data.action==='open');
       for(const r of j.records) if(r.kind==='read' && r.data.seen) app().flowSeen(n,r.agent,r.sid,r.data.seen);
       invalidate();
@@ -58,7 +58,7 @@
       if(owner!==profile(c.node)) return;
       const next=rows(c.node).filter(r=>!(r.agent===c.agent && r.sid===c.sid && r.kind===kind && r.ref===ref));
       if(!j.removed && j.record) next.unshift(j.record);
-      data.set(c.node,next);
+      data.set(c.node,next); window.BridgeWebhooks?.ingestReviews(c.node,next);
       if(kind!=='read') invalidate();
     } catch(e) { refreshed.delete(c.node); throw e; }
   }
@@ -151,13 +151,22 @@
       if(active(c) && m) await app().historyJump(m);
     } finally { forced=false; remember(); }
   }
+  let within=null;
+  function searchWithin(requested) {
+    const c=ctx();
+    within=requested && c.sid?{node:c.node,agent:c.agent,sid:c.sid}:null;
+    if (within) mode='messages';
+    initFilters();
+    $('cmdInput').placeholder=within?'在此会话查找消息或附件…':'搜索设备、会话、项目和文件…';
+    $('cmdPalette').querySelector('.ab-dialog-head > span').textContent=within?'在当前会话查找':'搜索';
+  }
   let mode='all', queryTimer, controller, lastQuery='', selectedNode='', selectedAgent='', lastMode='';
   function initFilters() {
     const box=$('flowFilters');
     if(box.children.length) return;
     box.innerHTML='<div class="flow-tabs"></div><div class="flow-fields" hidden><select aria-label="搜索设备" id="flowDevice"></select><select id="flowAgent" aria-label="搜索 Agent"></select><select id="flowRole" aria-label="消息类型"><option value="">全部类型</option><option value="user">提问</option><option value="model">回复</option><option value="file">附件名</option></select><input id="flowProject" placeholder="项目" aria-label="项目"><input type="date" id="flowSince" aria-label="起始日期"></div>';
     for(const [id,label] of [['all','全部'],['messages','消息'],['save','收藏']]) {
-      const b=button(label,()=>{mode=id; renderCmdPalette();},null,'flow-tab');
+      const b=button(label,()=>{if(id==='all')searchWithin(false);mode=id; renderCmdPalette();},null,'flow-tab');
       b.dataset.mode=id; box.firstChild.append(b);
     }
     box.onchange=()=>renderCmdPalette();
@@ -193,10 +202,12 @@
     choices($('flowAgent'),[...Object.entries(labels),['*','全部 Agent']],c.agent);
     for(const el of $('flowFilters').querySelectorAll('.flow-tab')) el.setAttribute('aria-pressed',String(el.dataset.mode===mode));
     $('flowFilters').lastChild.hidden=mode==='all';
+    $('flowAgent').hidden=$('flowDevice').hidden=!!within;
     if(mode==='all' && (!q || c.web)) return false;
     if(mode!=='all') list.replaceChildren();
     const ac=controller=new AbortController(), signal=ac.signal;
-    const tab=mode==='all'?c.agent:$('flowAgent').value, n=mode==='all'?c.node:$('flowDevice').value;
+    const tab=within?.agent || (mode==='all'?c.agent:$('flowAgent').value), n=within?.node || (mode==='all'?c.node:$('flowDevice').value);
+    const targetId=within?.sid;
     const values=mode==='all'?{}:{role:$('flowRole').value,project:$('flowProject').value,since:$('flowSince').valueAsNumber || 0};
     queryTimer=setTimeout(()=>{
       if(signal.aborted) return;
@@ -208,7 +219,7 @@
         if(mode==='save') {
           load(node,true).then(()=>{
             if(signal.aborted) return;
-            const saved=rows(node).filter(r=>r.kind==='save' && (tab==='*'||tab===r.agent) &&
+            const saved=rows(node).filter(r=>r.kind==='save' && (!targetId || r.sid===targetId) && (tab==='*'||tab===r.agent) &&
               (!q || (r.data.label||'').toLowerCase().includes(q)) && (!values.since || r.data.ts>=values.since) &&
               (!values.project || (r.data.workspace||'').includes(values.project)) &&
               (!values.role || r.data.action===values.role || (values.role==='file' && r.data.message)));
@@ -223,10 +234,10 @@
           const more=async(offset=0)=>{
             const status=para(title+' · 正在搜索'); part.append(status);
             try {
-              const r=await rpc(node,'search',{agent,q,offset,...values},signal);
+              const r=await rpc(node,'search',{agent,q,offset,...values,sid:targetId},signal);
               if(signal.aborted) return;
               status.remove();
-              for(const h of r.items) part.append(result({node,agent,sid:h.sid},h));
+              for(const h of r.items) if(!targetId || h.sid===targetId) part.append(result({node,agent,sid:h.sid},h));
               if(r.more) part.append(button('更多结果',b=>{b.remove(); return more(offset+r.items.length);}));
               if(r.remaining) part.append(button('还有 '+r.remaining+' 个会话待索引，继续查找',()=>{part.replaceChildren(); return more();},title));
               else if(!r.items.length && mode!=='all') part.append(para(title+' · 无匹配消息'));
@@ -436,7 +447,8 @@
           if(!paused?.ok || !paused.queuePaused) throw Error('队列状态待核对');
         }
         if(!app().isSessionRunningState(before.live)) {report[i].textContent=title+(before.queuedMessages?.length?'队列已暂停':'没有执行中的回合'); return;}
-        const stopped=await post(app().stopPath(agent),{id});
+        if (!before.execution?.canStop || !before.execution.revision) throw Error('当前执行端未开放停止，请在原生端核对');
+        const stopped=await post(app().stopPath(agent),{id,expectedExecution:before.execution.revision});
         if(!stopped?.ok) throw Error('停止请求未确认');
         const after=await app().flowStatus(c.node,agent,id);
         report[i].textContent=title+(after?.ok && ['interrupted','idle','completed'].includes(after.live)?'已停止':'已请求停止，等待执行端确认');
@@ -563,7 +575,7 @@
     document.addEventListener('visibilitychange',()=>{if(!document.hidden && !ctx().web && !location.hash.startsWith('#web')){load(ctx().node,true).catch(()=>{}); remember();}});
     if(app() && !ctx().web && !location.hash.startsWith('#web')) load(ctx().node).catch(()=>{});
   });
-  window.BridgeFlow={load,search,sort,arrange,related,stopRelated,
+  window.BridgeFlow={load,search,searchWithin,sort,arrange,related,stopRelated,
     fold:(group,expanded)=>{const c=ctx(); mark({...c,sid:'fold.'+ref({text:group,idx:0})},'group','fold',{source:group,action:expanded?'open':'closed'}).catch(error);},
     seen:(sid,seen)=>{const c={...ctx(),sid}; mark(c,'read','latest',{...find(c,'read')?.data,seen,action:'latest'}).catch(()=>{});},decorate,actions,stream,resetReading,resume,atLatest,ref,diff,details,outline,delegate,review,pair,transfer,accepted,timing,timings,
     restoring:()=>pending || forced,

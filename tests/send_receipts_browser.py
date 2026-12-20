@@ -31,7 +31,9 @@ def verify(browser, width):
             installed = url.path == "/api/codex/health"
             return route.fulfill(json={"ok": installed, "installed": installed})
         if url.path == "/api/codex/sessions":
-            return route.fulfill(json={"ok": True, "sessions": [session]})
+            return route.fulfill(json={"ok": True, "sessions": [session,dict(session,id="other",title="另一条会话")]})
+        if url.path == "/api/codex/transcript/other":
+            return route.fulfill(json={"ok":True,"id":"other","title":"另一条会话","messages":[]})
         if url.path == "/api/codex/transcript/test":
             return route.fulfill(json={"ok": True, **session, "messages": [{"role": "model", "text": "请说明需求"}],
                                        "queuedMessages": queue})
@@ -47,6 +49,11 @@ def verify(browser, width):
             return route.fulfill(json={"ok": True, **q, **state, "result": {"id": "test"}})
         if url.path == "/api/queue":
             data = req.post_data_json
+            assert data.get("editToken")
+            if data["action"] == "edit_start":
+                state["edit_token"]=data["editToken"]
+            else:
+                assert data["editToken"]==state["edit_token"]
             if data["action"] == "edit_cancel":
                 return route.fulfill(json={"ok": True, "queuedMessages": queue})
             assert data["expectedUpdatedAt"] == 11
@@ -90,11 +97,15 @@ def verify(browser, width):
     page.evaluate("closeModal('queueModal')")
     if width >= 820:
         page.evaluate("toggleSplitPane(true)")
+        expect(page.locator("#splitInp")).to_be_hidden()
+        page.evaluate("selectSession('other')")
         page.fill("#splitInp", "分屏消息")
         page.evaluate("sendSplit()")
         assert len(sends) == 4 and sends[-1]["mid"] == checks[-1]["mid"]
         assert sends[-1]["content"] == "分屏消息"
+        assert sends[-1]["id"] == "test"
         page.evaluate("toggleSplitPane(false)")
+        page.evaluate("selectSession('test')")
     queue.append({"id": "q_1", "text": "原消息", "updatedAt": 11})
     # The first refresh may coalesce with the just-completed split send.
     page.evaluate("BridgeApp.reloadCurrentSilent()")

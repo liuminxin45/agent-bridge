@@ -1,4 +1,4 @@
-const CACHE_NAME = 'agent-bridge-shell-v7.22';
+const CACHE_NAME = 'agent-bridge-shell-v7.23';
 const PRECACHE_URLS = [
   '/',
   '/static/manifest.json',
@@ -6,27 +6,32 @@ const PRECACHE_URLS = [
   '/static/marked.min.js',
   '/static/fonts/PlusJakartaSans-latin.woff2',
   '/static/fonts/JetBrainsMono-latin.woff2',
-  '/static/brands/antigravity.svg?v=7.22',
-  '/static/brands/codex.png?v=7.22',
-  '/static/brands/workbuddy.svg?v=7.22',
-  '/static/app/ui.css?v=7.22',
-  '/static/app/theme.css?v=7.22',
-  '/static/app/idb.js?v=7.22',
-  '/static/app/ui.js?v=7.22',
-  '/static/app/cards.js?v=7.22',
-  '/static/app/remote.css?v=7.22',
-  '/static/app/inbox.css?v=7.22',
-  '/static/app/inbox.js?v=7.22',
-  '/static/app/remote.js?v=7.22',
-  '/static/qr.js?v=7.22',
-  '/static/sha256-worker.js?v=7.22',
-  '/static/app/webhooks.js?v=7.22',
-  '/static/app/mounts.js?v=7.22',
-  '/static/app/updater.js?v=7.22',
-  '/static/app/uploads.js?v=7.22',
-  '/static/app/flow.css?v=7.22',
-  '/static/app/flow.js?v=7.22',
-  '/static/app/main.js?v=7.22',
+  '/static/brands/antigravity.svg?v=7.23',
+  '/static/brands/codex.png?v=7.23',
+  '/static/brands/workbuddy.svg?v=7.23',
+  '/static/app/ui.css?v=7.23',
+  '/static/app/theme.css?v=7.23',
+  '/static/app/idb.js?v=7.23',
+  '/static/app/ui.js?v=7.23',
+  '/static/app/cards.js?v=7.23',
+  '/static/app/remote.css?v=7.23',
+  '/static/app/inbox.css?v=7.23',
+  '/static/app/inbox.js?v=7.23',
+  '/static/app/remote.js?v=7.23',
+  '/static/qr.js?v=7.23',
+  '/static/sha256-worker.js?v=7.23',
+  '/static/app/webhooks.js?v=7.23',
+  '/static/app/mounts.js?v=7.23',
+  '/static/app/updater.js?v=7.23',
+  '/static/app/uploads.js?v=7.23',
+  '/static/app/flow.css?v=7.23',
+  '/static/app/flow.js?v=7.23',
+  '/static/app/workbench.css?v=7.23',
+  '/static/app/applications.css?v=7.23',
+  '/static/app/composer.css?v=7.23',
+  '/static/app/notifications.css?v=7.23',
+  '/static/app/workbench.js?v=7.23',
+  '/static/app/main.js?v=7.23',
 ];
 
 self.addEventListener('install', (event) => {
@@ -102,15 +107,15 @@ self.addEventListener('fetch', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const d = (event.notification && event.notification.data) || {};
-  const prefix = d.nodeId && d.nodeId !== 'local' ? '@' + encodeURIComponent(d.nodeId) + '/' : '';
-  const hash = (['agy', 'codex', 'workbuddy'].includes(d.agent) && d.sessionId)
-    ? '/#' + prefix + d.agent + '/' + encodeURIComponent(d.sessionId) : '/';
+  // The same reference for cold starts and existing windows. A fragment stays off the wire.
+  const target = {id:d.id, nodeId:d.nodeId || 'local', agent:d.agent, sessionId:d.sessionId,
+    turnId:d.turnId, interactionId:d.interactionId, ts:d.ts, test:!!d.test};
+  const hash = '/#abNotice=' + encodeURIComponent(JSON.stringify(target));
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
       for (const client of clientsList) {
         if ('focus' in client && client.frameType !== 'nested' && ['/', '/index.html'].includes(new URL(client.url).pathname)) {
-          if (hash !== '/') client.postMessage({ type: 'ab:notification', nodeId: d.nodeId || 'local',
-            agent: d.agent, sessionId: d.sessionId, ts: d.ts, durationMs: d.durationMs, interactionId: d.interactionId });
+          client.postMessage({ type:'ab:notification', target });
           return client.focus();
         }
       }

@@ -30,7 +30,7 @@ SUPPORTED_EVENT_TYPES = [
     {"type": "session.turn.failed", "desc": "回合执行失败"},
     {"type": "session.turn.interrupted", "desc": "回合因异常中断并已保留半截内容"},
     {"type": "session.interaction.question", "desc": "Agent 发起交互提问卡等待输入"},
-    {"type": "session.interaction.permission", "desc": "Codex 请求人工授权"},
+    {"type": "session.interaction.permission", "desc": "Agent 请求人工授权"},
     {"type": "session.interaction.plan_ready", "desc": "Agent 提交 Plan 计划等待审批"},
     {"type": "session.interaction.resolved", "desc": "交互提问或 Plan 已被响应"},
     {"type": "node.quality.changed", "desc": "远端节点网络可达性状态变化"},
@@ -185,7 +185,7 @@ class EventBus:
         except OSError:
             pass
 
-    def emit(self, event_type, *, subject="", data=None, node_id="local"):
+    def emit(self, event_type, *, subject="", data=None, node_id="local", dispatch=True):
         """Emit an objective CloudEvents 1.0 event to persistent log, SSE subscribers, and Webhooks."""
         now_ms = int(time.time() * 1000)
         iso_time = dt.datetime.fromtimestamp(now_ms / 1000.0, TZH8).isoformat(timespec="milliseconds")
@@ -211,7 +211,7 @@ class EventBus:
             matching_hooks = [
                 copy.deepcopy(h)
                 for h in self._hooks.values()
-                if h.get("enabled") and matches_any(h.get("events") or ["*"], ev["type"])
+                if dispatch and h.get("enabled") and matches_any(h.get("events") or ["*"], ev["type"])
             ]
 
         for q, filt in subs:
@@ -365,7 +365,10 @@ class EventBus:
             hook = copy.deepcopy(self._hooks.get(wid))
         if not hook:
             raise KeyError("Webhook 不存在")
-        ev = self.emit("webhook.test", subject="webhook:" + wid, data={"webhookId": wid, "message": str(message or "")[:200]})
+        # Publish the audit record to readers without fanning out to '*' subscribers.
+        # A test is a single synchronous attempt to the selected destination only.
+        ev = self.emit("webhook.test", subject="webhook:" + wid,
+                       data={"webhookId": wid, "message": str(message or "")[:200]}, dispatch=False)
         delivery = self._deliver_once(hook, ev)
         self._record_delivery(wid, delivery)
         return {"ok": delivery["ok"], "delivery": delivery, "event": ev}

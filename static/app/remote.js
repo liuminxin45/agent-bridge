@@ -12,7 +12,7 @@
     get(key) { try { return localStorage.getItem('ab_remote_' + key) || ''; } catch { return ''; } },
     set(key, val) { try { localStorage.setItem('ab_remote_' + key, val); } catch {} },
   };
-  const label = n => ({ '家': 'Home', '公司': 'Office' })[n?.name] || n?.name || n?.id || '本机';
+  const label = n => n?.name || n?.id || '本机';
   const find = id => bridge()?.getNodeList().find(n => n.id === id);
   const name = c => label(find(c.node) || { id: c.node === 'local' ? '本机' : c.node });
   const weak = () => saving() || hooks.isWeakNetwork();
@@ -37,7 +37,7 @@
   let quality = [], slow = false, manual = storage.get('mode') === 'save', reconnects = 0, streamIssue = 0;
   let overlay = '', panelKey = '', focusFrom, handoff, lastInspector = '', show = storage.get('rail') !== 'off';
   let lastUpload, candidate = '', panelEpoch = 0, qrScript;
-  const wide = matchMedia('(min-width: 1180px)');
+  const wide = matchMedia('(min-width: 1200px)');
 
   function sample(ms) {
     quality.push(ms);
@@ -162,14 +162,17 @@
     return '<section><h3>本轮结果</h3>' +
       (d.last ? action('review','check',d.status || '查看回复与验收','第 '+(d.last.idx+1)+' 条消息') : row('执行状态',s.live)) +
       links() + action('outline','list','会话目录',d.waits.length ? '有版本等待验收' : d.children.length || d.parent ? '查看关联会话' : '按提问定位原文') +
-      '</section><section><h3>工作区当前状态</h3>' +
-      (c.ws ? action('git','code','Git 差异','改动归属需核对')+action('files','folder','项目文件') : '') +
-      action('artifacts','file','会话产物') + '</section>' +
+      '</section>' +
+      (c.ws || c.tab==='agy'?'<section><h3>工作区当前状态</h3>'+
+        (c.ws ? action('git','code','Git 差异','改动归属需核对')+action('files','folder','项目文件') : '') +
+        (c.tab==='agy'?action('artifacts','file','会话产物'):'') + '</section>':'') +
       '<section><h3>执行与权限</h3>' + row('目标设备',name(c)) +
       (d.last ? row('执行状态',s.live) : '') +
       (c.running && c.activity ? row('最近活动',when(c.activity),'rmActivity') : '') +
       (c.queued ? row('正在排队',c.queued+' 条') : '') + row('最近同步',s.sync,'rmAge') +
-      (c.tab==='codex' ? action('policy','check','执行权限') : '') +
+      (c.tab!=='workbuddy' ? action('policy','check','执行权限') : '') +
+      (!bridge().isMobile()?action('split','split',$('splitPane').classList.contains('on')?'关闭分屏对照':'分屏对照'):'')+
+      action('organize','sliders','整理会话') +
       (weak() || s.off ? action('network','pulse','连接诊断',s.route) : '') + '</section>';
   }
   function workspace(opened) {
@@ -194,7 +197,9 @@
     const signal = $('remoteSignal');
     const bad = s.off || failed > 0 || !!streamIssue;
     const second = s.off ? '离线' : bad ? '重连中' : s.route === '中继' ? '中继' : weak() ? '节流' : '';
-    const hint = name(c) + (second ? ' · ' + second : '');
+    const label=({codex:'Codex',agy:'Antigravity',workbuddy:'WorkBuddy'})[c.tab] || '';
+    const owner=c.owner==='desktop'?'桌面端':c.owner==='bridge'?'桥接':c.owner==='unknown'&&c.running?'核对中':'';
+    const hint=[name(c),[label,owner].filter(Boolean).join(' '),second].filter(Boolean).join(' · ');
     text('remoteSignal', hint);
     signal.title = hint + ' · 查看连接诊断';
     signal.setAttribute('aria-label', signal.title);
@@ -210,7 +215,7 @@
     const glyph = showRail ? 'panelLeftClose' : 'panelLeftOpen';
     if (toggle.dataset.icon !== glyph) { toggle.dataset.icon = glyph; toggle.innerHTML = ico(glyph); }
     if (showRail) {
-      const html = '<header><h2>任务详情</h2>' + iconBtn('toggle','close','收起详情') + '</header>' + sections(c, s);
+      const html = '<header><h2>会话详情</h2>' + iconBtn('toggle','close','收起详情') + '</header>' + sections(c, s);
       if (html !== lastInspector) {
         // Preserve focus and scroll position while status samples arrive.
         const old = rail.querySelector(':focus')?.dataset.remote;
@@ -385,7 +390,7 @@
         break;
       case 'desktop': header = '打开远程桌面'; break;
       case 'phone': header = '连接手机'; body = '<p>正在读取私网入口…</p>'; break;
-      default: header = '任务详情'; body = sections(c,stats(c));
+      default: header = '会话详情'; body = sections(c,stats(c));
     }
     shell.innerHTML = '<header><h2 id="remoteHeading">' + esc(header) + '</h2>' + iconBtn('close','close','关闭') + '</header><div id="remoteBody" class="ab-dialog-body">' + body + '</div>';
     if (!panel.classList.contains('on')) window.openModal('remotePanel');
@@ -421,7 +426,9 @@
           bridge().toast(isOffline(ctx().node) ? '尚未恢复连接' : '已更新连接状态');
         } finally { target.disabled = false; }
         break;
-      case 'policy': close(); window.BridgeInbox.openPolicy(); break;
+      case 'policy': window.BridgeInbox.openPolicy(); break;
+    case 'split': close(); toggleSplitPane(); break;
+    case 'organize': window.openSessionActionSheet(ctx().sid,{current:true}); break;
       case 'pair': close(); BridgeFlow.pair(); break;
       case 'outline': close(); BridgeFlow.outline(); break;
       case 'review': {
@@ -444,6 +451,7 @@
     $('remotePanel').addEventListener('click', ev => { if (ev.target === $('remotePanel')) close(); });
     wide.addEventListener('change',()=>{if($('wsDrawer')?.classList.contains('on')) toggleWsDrawer(false); refresh();});
     const title=$('chatTitle');
+    title.nextElementSibling?.addEventListener('click',toggle);
     title.tabIndex=0; title.role='button'; title.title='会话详情';
     title.onclick=()=>{if(ctx().sid) toggle();};
     title.onkeydown=ev=>{if(ev.key==='Enter' || ev.key===' '){ev.preventDefault(); title.click();}};

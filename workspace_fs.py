@@ -581,16 +581,33 @@ def _read_windowed_lines(abs_path, line_start, line_end, max_bytes=LOCAL_PREVIEW
     kept = []
     byte_budget = 0
     total_lines = 0
+    full = False
+    clipped = False
     with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
         for idx, line in enumerate(f, 1):
             total_lines = idx
-            if win_start <= idx <= win_end:
+            if not full and win_start <= idx <= win_end:
                 clean_ln = line.rstrip("\r\n")
                 enc_len = len(clean_ln.encode("utf-8", errors="replace")) + 1
+                # Keep the requested line even when earlier lines fill the budget.
+                # Never skip an oversized line and number the rest as if contiguous.
+                if idx <= line_start:
+                    while kept and byte_budget + enc_len > max_bytes:
+                        byte_budget -= len(kept.pop(0).encode("utf-8")) + 1
+                        win_start += 1
+                if idx < line_start and enc_len > max_bytes:
+                    # This long line precedes the requested one. Start after it.
+                    win_start = idx + 1
+                    continue
                 if byte_budget + enc_len <= max_bytes:
                     kept.append(clean_ln)
                     byte_budget += enc_len
-    return "\n".join(kept), win_start, total_lines
+                else:
+                    if not kept:
+                        kept.append(clean_ln.encode("utf-8")[:max_bytes].decode("utf-8", "ignore"))
+                        clipped = True
+                    full = True
+    return "\n".join(kept), win_start, total_lines, clipped
 
 
 def inspect_local_file(raw_ref, *, ws="", base_path="", allowed_roots=(), temp_roots=(), brain_roots=()):
@@ -612,6 +629,7 @@ def inspect_local_file(raw_ref, *, ws="", base_path="", allowed_roots=(), temp_r
     binary = kind in ("image", "video", "audio", "pdf", "binary")
     truncated = False
     window_start_line = 1
+    clipped = False
     total_lines = 0
     content = ""
 
@@ -626,12 +644,13 @@ def inspect_local_file(raw_ref, *, ws="", base_path="", allowed_roots=(), temp_r
             total_lines = content.count("\n") + (1 if content else 0)
         else:
             truncated = True
-            if line_start > 0 and size <= LOCAL_WINDOW_SCAN_MAX_BYTES:
-                content, window_start_line, total_lines = _read_windowed_lines(
-                    abs_path, line_start, line_end, max_bytes=LOCAL_PREVIEW_MAX_BYTES
+            if size <= LOCAL_WINDOW_SCAN_MAX_BYTES:
+                content, window_start_line, total_lines, clipped = _read_windowed_lines(
+                    abs_path, max(1, line_start), line_end, max_bytes=LOCAL_PREVIEW_MAX_BYTES
                 )
             else:
-                content = head[:LOCAL_PREVIEW_MAX_BYTES].decode("utf-8", errors="replace")
+                preview = head[:LOCAL_PREVIEW_MAX_BYTES].decode("utf-8", errors="replace")
+                content = "\n".join(preview.split("\n", 451)[:451])
                 total_lines = content.count("\n") + (1 if content else 0)
 
     return {
@@ -649,6 +668,8 @@ def inspect_local_file(raw_ref, *, ws="", base_path="", allowed_roots=(), temp_r
         "truncated": truncated,
         "totalLines": total_lines,
         "windowStartLine": window_start_line,
+        "windowClipped": clipped,
+        "windowPaging": truncated and size <= LOCAL_WINDOW_SCAN_MAX_BYTES,
         "content": content,
         "lineStart": line_start,
         "lineEnd": line_end,

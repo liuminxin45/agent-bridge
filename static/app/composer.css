@@ -1,0 +1,176 @@
+/* Composer and queue share the conversation column and a single input target. */
+#composeProgress, #queuedTurnsTray, #composerWrap .composer-shell {
+  width: 100%;
+  max-width: 760px;
+  margin-inline: auto;
+}
+#composeProgress, .compose-stop, .compose-receipts {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 36px;
+}
+#composeProgress { padding-inline: 8px; font-size: var(--text-md); }
+#composeProgress [hidden], #composerWrap [hidden] { display: none !important; }
+#composeProgress button, #queuedTurnsTray .qt-more, #queuedTurnsTray .qt-body {
+  background: transparent;
+  border: 0;
+  color: var(--ink-secondary);
+  font: inherit;
+  text-align: left;
+  min-width: 0;
+  padding: 0;
+}
+#composeProgress button:enabled, #queuedTurnsTray .qt-more, #queuedTurnsTray .qt-body { cursor: pointer; }
+#composeProgress .compose-stage {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  min-height: 36px;
+  flex: 1;
+}
+#composeProgress .compose-stage:before {
+  content: '';
+  display: inline-block;
+  background: var(--ok);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-inline: 0 8px;
+  vertical-align: 1px;
+}
+#composeProgress.is-waiting .compose-stage:before { background: var(--warn); }
+#composeProgress .compose-stop { color: var(--danger); min-width: 54px; }
+#composeProgress .compose-receipts, #queuedTurnsTray .qt-more { color: var(--accent); min-width: max-content; }
+#composerWrap textarea { font-size: 16px; line-height: 1.5; max-height: min(148px, 25dvh); }
+#composerWrap textarea::placeholder { color: var(--ink-muted); }
+#composerWrap #sendBtn {
+  transition: opacity var(--dur-fast) var(--ease-standard);
+  min-height: 38px;
+  min-width: 38px;
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+#composerWrap #sendBtn:not(.is-stop) {
+  padding-inline: 14px;
+  width: auto;
+  white-space: nowrap;
+  border-radius: var(--radius-pill);
+  color: var(--bg-app);
+  background: var(--accent);
+}
+#composerWrap #sendBtn:not(.is-stop):disabled {
+  background: var(--bg-active);
+  color: var(--ink-secondary);
+  opacity: .76;
+}
+#composerWrap .composer-left, #composerWrap .composer-right, #composerWrap .composer-bar { gap: 4px; }
+#hdrModelBtn { min-width: 0; flex-shrink: 1; font-size: var(--text-md); }
+#hdrModelBtn .hm-name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#compModeBtn #compModeLabel { font-size: var(--text-md); color: var(--ink-secondary); }
+#composeIntent { flex: none; }
+#composerWrap .composer-right:has(#composeIntent:not([hidden])) #hdrModelBtn .dd-chev { display: none; }
+#composerWrap .composer-right:has(#composeIntent:not([hidden])) #composeIntent { color: var(--accent); }
+#queuedTurnsTray .qt-item { flex: 0 0 auto; }
+#composerWrap .mp-opt, #composerWrap .pop-item { min-height: 40px; font-size: var(--text-base); }
+#composerWrap .pop-item[data-active] { background: var(--bg-active); }
+#attPreview .ctx-chip-body, #attPreview .att-info { cursor:pointer; min-width: 0; }
+#attPreview .att-item { max-width: 100%; min-width: 0; flex-shrink: 0; }
+#attPreview .att-meta, #attPreview .att-name, #composerEditBar, #composerEditBar button { font-size: var(--text-md); }
+#attPreview .att-meta { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+#queuedTurnsTray { margin-block: 0 8px; box-shadow: none; border: 0; border-radius: 16px; }
+#queuedTurnsTray .qt-head { padding: 2px 8px 0 10px; gap: 6px; }
+#queuedTurnsTray .qt-head-left { flex: 1; overflow: hidden; min-width: 0; gap: 6px; }
+#queuedTurnsTray .qt-head-left > span { flex-shrink: 0; }
+#queuedTurnsTray .qt-head-left .qt-state-pill { min-width: 0; overflow: hidden; flex: 0 1 auto; text-overflow: ellipsis; }
+#queuedTurnsTray .qt-head, #queuedTurnsTray .qt-state-pill, #queuedTurnsTray .qt-text,
+#queuedTurnsTray .qt-steer-btn, #queuedTurnsTray .qt-editing-pill { font-size: var(--text-md); }
+#queuedTurnsTray .qt-list { max-height: min(224px, 22dvh); overscroll-behavior: contain; }
+#queuedTurnsTray .qt-item { padding: 2px 4px 2px 8px; gap: 6px; }
+#queuedTurnsTray .qt-body { flex: 1; display: flex; flex-direction: column; align-items: stretch; }
+#queuedTurnsTray .qt-more, #queuedTurnsTray .qt-body { min-height: 36px; justify-content: center; }
+#queuedTurnsTray .qt-text { overflow-wrap: anywhere; color: var(--ink); }
+#queuedTurnsTray .qt-grip, #queuedTurnsTray .qt-idx { color: var(--ink-muted); }
+#queuedTurnsTray .qt-steer-btn { padding-inline: 6px; white-space: nowrap; }
+#queuedTurnsTray .qt-icon-btn { width: 34px; height: 34px; }
+#queuedTurnsTray .qt-icon-btn svg { width: 16px; height: 16px; }
+#queuedTurnsTray .qt-meta-pills, #queuedTurnsTray .qt-meta-pill { overflow: hidden; max-width: 100%; }
+#queuedTurnsTray .qt-meta-pill span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.qt-preview { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--text-base); line-height: 1.65; padding: 12px; }
+.qt-preview div { margin-top: 8px; }
+.qt-preview svg { margin-inline-end: 6px; }
+.ab-q-opts .ab-opt-chip { display: grid; grid-template-columns: 18px minmax(0,1fr); text-align: start; gap: 4px 8px; align-items: center; }
+.ab-q-opts .ab-opt-chip .ab-opt-desc { grid-column: 2; }
+.ab-q-opts .ab-opt-chip::before { content: ''; display: block; width: 16px; height: 16px; border: 1.5px solid var(--ink-muted); border-radius: 4px; }
+.ab-q-opts .ab-opt-chip[role=radio]::before { border-radius: 50%; }
+.ab-q-opts .ab-opt-chip.selected::before { border-color: var(--accent); background: var(--accent); box-shadow: inset 0 0 0 3px var(--bg-surface); }
+@media(max-width:820px), (pointer:coarse) {
+  #composerWrap .composer-bar button, #composerWrap .mp-opt, #composerWrap .pop-item,
+  #queuedTurnsTray button, #queuedTurnsTray .qt-icon-btn, #composeProgress button,
+  #composerWrap .att-del, #composerWrap .ctx-chip-del, #composerWrap .att-retry, #composerEditBar button,
+  #goalBar button, .ab-card-acts button, .ab-q-opts .ab-opt-chip { min-width: 44px; min-height: 44px; }
+  #composerWrap #sendBtn { min-height: 44px; min-width: 44px; }
+  #composerWrap #sendBtn:not(.is-stop) { padding-inline: 12px; }
+  #composerWrap .composer-left, #composerWrap .composer-right, #composerWrap .composer-bar { gap: 0; }
+  #composerWrap .composer-shell { gap: 4px; padding: 10px 8px 6px; }
+  #composerWrap #inp { padding-inline: 6px; }
+  #composerWrap .composer-bar #hdrModelBtn { padding-inline: 4px; }
+  #queuedTurnsTray .qt-head { padding-inline: 8px 0; }
+  #queuedTurnsTray .qt-head-left > svg, #queuedTurnsTray .qt-grip { display: none; }
+  #queuedTurnsTray .qt-head-left { flex-wrap: wrap; gap: 2px 8px; }
+  #queuedTurnsTray.qt-expanded .qt-grip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    min-height: 44px;
+    touch-action: none;
+  }
+  #queuedTurnsTray.qt-expanded .qt-idx { display: none; }
+  #composerWrap .composer-right:has(#composeIntent:not([hidden])) #hdrModelBtn { padding-right: 0; }
+  #queuedTurnsTray .qt-item { gap: 2px; padding: 0 0 0 6px; }
+  #queuedTurnsTray .qt-acts, #queuedTurnsTray .qt-head-right { gap: 0; }
+  #queuedTurnsTray .qt-body { min-height: 44px; min-width: 0; }
+  #queuedTurnsTray .qt-more { min-height: 44px; min-width: max-content; }
+  #queuedTurnsTray .qt-steer-btn { background: transparent; border: none; color: var(--accent); }
+  #queuedTurnsTray .qt-idx { padding-right: 4px; }
+  #composerWrap .dd-menu.on { max-height: min(340px, var(--vvh, 100dvh) - 172px); }
+  #composerWrap .att-preview.on { max-height: min(114px, 18dvh); overflow: auto; }
+  #composerWrap .att-item .att-name { max-width: 160px; }
+  #composerWrap .ctx-chip { max-width: 100%; }
+}
+@media(max-width:380px) {
+  #queuedTurnsTray .qt-idx, #hdrModelBtn .dd-chev { display:none; }
+  #composerWrap .composer-bar #compModeLabel { display: none; }
+  #queuedTurnsTray.qt-expanded .qt-item:has(.qt-grip) { flex-wrap: wrap; }
+  #queuedTurnsTray.qt-expanded .qt-item:has(.qt-grip) .qt-acts { margin-left:auto; }
+  #composerWrap .composer-bar #compModeBtn { padding: 0; }
+  #composerWrap .composer-bar #hdrModelBtn { flex: 1; }
+}
+@media(max-height:560px) {
+  #composerWrap #inp { max-height: 76px; }
+  #composerWrap .att-preview.on { flex-wrap: nowrap; overflow-x: auto; }
+}
+
+/* Keep file controls within the available width and the focused range readable. */
+#filePreviewModal .fp-head-title { flex-wrap:wrap; gap:4px 8px }
+#fpHeadMeta { flex:1 0 100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; min-width:0; max-width:100% }
+#fpHeadActs { max-width:100%; flex-wrap:wrap; gap:2px }
+#fpHeadActs .ab-btn { min-width:40px; min-height:40px; padding:0 8px }
+.fp-notice-bar { display:flex; align-items:center; flex-wrap:wrap; gap:6px }
+.fp-notice-bar button { background:none; border:none; color:var(--accent); min-height:40px; font:inherit }
+.fp-media-stage { flex-direction:column }
+.fp-media-stage [role=status]:not(:empty) { margin-top:10px; color:var(--muted); font-size:13px }
+#imgLightbox.on #imgLightboxEl { animation:none; user-select:none; -webkit-user-select:none }
+#imgLightboxEl[hidden] { display:none!important }
+#imgLightboxEl:focus:not(:focus-visible) { outline:none }
+#imgLightbox .lb-retry { position:relative; z-index:1; cursor:pointer }
+.code-head-acts .code-alt { display:none }
+@media(max-width:560px) {
+  #filePreviewModal .ab-dialog-head { flex-wrap:wrap; gap:6px; padding:10px }
+  #fpHeadActs { width:100%; justify-content:space-between }
+  #fpHeadActs > * { flex:0 0 auto; min-width:38px; min-height:40px; padding:0 6px }
+  .code-head-acts .copy-code-btn { min-width:40px; min-height:40px }
+  .code-head-acts .code-extra { display:none }
+  .code-head-acts .code-alt { display:inline-flex }
+}

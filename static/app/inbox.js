@@ -4,26 +4,18 @@
   const app = () => window.BridgeApp;
   const ui = window.ABUI;
   const agents = { codex: 'Codex', agy: 'Antigravity', workbuddy: 'WorkBuddy' };
-  const labels = {
-    'session.turn.completed': '任务已完成',
-    'session.turn.interrupted': '任务已中断',
-    'session.turn.failed': '任务失败',
-    'session.interaction.question': 'Agent 发起提问',
-    'session.interaction.plan_ready': '已提交计划',
-    'session.interaction.permission': '发起执行授权',
-  };
   const esc = s => app().esc(String(s ?? ''));
   const node = () => app().getCurNode();
   const tab = () => app().getCurTab();
   const sid = () => app().getCurId();
   const nodeName = () => app().getNodeList()?.find(n => n.id === node())?.name || (node() === 'local' ? '本机' : node());
   const title = x => app().getSessionTitle(x.agent, x.sessionId) || agents[x.agent] || '会话';
-  const kind = x => ({ command: '请求执行命令', files: '请求修改文件', permissions: '请求本轮权限' }[x.review?.operation]
+  const kind = x => ({ command: '请求执行命令', files: '请求修改文件', permissions: '请求本轮权限', tool: '请求调用工具' }[x.review?.operation]
     || (x.kind === 'permission' ? '等待授权' : x.kind === 'plan_review' ? '计划待审核' : '等待回复'));
   const button = (label, action, variant = 'tonal') => ui.button({ label, variant, attrs: 'data-inbox="' + action + '"' });
   const icon = (name, label, action) => ui.iconButton({ icon: name, title: label, attrs: 'data-inbox="' + action + '"' });
   const filters = { all:'全部', waiting:'等我处理', active:'运行中', ready:'可验收' };
-  const scopes = { here:'当前设备及 Agent', agents:'当前设备全部 Agent', nodes:'全部设备的当前 Agent', all:'全部设备及 Agent' };
+  const scopes = { here:'本设备 · 当前 Agent', agents:'本设备 · 全部 Agent', nodes:'全部设备 · 当前 Agent', all:'全部设备 · 全部 Agent' };
   const snapshots = new Map(), busy = new Set(), requests = new Map();
   const key = (...fields) => JSON.stringify(fields);
   const focusKey = () => key(node(), tab(), sid());
@@ -35,7 +27,7 @@
   const get = (n,path) => app().api(path, {nodeId:n, cache:'no-store', priority:n === node() ? 'auto' : 'low',
     ...(window.AbortSignal?.timeout ? {signal:AbortSignal.timeout(12000)} : {})});
   let dialog, scope = 'here', filter = 'all', policy = null, approvals = [], selected = '', lastRefresh = 0;
-  let signature = '', stale = false, loading = false, frame = 0, rows = [], historyRows = [], detailsEpoch = 0;
+  let signature = '', stale = false, loading = false, frame = 0, rows = [], detailsEpoch = 0;
   let hints = new Map(), facts = [], offline = [], lastFailures = '';
   let disconnected = navigator.onLine === false;
   const hint = (n,a,id) => hints.get(key(n,a,id)) || '';
@@ -94,23 +86,25 @@
     facts = [...map.values()];
   }
 
-  function scopePicker() {
-    return '<label class="ix-scope' + (scope === 'here' ? '' : ' active') + '" title="切换列表范围">' +
-      ui.icon('list',{size:17}) + '<select id="ixScope" aria-label="列表范围">' +
-      Object.entries(scopes).filter(([id]) => !['nodes','all'].includes(id) || app().getNodeList().length > 1 || id === scope)
-        .map(([id,name]) => '<option value="' + id + '"' + (scope === id ? ' selected' : '') + '>' + name + '</option>').join('') +
-      '</select></label>';
+  const positions = new Map();
+  function setScope(next) {
+    if (!Object.hasOwn(scopes,next)) return;
+    scope = next;
+    window.BridgeWorkbench?.sync();
+    invalidate(); refresh();
   }
 
+  // The toolbar stays mounted so live summaries never interrupt a tap or focus.
   function listPrompt() {
     collect();
-    const active = facts.some(r => r.todo || r.run || r.ready);
-    const reset = scope === 'here' ? '' : '<button type="button" class="ix-reset" data-inbox="reset" aria-label="恢复当前范围">' +
-      esc(scopes[scope]) + ui.icon('close',{size:14}) + '</button>';
-    if (!active && filter === 'all') return reset;
-    return reset + '<div class="ix-filters" role="group" aria-label="筛选会话">' +
-      Object.entries(filters).map(([id,label]) => '<button type="button" data-filter="' + id + '" aria-pressed="' +
-        (filter === id) + '">' + label + '</button>').join('') + '</div>';
+    const strip = document.getElementById('sessionFilters');
+    if (!strip) return '';
+    if (!strip.childElementCount) {
+      strip.innerHTML = Object.entries(filters).map(([id,label]) => '<button type="button" data-filter="' + id + '">' + label + '</button>').join('');
+      strip.addEventListener('click',handle);
+    }
+    for (const el of strip.children) el.setAttribute('aria-pressed',String(el.dataset.filter===filter));
+    return '';
   }
 
   function filteredHtml() {
@@ -122,10 +116,12 @@
       const detail = [scope !== 'here' ? machine(r.n) + ' · ' + agents[r.a] : '', r.project,
         r.todo || (r.run ? '运行中' : r.ready ? '可验收' : ui.formatAgo(r.ts))].filter(Boolean).join(' · ');
       const name = r.title || agents[r.a] + ' 会话';
-      return row(r.pinned ? 'pin' : 'inboxGroup', '<strong>' + esc(name) + '</strong><small>' + esc(detail) + '</small>', 'go', i);
+      return '<button type="button" class="ix-row" data-inbox="go" data-row="'+i+'" data-key="'+esc(key(r.n,r.a,r.id))+'">'+
+        app().agentBrandLogo(r.a)+'<span><strong>'+esc(name)+'</strong><small>'+esc(detail)+'</small></span>'+
+        (r.run?'<span class="s-run-dot" aria-label="运行中"></span>':ui.icon('chevRight'))+'</button>';
     }).join('');
     return offline.map(msg => '<p class="ix-offline">' + esc(msg) + '</p>').join('') +
-      (html || '<div class="side-empty">' + (requests.size ? '同步会话中…' : '没有符合条件的会话') + '</div>');
+      (html || '<div class="side-empty">' + (requests.size ? '同步会话中…' : '没有符合条件的会话'+button('查看全部','reset')) + '</div>');
   }
 
   function syncCurrent(load = true) {
@@ -174,9 +170,9 @@
   function reviewHtml(x) {
     const review = x.review;
     const label = agents[x.agent] || 'Agent';
-    const summary = '<strong>' + esc(kind(x)) + '</strong><small>' + esc(label) + ' · ' + esc(title(x)) + '</small>';
+    const summary = '<strong>' + esc(kind(x)) + '</strong><small>' + esc(nodeName()) + ' · ' + esc(label) + ' · ' + esc(title(x)) + '</small>';
     const lines = [
-      ['项目目录', review.cwd], ['说明', review.reason], ['命令', review.command],
+      ['项目目录', review.cwd], ['说明', review.reason], [review.operation === 'tool' ? '工具参数' : '命令', review.command],
       ['环境', review.environmentId], ['网络访问', review.networkApprovalContext],
       ['附加权限', review.additionalPermissions], ['权限', review.permissions],
       ['访问目录', review.grantRoot], ['文件变更', review.changes || review.fileChanges],
@@ -191,12 +187,8 @@
       '</div></section>';
   }
 
-  function row(name, summary, action, index) {
-    return '<button type="button" class="ix-row" data-row="' + index + '" data-inbox="' + action + '">' +
-      ui.icon(name, {size:18}) + '<span>' + summary + '</span>' + ui.icon('chevRight') + '</button>';
-  }
-
   function policyHtml() {
+    if (sid() && tab()==='agy') return '<p>桥接任务逐次核对工具权限。只提供原生端支持的单次授权，无法核实时请拒绝并回到原生端处理。</p>';
     if (!sid() || tab() !== 'codex') return '<p>在 Codex 会话中打开此页可设置执行授权。其他 Agent 沿用各自的权限策略。</p>';
     if (!policy || policy.sessionId !== sid()) return '<p>' + (loading ? '正在核对执行权限…' : '此节点尚未提供执行授权设置。') + '</p>';
     if (policy.readOnly) return '<section class="ix-policy"><strong>只读评审</strong><p>当前会话仅可查看内容，禁止写入和联网。</p></section>';
@@ -209,14 +201,6 @@
       '</p>' + button(policy.enabled ? '切换为完整访问' : '启用工作区限制与人工审批', 'policy') + '</section>';
   }
 
-  function readKey() { return 'ab:notifications:read:' + node(); }
-  function readIds() {
-    try { return new Set(JSON.parse(localStorage.getItem(readKey()) || '[]')); }
-    catch { return new Set(); }
-  }
-  function mark(ids) {
-    try { localStorage.setItem(readKey(), JSON.stringify(Array.from(new Set([...readIds(), ...ids])).slice(-100))); } catch {}
-  }
   function render() {
     const warning = stale ? '<p role="alert">暂时无法核对最新状态，恢复连接后再确认。</p>' : '';
     if (dialog?.classList.contains('on')) {
@@ -228,19 +212,6 @@
       const button = dialog.querySelector('[data-inbox="policy"]');
       if (button) button.disabled = stale || disconnected || busy.has('policy');
     }
-    const history = document.querySelector('#eventsModal.on #ixHistory');
-    if (!history) return;
-    const read = readIds();
-    const snapshot = snapshots.get(node());
-    historyRows = snapshot?.notifications || [];
-    const model = key(node(),historyRows.map(x => x.id),[...read],snapshot?.stale);
-    if (history._model === model) return;
-    history._model = model;
-    const recent = historyRows.map((x,i) => row(read.has(x.id) ? 'check' : 'bell',
-      '<strong>' + esc(labels[x.type]) + '</strong><small>' + esc(title(x)) + ' · ' + esc(ui.formatAgo(x.ts)) + '</small>', 'history', i)).join('');
-    history.innerHTML = (snapshot?.stale ? '<p role="alert">设备离线，仅展示上次同步的通知</p>' : '') +
-      (historyRows.some(x => !read.has(x.id)) ? button('全部已读', 'read', '') : '') +
-      (recent || '<p>暂无通知</p>') + '<small>' + esc(machine(node())) + ' · 最近的任务通知</small>';
   }
 
   async function loadDetails() {
@@ -287,14 +258,8 @@
       const result = await get(target,'/api/interactions?inbox=1');
       if (!result?.ok || !Array.isArray(result.interactions)) throw new Error('offline');
       const pending = result.interactions.filter(x => x.status === 'pending' && x.sessionId && Object.hasOwn(agents,x.agent));
-      const notifications = (result.notifications || []).filter(x => Object.hasOwn(agents,x.agent) && x.sessionId && Object.hasOwn(labels,x.type) &&
-        window.BridgeWebhooks?.accepts(x.type) !== false);
-      if (previous && target !== 'local') {
-        const known = new Set(previous.notifications.map(x => x.id));
-        for (const item of notifications.slice().reverse()) {
-          if (!known.has(item.id) && item.ts >= previous.at) window.BridgeWebhooks?.notifyRemote(target,item);
-        }
-      }
+      const notifications = result.notifications || [];
+      window.BridgeWebhooks?.ingest(target, notifications, pending);
       snapshots.set(target, {pending,notifications,at:Date.now()});
       if (previous?.stale || key(previous?.pending) !== key(pending)) invalidate();
       if (target === node()) {
@@ -410,6 +375,10 @@
         app().toast(stale || snapshots.get(target)?.stale ? '设备离线，暂时无法核对授权' : '授权请求已处理或已过期');
       }
     }
+    if (rec.turnId) {
+      const matches=[...document.querySelectorAll('#msgList [data-turn-id]')].filter(el=>el.dataset.turnId===String(rec.turnId));
+      if (matches.length) {matches.at(-1).scrollIntoView({block:'center'});return;}
+    }
     // Older events have no turn id. Only scroll to replies inside the recorded interval.
     const end = Number(rec.ts), duration = Number(rec.durationMs);
     if (!(end > 0 && duration > 0)) return;
@@ -428,27 +397,22 @@
     if (!el || el.disabled) return;
     const action = el.dataset.inbox;
     if (el.dataset.filter && Object.hasOwn(filters,el.dataset.filter)) {
+      const list = document.getElementById('sideList');
+      positions.set(key(scope,node(),tab(),filter),list.scrollTop);
       filter = el.dataset.filter;
       app().refreshInboxList();
+      list.scrollTop = positions.get(key(scope,node(),tab(),filter)) || 0;
       document.querySelector('.ix-filters [aria-pressed=true]')?.focus({preventScroll:true});
       return;
     }
-    if (action === 'reset') { scope = 'here'; invalidate(); return; }
+    if (action === 'reset') { filter = 'all'; setScope('here'); return; }
     if (action === 'close') { window.closeModal(dialog.id); return; }
     if (action === 'refresh') { refresh(); return; }
-    if (action === 'read') { mark(historyRows.map(x => x.id)); render(); return; }
     const index = Number(el.closest('[data-row]')?.dataset.row);
     if (action === 'go') {
       const r = rows[index];
+      if (!r || el.dataset.key!==key(r.n,r.a,r.id)) return;
       if (r) await jump(r.n,{...(r.rec || {}),agent:r.a,sessionId:r.id});
-      return;
-    }
-    if (action === 'history') {
-      const rec = historyRows[index];
-      if (!rec) return;
-      mark([rec.id]);
-      window.closeEventsModal();
-      await jump(node(),rec);
       return;
     }
     if (selected !== focusKey() || stale) return;
@@ -483,11 +447,6 @@
     for (const id of ['sideList','evModalBody','convCardsHost']) {
       document.getElementById(id)?.addEventListener('click',handle);
     }
-    document.getElementById('sideList')?.addEventListener('change', e => {
-      if (e.target.id !== 'ixScope' || !Object.hasOwn(scopes,e.target.value)) return;
-      scope = e.target.value;
-      invalidate(); refresh();
-    });
     window.addEventListener('offline', () => {
       ++detailsEpoch;
       disconnected = stale = true;
@@ -496,12 +455,6 @@
     });
     window.addEventListener('online', () => { disconnected = false; refresh(); });
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-    navigator.serviceWorker?.addEventListener('message', e => {
-      const d = e.data;
-      if (d?.type === 'ab:notification' && d.sessionId) {
-        jump(d.nodeId || 'local', d);
-      }
-    });
     setInterval(() => {
       if (document.hidden || loading) return;
       if (approvals.some(x => x.expiresMs <= Date.now())) app().syncInboxCards();
@@ -511,6 +464,6 @@
     refresh();
   }
 
-  window.BridgeInbox = { init, openPolicy, refresh, invalidate, hint, listPrompt, scopePicker, filteredHtml,
-    reviewCards, syncCurrent, syncUploads, jump, mountHistory() { render(); refresh(); } };
+  window.BridgeInbox = { init, openPolicy, refresh, invalidate, hint, listPrompt, filteredHtml, setScope, targetNodes, scope:()=>scope, filter:()=>filter,
+    reviewCards, syncCurrent, syncUploads, jump };
 })();

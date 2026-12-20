@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,interactive-widget=resizes-content">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
   <meta id="metaThemeColor" name="theme-color" content="#131314">
   <title>Agent Bridge</title>
   <link rel="manifest" href="/static/manifest.json">
@@ -34,11 +34,15 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/app/ui.css?v=7.22">
-  <link rel="stylesheet" href="/static/app/theme.css?v=7.22">
-  <link rel="stylesheet" href="/static/app/remote.css?v=7.22">
-  <link rel="stylesheet" href="/static/app/inbox.css?v=7.22">
-  <link rel="stylesheet" href="/static/app/flow.css?v=7.22">
+  <link rel="stylesheet" href="/static/app/ui.css?v=7.23">
+  <link rel="stylesheet" href="/static/app/theme.css?v=7.23">
+  <link rel="stylesheet" href="/static/app/remote.css?v=7.23">
+  <link rel="stylesheet" href="/static/app/inbox.css?v=7.23">
+  <link rel="stylesheet" href="/static/app/flow.css?v=7.23">
+  <link rel="stylesheet" href="/static/app/workbench.css?v=7.23">
+  <link rel="stylesheet" href="/static/app/applications.css?v=7.23">
+  <link rel="stylesheet" href="/static/app/composer.css?v=7.23">
+  <link rel="stylesheet" href="/static/app/notifications.css?v=7.23">
 </head>
 <body data-view="list">
 <div class="app-shell">
@@ -46,45 +50,11 @@
   <aside id="sidebar" class="sidebar">
     <div class="side-top">
       <button id="nodeSel" type="button" class="dd-trigger node-dd" style="display:none" aria-label="切换节点" onclick="toggleNodeMenu(event)">
-        <span id="nodeSelLabel">Home</span>
+        <span id="nodeSelLabel">本机</span><span id="scopeAgent"></span>
         <svg class="dd-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
       </button>
-      <div id="nodePop" class="dd-menu node-pop" role="menu"></div>
-      <div id="agentTabsBar" class="agent-tabs" role="tablist" aria-label="选择客户端">
-        <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="switchTab('agy')">
-          <span class="tab-logo">
-            <svg id="qring-agy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/antigravity.svg?v=7.22" alt="" draggable="false">
-            <span id="dot-agy" class="tab-status" aria-hidden="true"></span>
-          </span>
-          <span class="tab-single-name">Antigravity</span>
-        </button>
-        <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="switchTab('codex')">
-          <span class="tab-logo">
-            <svg id="qring-codex" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/codex.png?v=7.22" alt="" draggable="false">
-            <span id="dot-codex" class="tab-status" aria-hidden="true"></span>
-          </span>
-          <span class="tab-single-name">Codex</span>
-        </button>
-        <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="switchTab('workbuddy')">
-          <span class="tab-logo">
-            <svg id="qring-workbuddy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
-            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=7.22" alt="" draggable="false">
-            <span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span>
-          </span>
-          <span class="tab-single-name">WorkBuddy</span>
-        </button>
-      </div>
       <div class="side-top-acts">
-        <button id="webMountsBtn" type="button" class="icon-btn desktop-only" title="应用" aria-label="应用" onclick="toggleWebMountsFromSidebar()">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-        </button>
-        <button id="sideMoreBtn" type="button" class="icon-btn desktop-only" style="position:relative" title="更多操作与未启动 Agent" aria-label="更多操作" onclick="toggleSideMoreMenu(event)">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>
-          <span id="updateDot" class="upd-badge-dot"></span>
-        </button>
-        <div id="sideMorePop" class="dd-menu side-more-pop" role="menu"></div>
+        <span id="updateDot" hidden></span>
         <button id="sideCollapseBtn" type="button" class="icon-btn desktop-only" title="收起侧边栏" aria-label="收起侧边栏" onclick="toggleSidebarCollapsed(true)">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><polyline points="15 15 12 12 15 9"/></svg>
         </button>
@@ -191,16 +161,12 @@
           <div class="chat-title-row">
             <h2 id="chatTitle" class="chat-title">会话</h2>
           </div>
+          <button type="button" id="remoteSignal" class="remote-signal" onclick="BridgeRemote.open('network')" aria-label="连接诊断"></button>
         </div>
         <div class="chat-actions">
-          <button type="button" id="remoteSignal" class="remote-signal" onclick="BridgeRemote.open('network')" aria-label="连接诊断"></button>
           <button type="button" id="remoteToggle" class="icon-btn" onclick="BridgeRemote.toggle()" aria-label="任务详情" title="任务详情"></button>
-          <button id="moreBtn" type="button" class="icon-btn desktop-only" title="会话信息与更多操作" aria-label="更多操作" onclick="toggleMoreMenu(event)">
-            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
-          </button>
         </div>
       </header>
-      <div id="chatMorePop" class="dd-menu hdr-pop hdr-more-pop" role="menu"></div>
 
       <div class="msg-area">
         <div id="msgScroll" class="msg-scroll">
@@ -245,7 +211,7 @@
 
           <div id="composerEditBar" class="comp-edit-bar" aria-live="polite"></div>
           <div id="attPreview" class="att-preview"></div>
-          <textarea id="inp" rows="1" placeholder="输入指令…" oninput="autoGrow(this)" onkeydown="onComposerKey(event)"></textarea>
+          <textarea id="inp" aria-label="输入指令" rows="1" placeholder="输入指令…" oninput="autoGrow(this)" onkeydown="onComposerKey(event)"></textarea>
           <div class="composer-bar">
             <div class="composer-left">
               <button id="attBtn" type="button" class="icon-btn comp-plus-btn" title="添加附件 / 快捷指令 / 目标" aria-label="添加附件或快捷指令" onclick="toggleAttMenu(event)">
@@ -308,14 +274,14 @@
         <button type="button" class="icon-btn" title="刷新分屏" aria-label="刷新分屏" onclick="refreshSplitPane()">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
         </button>
-        <button type="button" class="icon-btn" title="关闭分屏" aria-label="关闭分屏" onclick="toggleSplitPane(false)">
+        <button type="button" class="icon-btn" title="关闭分屏，保留固定会话" aria-label="关闭分屏" onclick="toggleSplitPane(false)">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
     </div>
     <div id="splitMsgs" class="split-msgs"></div>
     <div class="split-composer">
-      <textarea id="splitInp" rows="2" placeholder="向右侧钉住会话快速发消息…" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendSplit();}"></textarea>
+      <textarea id="splitInp" aria-label="分屏输入" rows="2" placeholder="向右侧钉住会话快速发消息…" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendSplit();}"></textarea>
       <button type="button" class="send-btn" title="发送到分屏会话" aria-label="发送到分屏会话" onclick="sendSplit()">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
       </button>
@@ -324,6 +290,46 @@
   <nav id="mobileBottomNav" class="ab-bottom-nav mobile-bottom-nav" aria-label="主要导航"></nav>
 </div>
 
+<div id="scopePanel" class="ab-modal" role="dialog" aria-modal="true" aria-labelledby="scopeHeading" onclick="if(event.target===this)closeModal(this.id)">
+  <div class="ab-dialog">
+    <div class="ab-dialog-head"><strong id="scopeHeading">设备与 Agent</strong><button class="icon-btn" data-dismiss aria-label="关闭" title="关闭" onclick="closeModal('scopePanel')"></button></div>
+    <div class="ab-dialog-body"><section id="scopeDevices"></section>
+      <h3>选择 Agent</h3>
+      <div id="agentTabsBar" class="agent-tabs" role="tablist" aria-label="选择客户端">
+        <button id="tab-agy" type="button" class="agent-tab active" role="tab" title="Antigravity" aria-label="Antigravity" onclick="BridgeWorkbench.agent('agy')">
+          <span class="tab-logo">
+            <svg id="qring-agy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
+            <img class="brand-logo" src="/static/brands/antigravity.svg?v=7.23" alt="" draggable="false">
+            <span id="dot-agy" class="tab-status" aria-hidden="true"></span>
+          </span>
+          <span class="tab-single-name">Antigravity</span>
+        </button>
+        <button id="tab-codex" type="button" class="agent-tab" role="tab" title="Codex" aria-label="Codex" onclick="BridgeWorkbench.agent('codex')">
+          <span class="tab-logo">
+            <svg id="qring-codex" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
+            <img class="brand-logo" src="/static/brands/codex.png?v=7.23" alt="" draggable="false">
+            <span id="dot-codex" class="tab-status" aria-hidden="true"></span>
+          </span>
+          <span class="tab-single-name">Codex</span>
+        </button>
+        <button id="tab-workbuddy" type="button" class="agent-tab" role="tab" title="WorkBuddy" aria-label="WorkBuddy" onclick="BridgeWorkbench.agent('workbuddy')">
+          <span class="tab-logo">
+            <svg id="qring-workbuddy" class="tab-quota-ring" viewBox="0 0 28 28" aria-hidden="true"></svg>
+            <img class="brand-logo" src="/static/brands/workbuddy.svg?v=7.23" alt="" draggable="false">
+            <span id="dot-workbuddy" class="tab-status" aria-hidden="true"></span>
+          </span>
+          <span class="tab-single-name">WorkBuddy</span>
+        </button>
+      </div>
+      <div id="scopeOptions"></div></div>
+  </div>
+</div>
+<div id="appearancePanel" class="ab-modal" role="dialog" aria-modal="true" aria-labelledby="appearanceHeading" onclick="if(event.target===this)closeModal(this.id)">
+  <div class="ab-dialog">
+    <div class="ab-dialog-head"><strong id="appearanceHeading">外观</strong><button class="icon-btn" data-dismiss aria-label="关闭" title="关闭" onclick="closeModal('appearancePanel')"></button></div>
+    <div class="ab-dialog-body"><div id="themeChoices"></div></div>
+  </div>
+</div>
 <!-- ================= Drop Overlay ================= -->
 <div id="dropOverlay" class="drop-overlay">松开以添加图片或文件作为当前对话附件</div>
 
@@ -347,7 +353,7 @@
 <div id="cmdPalette" class="ab-modal" onclick="if(event.target===this)closeModal('cmdPalette')">
   <div class="ab-dialog">
     <div class="ab-dialog-head">
-      <span>命令面板</span>
+      <span>搜索</span>
       <div class="ab-dialog-head-acts">
         <button type="button" class="icon-btn" title="关闭" aria-label="关闭" onclick="closeModal('cmdPalette')">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -356,7 +362,7 @@
     </div>
     <div class="ab-dialog-body">
       <div class="ab-field">
-        <input id="cmdInput" type="search" placeholder="搜索设备、会话、项目和文件…" oninput="renderCmdPalette()">
+        <input id="cmdInput" aria-label="搜索内容" type="search" placeholder="搜索设备、会话、项目和文件…" oninput="renderCmdPalette()">
       </div>
       <div id="flowFilters"></div>
       <div id="cmdList" class="ab-menu-list"></div>
@@ -376,6 +382,8 @@
       </div>
     </div>
     <div class="ab-dialog-body">
+      <p id="ncHint" role="status"></p>
+      <div class="ab-field"><label for="ncNode">目标设备</label><select id="ncNode" onchange="onNewChatAgentChange()"></select></div>
       <div class="ab-field">
         <label for="ncAgent">客户端</label>
         <select id="ncAgent" onchange="onNewChatAgentChange()">
@@ -389,18 +397,19 @@
         <select id="ncProj" onchange="onNewChatProjChange()"></select>
       </div>
       <div id="ncCwdWrap" class="ab-field">
-        <label for="ncCwd">工作区目录 (CWD)</label>
+        <label for="ncCwd">目标电脑上的目录</label>
         <input id="ncCwd" type="text" placeholder="例如 D:\Leo\my-project">
       </div>
       <div id="ncModeWrap" class="ab-field">
-        <label for="ncMode">初始运行模式</label>
+        <label for="ncMode">初始运行模式</label><small>模式决定如何规划任务，执行权限由目标客户端单独确认。</small>
         <select id="ncMode">
-          <option value="default">执行模式（全权限）</option>
+          <option value="default">执行模式</option>
           <option value="plan">Plan 规划模式</option>
         </select>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
-        <button id="ncSubmitBtn" type="button" class="ab-btn primary" onclick="submitNewChat()">创建</button>
+        <button type="button" class="ab-btn" onclick="closeModal('newChatModal')">取消</button>
+        <button id="ncSubmitBtn" type="button" class="ab-btn primary" onclick="submitNewChat()">创建会话</button>
       </div>
     </div>
   </div>
@@ -454,22 +463,23 @@
     </div>
     <div class="ab-dialog-body">
       <div class="ab-field">
-        <label for="wmNode">节点</label>
+        <label for="wmNode">目标电脑</label>
         <select id="wmNode"></select>
       </div>
       <div class="ab-field">
-        <label for="wmUrl">地址</label>
+        <label for="wmUrl">完整网址</label>
         <div style="display:flex;gap:6px;align-items:center">
           <input id="wmUrl" type="url" style="flex:1;min-width:0" placeholder="http://127.0.0.1:8080" oninput="BridgeMounts.refreshModalModeHint()">
           <button id="wmTestBtn" type="button" class="icon-btn" title="测试连通并提取标题" aria-label="测试连通" onclick="BridgeMounts.testModalUrl()">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
           </button>
         </div>
-        <div id="wmTestResult" class="wm-test-res"></div>
+        <div id="wmTestResult" class="wm-test-res" role="status"></div>
       </div>
       <div class="ab-field">
         <label for="wmName">名称</label>
-        <input id="wmName" type="text" placeholder="留空自动提取标题">
+        <input id="wmName" type="text" placeholder="例如 创作工作台">
+        <small>名称留空时，测试连接可自动读取网页标题。</small>
       </div>
       <div class="ab-field">
         <label>打开方式</label>
@@ -489,12 +499,13 @@
           <div id="wmProxyOnlyOpts" class="wm-proxy-opts">
             <label class="ab-chk"><input id="wmSysProxy" type="checkbox" checked><span class="ab-chk-box" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span><span class="ab-chk-label">使用节点系统代理</span></label>
             <label class="ab-chk"><input id="wmProxyExt" type="checkbox" checked><span class="ab-chk-box" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span><span class="ab-chk-label">代理外链静态资源</span></label>
-            <label class="ab-chk"><input id="wmInsecureTls" type="checkbox" checked><span class="ab-chk-box" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span><span class="ab-chk-label">忽略 HTTPS 证书错误</span></label>
+            <label class="ab-chk"><input id="wmInsecureTls" type="checkbox"><span class="ab-chk-box" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span><span class="ab-chk-label">忽略 HTTPS 证书错误</span></label>
+            <small class="wm-cert-note">证书校验已关闭，无法验证目标服务器身份。</small>
+          </div>
             <div class="ab-field" style="margin-top:4px;margin-bottom:0">
-              <label for="wmId">路径 ID</label>
+              <label for="wmId">应用标识</label>
               <input id="wmId" type="text" placeholder="留空自动生成">
             </div>
-          </div>
         </div>
       </details>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
@@ -569,20 +580,21 @@
   <img id="imgLightboxEl" src="" alt="图片预览">
 </div>
 
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 <div id="abNotifStack" class="ab-notif-stack" aria-live="polite"></div>
 
 <script src="/static/marked.min.js" defer></script>
-<script src="/static/app/idb.js?v=7.22" defer></script>
-<script src="/static/app/ui.js?v=7.22" defer></script>
-<script src="/static/app/cards.js?v=7.22" defer></script>
-<script src="/static/app/inbox.js?v=7.22" defer></script>
-<script src="/static/app/remote.js?v=7.22" defer></script>
-<script src="/static/app/webhooks.js?v=7.22" defer></script>
-<script src="/static/app/mounts.js?v=7.22" defer></script>
-<script src="/static/app/updater.js?v=7.22" defer></script>
-<script src="/static/app/uploads.js?v=7.22" defer></script>
-<script src="/static/app/flow.js?v=7.22" defer></script>
-<script src="/static/app/main.js?v=7.22" defer></script>
+<script src="/static/app/idb.js?v=7.23" defer></script>
+<script src="/static/app/ui.js?v=7.23" defer></script>
+<script src="/static/app/cards.js?v=7.23" defer></script>
+<script src="/static/app/inbox.js?v=7.23" defer></script>
+<script src="/static/app/remote.js?v=7.23" defer></script>
+<script src="/static/app/webhooks.js?v=7.23" defer></script>
+<script src="/static/app/mounts.js?v=7.23" defer></script>
+<script src="/static/app/updater.js?v=7.23" defer></script>
+<script src="/static/app/uploads.js?v=7.23" defer></script>
+<script src="/static/app/flow.js?v=7.23" defer></script>
+<script src="/static/app/workbench.js?v=7.23" defer></script>
+<script src="/static/app/main.js?v=7.23" defer></script>
 </body>
 </html>

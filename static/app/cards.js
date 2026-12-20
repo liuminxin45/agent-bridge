@@ -334,6 +334,12 @@
     const isResolved = ix.status === 'resolved' || !!ix.answered;
     const isExpired = ix.status === 'expired';
     const questions = ix.questions;
+    const target = a.flowContext?.() || {};
+    const draftKey = 'ab_question:' + JSON.stringify([target.node,target.agent,target.sid,iid,ix.createdMs]);
+    const active = () => {
+      const c = a.flowContext?.() || {};
+      return c.node === target.node && c.agent === target.agent && c.sid === target.sid;
+    };
 
     const card = document.createElement('div');
     card.className = 'ab-card ab-q-card';
@@ -349,10 +355,20 @@
       `${badge}` +
       `</div>` +
       `<div class="ab-q-body"></div>` +
-      (!isResolved && !isExpired ? `<div class="ab-card-acts"><button type="button" class="ab-btn primary" data-submit="1">提交</button></div>` : '');
+      (!isResolved && !isExpired ? `<div class="ab-card-acts"><button type="button" class="ab-btn primary" data-submit="1">提交回答</button></div>` : '');
 
     const body = card.querySelector('.ab-q-body');
-    const state = {}; // qid -> string | string[]
+    const state = Object.create(null);
+    const publicIds = new Set(questions.filter(q => !q.isSecret).map(q => q.id || 'q_0'));
+    const storeDraft = () => {
+      if (!iid || isResolved || isExpired) return;
+      const entries = Object.entries(state).filter(([id]) => publicIds.has(id));
+      try { sessionStorage.setItem(draftKey, JSON.stringify(Object.fromEntries(entries))); } catch (_) {}
+    };
+    try {
+      if (isResolved || isExpired) sessionStorage.removeItem(draftKey);
+      else if (iid) Object.assign(state, JSON.parse(sessionStorage.getItem(draftKey) || '{}'));
+    } catch (_) {}
     if (ix.answers && typeof ix.answers === 'object') {
       Object.assign(state, ix.answers);
     }
@@ -367,6 +383,8 @@
       const optsWrap = document.createElement('div');
       optsWrap.className = 'ab-q-opts';
       const opts = q.options || [];
+      optsWrap.setAttribute('role', q.multiSelect ? 'group' : 'radiogroup');
+      optsWrap.setAttribute('aria-label', q.question || q.header || '选项');
 
       const updateChipUI = () => {
         const curVal = state[qid];
@@ -376,6 +394,7 @@
             ? (Array.isArray(curVal) && curVal.includes(v))
             : (curVal === v);
           ch.classList.toggle('selected', !!active);
+          ch.setAttribute('aria-checked', String(!!active));
         });
       };
 
@@ -383,6 +402,15 @@
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'ab-opt-chip';
+        btn.setAttribute('role', q.multiSelect ? 'checkbox' : 'radio');
+        if (!q.multiSelect) btn.onkeydown = e => {
+          const dir = ['ArrowRight','ArrowDown'].includes(e.key) ? 1 : ['ArrowLeft','ArrowUp'].includes(e.key) ? -1 : 0;
+          if (!dir) return;
+          e.preventDefault();
+          const all = Array.from(optsWrap.children);
+          const next = all[(all.indexOf(btn) + dir + all.length) % all.length];
+          next.focus(); next.click();
+        };
         btn.dataset.val = opt.value || opt.label || '';
         btn.disabled = isResolved || isExpired;
         btn.innerHTML =
@@ -402,6 +430,7 @@
             if (inp) inp.value = '';
           }
           updateChipUI();
+          storeDraft();
         };
         optsWrap.appendChild(btn);
       });
@@ -412,6 +441,9 @@
         const inp = document.createElement('input');
         inp.type = q.isSecret ? 'password' : 'text';
         inp.className = 'ab-q-input';
+        inp.setAttribute('aria-label', q.question || q.header || '补充说明');
+        if (q.isSecret) inp.autocomplete = 'off';
+        if (q.multiSelect && Array.isArray(state[qid])) inp.value = state[qid].find(v => !opts.some(o => (o.value || o.label) === v)) || '';
         inp.placeholder = opts.length ? '或输入自定义说明…' : '请输入回复内容…';
         inp.disabled = isResolved || isExpired;
         if (!Array.isArray(state[qid]) && state[qid] && !opts.some((o) => o.value === state[qid])) {
@@ -427,6 +459,7 @@
             state[qid] = txt;
             updateChipUI();
           }
+          storeDraft();
         };
         item.appendChild(inp);
       }
@@ -436,35 +469,44 @@
     const subBtn = card.querySelector('button[data-submit]');
     if (subBtn) {
       subBtn.onclick = async () => {
-        const missing = questions.some((q) => {
+        if (!card.isConnected || !active() || subBtn.disabled) return;
+        const missing = questions.findIndex((q) => {
           const v = state[q.id || 'q_0'];
           return Array.isArray(v) ? !v.length : !String(v || '').trim();
         });
-        if (missing) {
+        if (missing >= 0) {
+          body.children[missing]?.querySelector('button,input')?.focus();
           if (a.toast) a.toast('请先完成所有必选项或填写内容');
           return;
         }
-        subBtn.disabled = true;
+        if (!navigator.onLine || window.BridgeRemote?.isOffline(target.node)) return a.toast?.('目标设备离线，回答已保留');
+        const lock = value => card.querySelectorAll('input,button').forEach(el => el.disabled = value);
+        lock(true);
         subBtn.textContent = '提交中…';
         try {
           const j = await a.api('/api/interactions/respond', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ interactionId: iid, answers: state, action: 'submit' }),
+            nodeId: target.node, method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ interactionId:iid, agent:target.agent, sessionId:target.sid, answers:state, action:'submit' }),
           });
-          if (j && j.ok) {
+          if (!active()) return;
+          if (j?.ok || j?.alreadyResolved) {
+            try { sessionStorage.removeItem(draftKey); } catch (_) {}
+            subBtn.textContent = j.ok ? '已提交' : '已在其他端处理';
             window.BridgeInbox?.refresh();
-            if (a.toast) a.toast(j.liveDelivered ? '已实时传回 Agent 继续执行' : '已发送回复恢复会话');
-            if (a.reloadCurrent) setTimeout(() => a.reloadCurrent(), 450);
-          } else {
-            subBtn.disabled = false;
-            subBtn.textContent = '提交';
-            if (a.toast) a.toast('提交失败：' + ((j && j.error) || '未知错误'));
+            a.reloadCurrentSilent?.();
+            return;
           }
-        } catch (e) {
+          if (!j) throw new Error('missing response');
+          lock(false);
+          subBtn.textContent = '提交回答';
+          a.toast?.(j.error || '提交失败，已保留回答');
+        } catch (_) {
+          if (!active()) return;
+          subBtn.textContent = '核对结果';
           subBtn.disabled = false;
-          subBtn.textContent = '提交';
-          if (a.toast) a.toast('网络异常，提交失败');
+          subBtn.onclick = () => active() && a.reloadCurrent?.();
+          a.toast?.('未收到回执，请核对后再提交');
+          a.reloadCurrentSilent?.();
         }
       };
     }
@@ -475,6 +517,11 @@
     const a = app();
     if (!pr || !pr.plan) return null;
     const isResolved = pr.status === 'resolved' || !!pr.approved;
+    const target = a.flowContext?.() || {};
+    const active = () => {
+      const c = a.flowContext?.() || {};
+      return c.node === target.node && c.agent === target.agent && c.sid === target.sid;
+    };
     const card = document.createElement('div');
     card.className = 'ab-card ab-plan-card';
     if (pr.interactionId) card.dataset.iid = pr.interactionId;
@@ -488,17 +535,18 @@
       `<span class="dd-opt-row">${ICO_PLAN}<span>实施计划</span></span>` +
       `<div style="display:flex;gap:4px;align-items:center">${badge}<button type="button" class="icon-btn" style="width:26px;height:26px" title="展开/收起全文" aria-label="展开或收起计划" data-expand="1">${iconExp}</button></div>` +
       `</div>` +
-      `<div class="ab-plan-body bubble" style="width:100%;max-width:100%;padding:12px 14px">${a.md ? a.md(pr.plan) : esc(pr.plan)}</div>` +
-      (!isResolved && pr.interactionId
+      `<div class="ab-plan-body bubble expanded" style="width:100%;max-width:100%;padding:12px 14px">${a.md ? a.md(pr.plan) : esc(pr.plan)}</div>` +
+      (!isResolved && pr.interactionId && (!pr.status || pr.status === 'pending')
         ? `<div class="ab-card-acts">` +
-          ui().button({ label: '批准', variant: 'primary', attrs: 'data-approve="1"' }) +
-          ui().iconButton({ icon: 'edit', iconSize: 14, title: '修改计划', ariaLabel: '修改计划', attrs: 'data-revise="1"' }) +
+          ui().button({ label: '批准计划', variant: 'primary', attrs: 'data-approve="1"' }) +
+          ui().button({ label: '提修改', attrs: 'data-revise="1"' }) +
           `</div>`
         : '');
 
     const bodyEl = card.querySelector('.ab-plan-body');
     const expBtn = card.querySelector('button[data-expand]');
     if (expBtn && bodyEl) {
+      expBtn.innerHTML = iconCol;
       expBtn.onclick = () => {
         const exp = bodyEl.classList.toggle('expanded');
         expBtn.innerHTML = exp ? iconCol : iconExp;
@@ -508,28 +556,36 @@
     const appBtn = card.querySelector('button[data-approve]');
     if (appBtn) {
       appBtn.onclick = async () => {
+        if (!card.isConnected || !active() || appBtn.disabled) return;
+        const newest = Array.from(document.querySelectorAll('.ab-plan-card[data-iid] button[data-approve]')).at(-1);
+        if (newest && newest !== appBtn) return a.toast?.('计划已更新，请核对最新版本');
+        if (!navigator.onLine || window.BridgeRemote?.isOffline(target.node)) return a.toast?.('目标设备离线，请稍后确认');
         appBtn.disabled = true;
-        appBtn.textContent = '执行中…';
+        appBtn.textContent = '提交中…';
         try {
           const j = await a.api('/api/interactions/respond', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ interactionId: pr.interactionId, action: 'approve' }),
+            nodeId: target.node, method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ interactionId:pr.interactionId, agent:target.agent, sessionId:target.sid, action:'approve' }),
           });
-          if (j && j.ok) {
+          if (!active()) return;
+          if (!j) throw new Error('missing response');
+          if (j.ok || j.alreadyResolved) {
+            appBtn.textContent = j.ok ? '已批准' : '已在其他端处理';
             window.BridgeInbox?.refresh();
-            if (a.onPlanApproved) a.onPlanApproved();
-            if (a.toast) a.toast('已批准计划，已切回执行模式并继续');
-            if (a.reloadCurrent) setTimeout(() => a.reloadCurrent(), 500);
+            if (j.ok) a.onPlanApproved?.();
+            a.reloadCurrentSilent?.();
           } else {
             appBtn.disabled = false;
-            appBtn.textContent = '批准';
-            if (a.toast) a.toast('操作失败：' + ((j && j.error) || ''));
+            appBtn.textContent = '批准计划';
+            a.toast?.(j.error || '未能确认计划');
+            a.reloadCurrentSilent?.();
           }
-        } catch (e) {
+        } catch (_) {
+          if (!active()) return;
+          appBtn.textContent = '核对结果';
           appBtn.disabled = false;
-          appBtn.textContent = '批准';
-          if (a.toast) a.toast('网络异常');
+          appBtn.onclick = () => active() && a.reloadCurrent?.();
+          a.reloadCurrentSilent?.();
         }
       };
     }
@@ -537,11 +593,7 @@
     const revBtn = card.querySelector('button[data-revise]');
     if (revBtn) {
       revBtn.onclick = () => {
-        if (a.addComposerContextChip) {
-          a.addComposerContextChip({ kind: 'plan', title: '调整实施计划', content: pr.plan || '' });
-        } else if (a.focusComposerWith) {
-          a.focusComposerWith('请调整该计划：');
-        }
+        if (active()) a.addComposerContextChip?.({ kind:'plan', title:'调整实施计划', content:pr.plan || '' });
       };
     }
     return card;

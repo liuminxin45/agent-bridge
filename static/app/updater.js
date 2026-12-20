@@ -19,22 +19,22 @@
   function syncDot(avail) {
     const dot = document.getElementById('updateDot');
     if (dot) dot.classList.toggle('on', !!avail);
-    const mobileDot = document.getElementById('mobileUpdateDot');
-    if (mobileDot) mobileDot.hidden = !avail;
+
   }
 
   function stateLabel(n) {
     if (!n.online) return { cls: 'bad', text: '离线' };
     if (!n.supported) return { cls: 'warn', text: '旧版' };
+    if (n.runningVersion && n.runningVersion!==n.currentVersion) return {cls:'warn',text:'等待切换'};
     const st = n.state || 'idle';
     if (st === 'waiting_idle') {
       const cnt = (n.waitingTurns || []).length;
       return {
         cls: 'warn',
-        text: cnt > 0 ? `等待空闲 (${cnt})` : '等待重启',
+        text: cnt > 0 ? '等待任务结束' : '等待重启',
       };
     }
-    if (st === 'pending_restart') return { cls: 'warn', text: '热重启中' };
+    if (st === 'pending_restart') return { cls: 'warn', text: '等待切换' };
     if (st === 'checking') return { cls: 'accent', text: '检查中' };
     if (st === 'downloading') return { cls: 'accent', text: '下载中' };
     if (st === 'verifying' || st === 'applying') return { cls: 'accent', text: '安装中' };
@@ -92,13 +92,13 @@
 
     const cardsHtml = nodes.map((n) => {
       const badge = stateLabel(n);
-      const curV = n.currentVersion ? `v${n.currentVersion}` : '未知';
+      const curV = n.runningVersion || n.currentVersion ? `v${n.runningVersion || n.currentVersion}` : '未知';
       const latV = n.latest && n.latest.version ? `v${n.latest.version}` : '—';
       const isGit = !!n.isGitCheckout;
       const st = n.state || 'idle';
 
       let acts = '';
-      if (n.online && n.supported) {
+      if (n.online && n.supported && (!n.runningVersion || n.runningVersion===n.currentVersion)) {
         if (st === 'waiting_idle') {
           acts += ui().iconButton({ variant: 'warn', icon: 'cancelCircle', iconSize: 15, title: '取消等待更新', ariaLabel: '取消等待更新', onclick: `BridgeUpdater.cancelNode('${esc(n.id)}')` });
         } else if (!isGit && n.updateAvailable && !isActiveState(st)) {
@@ -110,7 +110,7 @@
       }
 
       const unsupportedHint = (n.remote && n.online && !n.supported)
-        ? `<span style="font-size:11.5px;color:var(--ink-muted)">需先在该节点运行 deploy.ps1</span>`
+        ? `<span style="font-size:13px;color:var(--ink-muted)">需先在该节点运行 deploy.ps1</span>`
         : '';
 
       const waitTurns = n.waitingTurns || [];
@@ -140,49 +140,89 @@
     }).join('');
 
     const primary = nodes.find((n) => !n.remote) || nodes[0] || {};
-    const lat = primary.latest || (nodes.find((n) => n.latest) || {}).latest;
+    const lat = primary.latest;
     const relHtml = lat ? (
       `<div class="upd-section">` +
       `<div class="upd-sec-title"><span>Release ${esc(lat.tag)}</span>${lat.htmlUrl ? ui().iconButton({ tag: 'a', size: 'sm', icon: 'github', iconSize: 15, href: lat.htmlUrl, target: '_blank', rel: 'noopener', title: '在 GitHub 查看 Release', ariaLabel: 'GitHub Release' }) : ''}</div>` +
-      (lat.asset ? `<div style="font-size:12px;color:var(--ink-muted);margin-bottom:6px">安装包：<code>${esc(lat.asset.name)}</code> (${Math.round((lat.asset.size || 0) / 1024)} KB)</div>` : '') +
+      (lat.asset ? `<div style="font-size:13px;color:var(--ink-muted);margin-bottom:6px">安装包：<code>${esc(lat.asset.name)}</code> (${Math.round((lat.asset.size || 0) / 1024)} KB)</div>` : '') +
       (lat.body ? `<pre class="upd-notes">${esc(lat.body)}</pre>` : '') +
       `</div>`
     ) : '';
 
     const cfg = primary.config || {};
     const autoOn = cfg.autoUpdate !== undefined ? !!cfg.autoUpdate : !!(cfg.checkEnabled && cfg.autoInstall);
+    const daily=cfg.scheduleMode?cfg.scheduleMode==='daily':cfg.checkIntervalMin>=1440;
     const cfgHtml = (
       `<div class="upd-section">` +
-      `<div class="upd-sec-title"><span>自动更新设置（当前节点）</span><span style="font-weight:400;font-size:11.5px;color:var(--ink-muted)">认证源：${esc(tokenSrcLabel(cfg.tokenSource))}</span></div>` +
+      `<div class="upd-sec-title"><span>自动更新 · ${esc(primary.name || '本机')}</span><span style="font-weight:400;font-size:13px;color:var(--ink-muted)">认证源：${esc(tokenSrcLabel(cfg.tokenSource))}</span></div>` +
       `<div class="upd-form">` +
       ui().switchRow({
         id: 'updAutoSwitch',
         title: '自动更新',
-        desc: '开启后每天自动检查 GitHub Release 并在所有任务结束后热更新重启',
+        desc: '按计划检查更新。等待所有任务结束并经过空闲缓冲后安装',
         checked: autoOn,
-        onchange: 'BridgeUpdater.onAutoToggle(this.checked)',
+
       }) +
-      `<label class="wm-chk"><input id="updPreRel" type="checkbox"${cfg.includePrerelease ? ' checked' : ''}><span>包含 Pre-release 预发布版本</span></label>` +
+      `<label class="wm-chk"><input id="updPreRel" type="checkbox"${cfg.includePrerelease ? ' checked' : ''}><span>包含预发布版本，可能不稳定</span></label>` +
       `<div class="upd-form-grid-3">` +
       `<div class="ab-field" style="margin:0"><label for="updRepo">GitHub 仓库 (owner/repo)</label><input id="updRepo" type="text" value="${esc(cfg.repo || 'liuminxin45/agent-bridge')}"></div>` +
+        `<div class="ab-field"><label for="updPlan">检查方式 · ${esc(cfg.timezone || '设备本地时间')}</label><select id="updPlan"><option value="daily"${daily?' selected':''}>每日定时</option><option value="interval"${daily?'':' selected'}>按间隔</option></select></div>` +
       `<div class="ab-field" style="margin:0"><label for="updSchedTime">每日检查时间</label><input id="updSchedTime" type="time" value="${esc(cfg.scheduleTime || '04:00')}"></div>` +
+      `<div class="ab-field" style="margin:0"><label for="updInterval">检查间隔（分钟）</label><input id="updInterval" type="number" min="5" max="10080" value="${esc(cfg.checkIntervalMin || 1440)}"></div>` +
       `<div class="ab-field" style="margin:0"><label for="updGrace">空闲缓冲 (秒)</label><input id="updGrace" type="number" min="3" max="300" value="${esc(cfg.idleGraceS != null ? cfg.idleGraceS : 15)}"></div>` +
       `</div>` +
       `<details class="wm-adv" style="margin-top:4px">` +
       `<summary>高级选项与私有仓库鉴权</summary>` +
       `<div class="wm-adv-body">` +
-      `<div class="ab-field" style="margin:0"><label for="updInterval">检查周期（分钟，1440 = 每天按上方时刻检查）</label><input id="updInterval" type="number" min="5" max="10080" value="${esc(cfg.checkIntervalMin || 1440)}"></div>` +
-      `<div class="ab-field" style="margin:0"><label for="updToken">GitHub Token（私有仓库无 gh CLI 登录时填写，留空保持当前）</label><div style="display:flex;gap:6px;align-items:center"><input id="updToken" type="password" style="flex:1;min-width:0" placeholder="${cfg.hasToken ? '已配置 Token (' + esc(cfg.tokenPreview || '****') + ')，留空保持不变' : 'ghp_... / github_pat_...'}">${cfg.tokenSource === 'config' ? ui().iconButton({ variant: 'danger', icon: 'trash', iconSize: 14, title: '清除已保存 Token', ariaLabel: '清除 Token', onclick: 'BridgeUpdater.saveConfig(true)' }) : ''}</div></div>` +
+      `<div class="ab-field" style="margin:0"><label for="updToken">GitHub Token（私有仓库无 gh CLI 登录时填写，留空保持当前）</label><div style="display:flex;gap:6px;align-items:center"><input id="updToken" autocomplete="new-password" type="password" style="flex:1;min-width:0" placeholder="${cfg.hasToken ? '已配置 Token (' + esc(cfg.tokenPreview || '****') + ')，留空保持不变' : 'ghp_... / github_pat_...'}">${cfg.tokenSource === 'config' ? ui().iconButton({ variant: 'danger', icon: 'trash', iconSize: 14, title: '清除已保存 Token', ariaLabel: '清除 Token', onclick: 'BridgeUpdater.saveConfig(true)' }) : ''}</div></div>` +
       `</div>` +
       `</details>` +
       `<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">` +
-      `<button type="button" class="ab-btn-primary" onclick="BridgeUpdater.saveConfig(false)">保存</button>` +
+      `<button type="button" class="ab-btn primary" id="updSubmit" onclick="BridgeUpdater.saveConfig(false)">保存设置</button>` +
       `</div>` +
       `</div>` +
       `</div>`
     );
 
-    body.innerHTML = `<div class="upd-nodes">${cardsHtml}</div>${relHtml}${cfgHtml}`;
+    const editing=body.querySelector('.upd-form');
+    if (editing && (editing.dataset.dirty==='true' || editing.contains(document.activeElement))) {
+      body.querySelector('.upd-nodes').innerHTML = cardsHtml;
+    } else {
+      body.innerHTML = `<div class="upd-nodes">${cardsHtml}</div>${relHtml}${primary.remote || !primary.config ? '' : cfgHtml}`;
+      const form=body.querySelector('.upd-form');
+      if (form) {
+        const field=id=>document.getElementById(id);
+        const note=document.createElement('p');
+        note.role='status'; note.id='updPreview';
+        field('updSubmit').parentElement.before(note);
+        const preview=()=>{
+          const daily=field('updPlan').value==='daily';
+          const time=field('updSchedTime'), interval=field('updInterval');
+          for (const input of [time,interval]) {
+            input.disabled=daily!==(input===time);
+            input.parentElement.hidden=input.disabled;
+            input.required=true;
+          }
+          field('updGrace').required=true;
+          const now=Date.now();
+          let next;
+          if (daily && time.value && /^UTC[+-]\d{4}$/.test(cfg.timezone||'')) {
+            const zone=cfg.timezone, offset=(+zone.slice(4,6)*60 + +zone.slice(6))*(zone[3]==='-'?-1:1)*60000;
+            const local=new Date(now+offset), [h,m]=time.value.split(':').map(Number);
+            next=local.setUTCHours(h,m,0,0)-offset;
+            if(next<=now) next+=86400000;
+            if(primary.lastCheckMs && now-primary.lastCheckMs>=86400000) next=now+60000;
+          } else if (!daily && interval.checkValidity()) {
+            next=primary.lastCheckMs?Math.max(now+15000,primary.lastCheckMs+interval.valueAsNumber*60000):now+60000;
+          }
+          note.textContent=!field('updAutoSwitch').checked?'自动更新已关闭，保存后生效。':
+            next?'预计下次检查（浏览器本地时间）'+fmtTime(next):'请核对目标设备上的检查时间。';
+        };
+        preview();
+        form.oninput=()=>{form.dataset.dirty='true';preview();};
+        form.onchange=form.oninput;
+      }
+    }
     schedulePollIfNeeded();
   }
 
@@ -231,6 +271,8 @@
   }
 
   async function applyNode(nodeId) {
+    const target=allData?.nodes?.find(n=>n.id===nodeId);
+    if (!target || !confirm('在 '+(target.name||nodeId)+' 上安装 '+(target.latest?.version||'最新可用版本')+'？任务结束后将重启服务。')) return;
     toast('正在下载并预检更新包…');
     try {
       const j = await fetch(`${nodeApiPrefix(nodeId)}/admin/update/apply`, {
@@ -275,6 +317,8 @@
   }
 
   async function pushNode(nodeId) {
+    const target=allData?.nodes?.find(n=>n.id===nodeId);
+    if (!target || !confirm('在 '+(target.name||nodeId)+' 上从本机推送并安装 '+(target.latest?.version||'最新可用版本')+'？任务结束后将重启服务。')) return;
     toast('正在由本机拉取更新包并推送至远端节点…');
     try {
       const j = await fetch('/api/admin/update/apply', {
@@ -296,7 +340,8 @@
   function collectFormPayload(clearToken) {
     const repo = ((document.getElementById('updRepo') || {}).value || '').trim();
     const scheduleTime = ((document.getElementById('updSchedTime') || {}).value || '04:00').trim();
-    const idleGraceS = Number((document.getElementById('updGrace') || {}).value || 15);
+    const idleGraceS = document.getElementById('updGrace').valueAsNumber;
+    const scheduleMode = document.getElementById('updPlan').value;
     const interval = Number((document.getElementById('updInterval') || {}).value || 1440);
     const autoUpdate = !!(document.getElementById('updAutoSwitch') || {}).checked;
     const includePrerelease = !!(document.getElementById('updPreRel') || {}).checked;
@@ -309,16 +354,26 @@
       autoInstall: autoUpdate,
       scheduleTime,
       idleGraceS,
-      checkIntervalMin: interval,
+      scheduleMode,
+      checkIntervalMin: scheduleMode==='daily'?1440:interval,
       includePrerelease,
     };
-    if (clearToken) payload.clearToken = true;
+    if (clearToken) return {clearToken:true};
     else if (tok) payload.githubToken = tok;
     return payload;
   }
 
   async function saveConfig(clearToken) {
+    const form=document.querySelector('#updateModal .upd-form');
+    if(!form || form.inert) return;
+    for(const el of form.querySelectorAll('input')) if(!el.reportValidity())return;
+    if(clearToken && !confirm('清除本机保存的 GitHub 凭据？')) return;
     const payload = collectFormPayload(clearToken);
+    if(!clearToken && !/^[\w.-]+\/[\w.-]+$/.test(payload.repo)){
+      document.getElementById('updPreview').textContent='请填写 owner/repo 格式的仓库名';
+      document.getElementById('updRepo').focus(); return;
+    }
+    form.inert=true;
     try {
       const j = await fetch('/api/admin/update/config', {
         method: 'POST',
@@ -329,34 +384,13 @@
         toast('保存失败：' + ((j && j.error) || ''));
         return;
       }
+      form.dataset.dirty='false';
+      form.querySelector('#updToken').value='';
       toast('更新设置已保存');
       await loadAll(true);
     } catch (e) {
       toast('保存设置异常');
-    }
-  }
-
-  async function onAutoToggle(enabled) {
-    const payload = collectFormPayload(false);
-    payload.autoUpdate = !!enabled;
-    payload.checkEnabled = !!enabled;
-    payload.autoInstall = !!enabled;
-    try {
-      const j = await fetch('/api/admin/update/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      }).then((r) => r.json());
-      if (!j || !j.ok) {
-        toast('切换失败：' + ((j && j.error) || ''));
-        await loadAll(true);
-        return;
-      }
-      toast(enabled ? `已开启每日自动更新（${payload.scheduleTime}，避让活跃任务）` : '已关闭自动更新');
-      await loadAll(true);
-    } catch (e) {
-      toast('保存自动更新开关失败');
-    }
+    } finally { form.inert=false; }
   }
 
   function openModalForUpdate() {
@@ -396,7 +430,6 @@
     cancelNode,
     pushNode,
     saveConfig,
-    onAutoToggle,
     syncDot,
   };
 })();

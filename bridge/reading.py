@@ -249,6 +249,7 @@ class Reading:
         agent = req.get("agent")
         query = str(req.get("q", "")).strip().casefold()
         outline = req.get("outline")
+        session = str(req.get("sid") or "")
         if agent not in AGENTS or len(query) > 200 or (not query and not outline):
             raise ValueError("请指定会话或搜索内容")
         project = str(req.get("project") or "").casefold()
@@ -258,8 +259,9 @@ class Reading:
         with self.db() as db:
             if self.index_lock.acquire(timeout=1):
                 try:
-                    if outline:
-                        catalog = {outline:catalog[outline], **catalog}
+                    first = outline or session
+                    if first in catalog:
+                        catalog = {first:catalog[first], **catalog}
                     remaining = self._index(db, agent, catalog)
                 finally:
                     self.index_lock.release()
@@ -267,6 +269,9 @@ class Reading:
                 remaining = 1
             clauses = ["agent=?","instr(needle,?)>0"]
             args = [agent,query]
+            if session:
+                clauses.append("sid=?")
+                args.append(session)
             if self.has_fts and len(query)>=3 and "\x00" not in query:
                 clauses.append("rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?)")
                 args.append('"'+query.replace('"','""')+'"')

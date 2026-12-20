@@ -21,6 +21,12 @@ class ReadingTest(unittest.TestCase):
                                lambda sid:"actual" if sid=="draft" else sid)
         self.profile = "1"*64
 
+    def test_scoped_search_indexes_without_returning_other_sessions(self):
+        self.catalog.append(dict(id="second", title="同项目", project="小游戏", lastMsgTs=4000))
+        self.assertEqual([x['sid'] for x in self.send('search', q='保留', sid='second')['items']], ['second'])
+        self.assertEqual(len(self.send('search', q='保留')['items']), 2)
+        self.assertEqual(self.send('search', q='保留', sid='not-found')['items'], [])
+
     def send(self, op, **kw):
         return self.reading.request(dict(profile=self.profile,agent="codex",op=op,**kw))
 

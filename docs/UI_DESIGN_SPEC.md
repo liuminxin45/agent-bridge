@@ -172,3 +172,7 @@ Agent Bridge 参考 **Google Material Design 3 (M3)**、**Gemini Web / Google AI
 ## 工作台资源 7.22
 
 沿用三项手机导航。对话列表承载原位筛选，原会话承载审批和回复验收。顶部标题与详情按钮打开同一会话详情，工作区内容作为子视图使用同一容器。应用页通过 TailRemote 卡打开独立标签。搜索、阅读位置、收藏、分支和验收共用 flow.js 与 flow.css。界面组件与静态版本在 index.html、static/sw.js、static/app/ui.js 和 static/ui-kit.html 同步维护。
+
+## 工作台资源 7.23
+
+三个主入口为对话、应用、操作。顶栏范围切换、搜索、最近提醒独立呈现。会话菜单提供行级操作。进入嵌入应用时隐藏工作台导航。控件焦点、深浅主题、安全区和触摸范围沿用 ABUI。工作台样式按 workbench.css、notifications.css、applications.css、composer.css 分组，随同一版本加载。详见[工作台交付清单](WORKBENCH_UX_042.md)。

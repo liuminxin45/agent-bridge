@@ -82,7 +82,7 @@ def run(browser, width, folder):
     page.wait_for_function("BridgeFlow.awaiting('local','codex','sid')")
     page.wait_for_timeout(350)
     if mobile:
-        page.locator("#remoteToggle").click()
+        page.locator("#chatTitle").click()
     page.locator('[data-remote="git"]:visible').first.click()
     expect(page.locator("#wsDrawer")).to_be_visible()
     assert page.evaluate("!!document.querySelector('#remoteBody #wsDrawer,#remoteInspector #wsDrawer')")

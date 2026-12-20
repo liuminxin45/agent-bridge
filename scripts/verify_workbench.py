@@ -33,7 +33,7 @@ def verify(port, version, prev_pid=0, desktop=False):
         raise ValueError("等待旧进程排空")
     checks = ["进程版本"]
     idx = get(port, "/").decode("utf-8")
-    for name in ("remote.js", "remote.css", "inbox.js", "inbox.css", "main.js", "uploads.js", "flow.css", "flow.js"):
+    for name in ("remote.js", "remote.css", "inbox.js", "inbox.css", "main.js", "uploads.js", "flow.css", "flow.js", "workbench.js", "workbench.css", "webhooks.js", "composer.css", "notifications.css", "applications.css"):
         match = re.search(r"/static/app/" + re.escape(name) + r"\?v=[0-9.]+", idx)
         if not match or len(get(port, match.group())) < 100:
             raise ValueError("静态文件缺失 " + name)

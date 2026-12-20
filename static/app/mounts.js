@@ -248,8 +248,7 @@
   function hostSummary(rawUrl) {
     try {
       const u = new URL(rawUrl);
-      const p = (u.pathname && u.pathname !== '/') ? u.pathname : '';
-      return u.host + p;
+      return u.host;
     } catch (e) {
       return rawUrl || '';
     }
@@ -351,28 +350,34 @@
     if (home) home.style.display = viewMode === 'home' ? 'flex' : 'none';
     if (viewer) viewer.style.display = viewMode === 'viewer' ? 'flex' : 'none';
     if (pane) pane.classList.toggle('fullscreen', isFullscreen && viewMode === 'viewer');
+    byId('webFallback')?.remove();
     const vPop = document.getElementById('webViewerMorePop');
     if (vPop && vPop.classList.contains('on')) vPop.innerHTML = renderViewerMoreHtml();
   }
 
+  const byId = id => document.getElementById(id);
+  const releasedTabs = new Set();
+  const selectedApps = () => {
+    try {return new Set(JSON.parse(localStorage.getItem('ab_favorite_apps') || '[]'));} catch {return new Set();}
+  };
+  function favorite(key) {
+    const keys=selectedApps();
+    if(keys.has(key)) keys.delete(key); else keys.add(key);
+    try {localStorage.setItem('ab_favorite_apps',JSON.stringify([...keys]));} catch {toast('未能在此设备保存收藏');}
+    renderGrid();
+  }
+  let gridTop=0, loadVersion=0, viewVersion=0, formVersion=0, probe;
   function renderNodeFilter() {
-    const box = document.getElementById('webNodeFilter');
+    const box=byId('webNodeFilter');
     if (!box) return;
-    if (filterNode === 'all') {
-      box.style.display = 'none';
-      box.innerHTML = '';
-      return;
-    }
-    const n = findNodeObj(filterNode);
-    const stDot = (n && n.online) ? (n.supported !== false ? 'ok' : 'warn') : 'bad';
-    const label = (n && n.name) || filterNode;
-    box.style.display = 'flex';
-    box.innerHTML =
-      `<button type="button" class="web-filter-chip active" title="清除节点筛选" onclick="BridgeMounts.setFilter('all')">` +
-      ui().statusDot(stDot) +
-      `<span>${esc(label)}</span>` +
-      ui().icon('close', { size: 11, strokeWidth: 2.3 }) +
-      `</button>`;
+    if (!nodesData.some(n=>n.id===filterNode)) filterNode='all';
+    const active=openTabs.get(activeTabKey);
+    const canResume=active && (filterNode==='all'||active.nodeId===filterNode);
+    box.style.display=nodesData.length>1||canResume?'flex':'none';
+    box.innerHTML=(nodesData.length>1?
+      '<select class="ctl-select" id="webScope" aria-label="应用设备" onchange="BridgeMounts.setFilter(this.value)">'+
+      '<option value="all">全部设备</option>'+nodesData.map(n=>`<option value="${esc(n.id)}"${n.id===filterNode?' selected':''}>${esc(n.name||n.id)} · ${n.online?(n.supported?'在线':'不支持'):'离线'}</option>`).join('')+'</select>':'')+
+      (canResume?ui().button({label:'继续使用 · '+(active.mount.name||active.mount.id),variant:'tonal',icon:'grid',className:'web-continue',onclick:'BridgeMounts.resumeViewer()'}):'');
   }
 
   function recentKeys() {
@@ -401,10 +406,9 @@
     nodesData.forEach((n) => {
       if (filterNode !== 'all' && n.id !== filterNode) return;
       if (!n.online) {
-        if (filterNode !== 'all') selectedOfflineNotes.push(`${n.name || n.id} 当前离线`);
-        return;
+        selectedOfflineNotes.push(`${n.name || n.id} 当前离线`);
       }
-      if (!n.supported) {
+      if (n.online && !n.supported) {
         if (filterNode !== 'all') selectedOfflineNotes.push(`${n.name || n.id} 尚未支持应用`);
         return;
       }
@@ -420,7 +424,7 @@
         ? `<div class="web-empty-note">${esc(selectedOfflineNotes.join('、'))}</div>`
         : '';
       if (q) {
-        host.innerHTML = `<div class="web-empty"><div>未找到匹配 “${esc(searchQ)}” 的应用</div>${note}</div>`;
+        host.innerHTML = `<div class="web-empty"><div>未找到匹配 “${esc(searchQ)}” 的应用</div>${note}${ui().button({label:'清空搜索',onclick:'BridgeMounts.clearOrCloseSearch()'})}</div>`;
       } else {
         host.innerHTML = ui().emptyState({
           icon: 'grid',
@@ -436,10 +440,13 @@
 
     // Group cards by mount.group (ungrouped first or grouped nicely)
     const groups = new Map();
-    const recent = q ? [] : recentKeys().map(k => cards.find(it => tabKey(it.node.id, it.mount.id) === k)).filter(Boolean);
+    const pins=selectedApps();
+    const favs=q?[]:cards.filter(x=>pins.has(tabKey(x.node.id,x.mount.id)));
+    if(favs.length)groups.set('收藏',favs);
+    const recent = q ? [] : recentKeys().map(k => cards.find(it => tabKey(it.node.id, it.mount.id) === k)).filter(x=>x && !favs.includes(x));
     if (recent.length && cards.length > 1) groups.set('最近使用', recent);
     cards.forEach((item) => {
-      if (groups.has('最近使用') && recent.includes(item)) return;
+      if (favs.includes(item) || (groups.has('最近使用') && recent.includes(item))) return;
       const g = (item.mount.group || '').trim() || '全部应用';
       if (!groups.has(g)) groups.set(g, []);
       groups.get(g).push(item);
@@ -456,12 +463,13 @@
         const nodeChip = multiNode
           ? `<span class="web-card-node">${esc(node.name || node.id)}</span>`
           : '';
-        const flags = [];
+        const flags = [node.online?'':'设备离线',releasedTabs.has(key)?'需重新载入':''];
+        if (getMountOpenMode(mount) === 'direct') flags.push('直连');
         if (getMountOpenMode(mount) === 'proxy') {
           flags.push('反代');
           if (!mount.proxyExternal) flags.push('仅站内');
         }
-        const subMeta = [hostSummary(mount.url), ...flags].filter(Boolean).join(' · ');
+        const subMeta = [...flags,hostSummary(mount.url)].filter(Boolean).join(' · ');
         const moreBtn = ui().iconButton({
           size: 'sm',
           icon: 'moreH',
@@ -474,13 +482,14 @@
 
         // A native link preserves the user's tap on mobile. Neither history
         // restoration nor the app grid itself may start a remote session.
+        if(!node.online) return `<div class="web-card web-offline"><span class="web-card-ico">${ui().icon('grid',{size:18})}</span><div class="web-card-body"><span class="web-card-name">${esc(mount.name||mount.id)}</span><div class="web-card-sub">${nodeChip}设备离线</div></div>${ui().iconButton({title:'重新连接',icon:'refresh',onclick:'BridgeMounts.load(true)'})}</div>`;
         if (needsOwnTab(mount)) {
           const title = esc(mount.name || mount.id);
           return `<div class="web-card web-standalone" oncontextmenu="BridgeMounts.openCardMenuAt(event,'${esc(node.id)}','${esc(mount.id)}')">` +
             `<a class="web-standalone-link" href="${esc(mount.url)}" target="_blank" rel="noopener noreferrer" data-app-key="${esc(key)}" aria-label="${title}，在新标签页打开">` +
             `<span class="web-card-ico">${ui().icon('external', { size: 20 })}</span>` +
             `<span class="web-card-body"><span class="web-card-title"><span class="web-card-name">${title}</span></span>` +
-            `<span class="web-card-sub">${nodeChip}<span class="web-card-url">新标签打开 · ${esc(hostSummary(mount.url))}</span></span></span></a>` +
+            `<span class="web-card-sub">${nodeChip}<span class="web-card-url">新标签打开 · ${multiNode?'':esc(node.name||'本机')+' · '}${node.online?'':'设备离线 · '}${esc(hostSummary(mount.url))}</span></span></span></a>` +
             `<div class="web-card-acts">${moreBtn}</div></div>`;
         }
         const fav = mountFaviconUrl(node.id, mount);
@@ -528,49 +537,12 @@
 
   function renderHomeMoreHtml() {
     let html = '';
-    if (openTabs.size > 0) {
-      const active = openTabs.get(activeTabKey) || Array.from(openTabs.values()).pop();
-      const subLabel = openTabs.size > 1
-        ? `${openTabs.size} 个标签`
-        : ((active && (active.liveTitle || active.mount.name || active.mount.id)) || '');
-      html += ui().menuItem({
-        variant: 'more',
-        icon: 'grid',
-        label: '返回运行中应用',
-        sub: subLabel,
-        onclick: 'BridgeMounts.closeMenus();BridgeMounts.resumeViewer()',
-      });
-    }
     html += ui().menuItem({
       variant: 'more',
       icon: 'refresh',
       label: loading ? '正在刷新列表…' : '刷新应用列表',
       onclick: 'BridgeMounts.closeMenus();BridgeMounts.load(true)',
     });
-    if (nodesData.length > 1) {
-      html += ui().menuDivider();
-      html += ui().menuSection('节点筛选');
-      html += ui().menuItem({
-        variant: 'opt',
-        label: '全部节点',
-        active: filterNode === 'all',
-        checkSlot: true,
-        onclick: "BridgeMounts.closeMenus();BridgeMounts.setFilter('all')",
-      });
-      nodesData.forEach((n) => {
-        const stDot = n.online ? (n.supported ? 'ok' : 'warn') : 'bad';
-        const tip = !n.online ? '节点离线' : (!n.supported ? '节点版本较旧，尚未支持应用' : '在线');
-        html += ui().menuItem({
-          variant: 'opt',
-          iconHtml: ui().statusDot(stDot),
-          label: n.name || n.id,
-          title: tip,
-          active: filterNode === n.id,
-          checkSlot: true,
-          onclick: `BridgeMounts.closeMenus();BridgeMounts.setFilter('${esc(n.id)}')`,
-        });
-      });
-    }
     if (openTabs.size > 0) {
       html += ui().menuDivider();
       html += ui().menuItem({
@@ -660,14 +632,8 @@
     }
     html += ui().menuItem({
       variant: 'more',
-      icon: 'refresh',
-      label: '刷新页面',
-      onclick: "BridgeMounts.closeMenus();BridgeMounts.nav('reload')",
-    });
-    html += ui().menuItem({
-      variant: 'more',
       icon: isFullscreen ? 'minimize' : 'fullscreen',
-      label: isFullscreen ? '退出全屏' : '全屏专注',
+      label: isFullscreen ? '退出全屏' : '进入全屏',
       onclick: 'BridgeMounts.closeMenus();BridgeMounts.toggleFullscreen()',
     });
     html += ui().menuItem({
@@ -703,6 +669,12 @@
       label: '编辑配置',
       onclick: 'BridgeMounts.closeMenus();BridgeMounts.editActive()',
     });
+    html += ui().menuItem({
+      variant: 'more',
+      icon: 'refresh',
+      label: '重新载入',
+      onclick: "BridgeMounts.closeMenus();BridgeMounts.nav('reload')",
+    });
     if (openTabs.size > 1) {
       html += ui().menuItem({
         variant: 'more',
@@ -715,7 +687,7 @@
       variant: 'more',
       icon: 'cancelCircle',
       danger: true,
-      label: '关闭应用',
+      label: '关闭当前',
       onclick: 'BridgeMounts.closeMenus();BridgeMounts.closeActiveTab()',
     });
     return html;
@@ -761,6 +733,8 @@
     const mArg = esc(mountId);
     const keyArg = esc(tabKey(nodeId, mountId));
     let html =
+      ui().menuItem({variant:'more',icon:'pin',label:selectedApps().has(tabKey(nodeId,mountId))?'取消收藏':'收藏应用',
+        onclick:`BridgeMounts.closeMenus();BridgeMounts.favorite('${keyArg}')`})+
       ui().menuItem({
         variant: 'more',
         icon: 'external',
@@ -967,7 +941,10 @@
     closeMenus();
     activeTabKey = key;
     tab.lastUsed = Date.now();
-    rememberApp(key);
+    const fromGrid=viewMode==='home' && location.hash==='#web';
+    const hasParent=fromGrid || history.state?.mountFromHome;
+    if(viewMode==='home') gridTop=byId('webMountsGrid').scrollTop;
+    if(pushHistory)rememberApp(key);
     viewMode = 'viewer';
 
     openTabs.forEach((t, k) => {
@@ -980,12 +957,13 @@
     renderDirectHint();
     renderViewerBar();
     if (pushHistory && app().syncWebHash) {
-      app().syncWebHash(tab.nodeId, tab.mount.id, true);
+      app().syncWebHash(tab.nodeId, tab.mount.id, fromGrid);
+      if(hasParent) history.replaceState({...history.state,mountFromHome:true},'');
     }
   }
 
   function evictOldestTabIfNeeded() {
-    if (openTabs.size < MAX_LIVE_TABS) return;
+    if (openTabs.size < MAX_LIVE_TABS) return true;
     let oldestKey = '';
     let oldestTs = Infinity;
     openTabs.forEach((t, k) => {
@@ -996,29 +974,35 @@
     });
     if (oldestKey) {
       const old = openTabs.get(oldestKey);
+      if(!confirm(`已达到 ${MAX_LIVE_TABS} 个运行标签。关闭「${old.mount.name||old.mount.id}」并继续？未提交的内容可能丢失。`))return false;
+      releasedTabs.add(oldestKey);
       clearTabSlowTimer(old);
       if (old && old.iframe && old.iframe.parentNode) {
         old.iframe.parentNode.removeChild(old.iframe);
       }
       openTabs.delete(oldestKey);
     }
+    return true;
   }
 
   async function load(force = false) {
     if (loading && !force) return;
+    const token=++loadVersion;
     loading = true;
     const hPop = document.getElementById('webHomeMorePop');
     if (hPop && hPop.classList.contains('on')) hPop.innerHTML = renderHomeMoreHtml();
     if (!loadedOnce) renderGrid();
     try {
       const j = await fetch(force ? '/api/mounts/all?fresh=1' : '/api/mounts/all').then((r) => r.json());
+      if(token!==loadVersion)return;
       if (j && j.ok && Array.isArray(j.nodes)) {
-        nodesData = j.nodes;
+        nodesData = j.nodes.map(n=>n.online?n:{...n,mounts:findNodeObj(n.id)?.mounts||n.mounts||[]});
         loadedOnce = true;
       }
     } catch (e) {
       if (!loadedOnce) toast('加载应用列表失败');
     } finally {
+      if(token!==loadVersion)return;
       loading = false;
       renderGrid();
       renderViewerBar();
@@ -1053,13 +1037,20 @@
     }
     let tab = openTabs.get(key);
     if (!tab) {
-      evictOldestTabIfNeeded();
+      if(!findNodeObj(nid)?.online){toast('应用设备离线，请重新连接');return;}
+      if(releasedTabs.has(key) && (!pushHistory || !confirm('标签已释放。重新载入可能丢失未提交的内容，确认继续？'))){
+        if(!pushHistory)showHome(false);
+        return;
+      }
+      if(!evictOldestTabIfNeeded())return;
+      releasedTabs.delete(key);
       const host = document.getElementById('webFrameHost');
       if (!host) return;
       const plan = resolveEmbedPlan(nid, m);
       const src = plan.src;
       const iframe = document.createElement('iframe');
       iframe.className = 'web-frame';
+      iframe.title = m.name || m.id;
       iframe.src = src;
       iframe.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen');
       const nObj = findNodeObj(nid);
@@ -1086,7 +1077,7 @@
         lastUsed: Date.now(),
       };
       iframe.addEventListener('load', () => {
-        if (iframe.src === 'about:blank') return;
+        if (openTabs.get(key)!==tab || iframe.src === 'about:blank') return;
         tab.loaded = true;
         tab.showDirectHint = false;
         clearTabSlowTimer(tab);
@@ -1122,6 +1113,10 @@
       tab.iframe.parentNode.removeChild(tab.iframe);
     }
     openTabs.delete(key);
+    if(viewMode==='home') {
+      if(activeTabKey===key)activeTabKey=Array.from(openTabs.values()).sort((a,b)=>b.lastUsed-a.lastUsed)[0]?.key||'';
+      renderGrid();return;
+    }
     if (activeTabKey === key) {
       activeTabKey = '';
       renderDirectHint();
@@ -1141,13 +1136,18 @@
   }
 
   function showHome(pushHistory = true) {
+    ++viewVersion;
+    const parent=viewMode==='viewer' && history.state?.mountFromHome && !history.state?.layer;
     closeMenus();
+    if(isFullscreen)toggleFullscreen(false);
     viewMode = 'home';
     isFullscreen = false;
     syncViews();
     renderGrid();
+    if (byId('webMountsGrid'))byId('webMountsGrid').scrollTop=gridTop;
     if (pushHistory && app().syncWebHash) {
-      app().syncWebHash('', '', true);
+      if(parent) history.back();
+      else app().syncWebHash('', '', false);
     }
   }
 
@@ -1157,11 +1157,12 @@
   }
 
   function closeActiveTab() {
-    if (activeTabKey) closeTab(activeTabKey);
+    if (activeTabKey && confirmClose([openTabs.get(activeTabKey)])) closeTab(activeTabKey);
   }
 
   function closeOtherTabs() {
     const keep = activeTabKey;
+    if(!confirmClose(Array.from(openTabs.values()).filter(t=>t.key!==keep)))return;
     Array.from(openTabs.keys()).forEach((k) => {
       if (k !== keep) {
         const t = openTabs.get(k);
@@ -1174,7 +1175,12 @@
     renderGrid();
   }
 
+  function confirmClose(tabs) {
+    const list=tabs.map(t=>t.nodeName+' · '+(t.mount.name||t.mount.id)).join('、');
+    return !tabs.length || confirm('关闭 '+list+'？未提交的内容可能丢失。');
+  }
   function closeAllTabs() {
+    if(openTabs.size>1 && !confirmClose(Array.from(openTabs.values())))return;
     Array.from(openTabs.values()).forEach((t) => {
       clearTabSlowTimer(t);
       if (t && t.iframe && t.iframe.parentNode) t.iframe.parentNode.removeChild(t.iframe);
@@ -1187,10 +1193,13 @@
   }
 
   async function open(nodeId = '', mountId = '', pushHistory = false) {
+    const token=++viewVersion;
     if (!loadedOnce) await load(false);
+    if(token!==viewVersion)return;
     if (mountId) {
       const nid = nodeId || 'local';
       if (!findMount(nid, mountId)) await load(true);
+      if(token!==viewVersion)return;
       openTab(nid, mountId, pushHistory);
     } else {
       showHome(pushHistory);
@@ -1205,6 +1214,27 @@
     });
   }
 
+  let verifiedException='';
+  function validUrl(url) {
+    try {return /^https?:$/.test(new URL(url).protocol);}
+    catch {return false;}
+  }
+  function resetProbe() {
+    probe?.abort();probe=null;
+    lastTestFixCmd='';
+    byId('wmTestBtn').disabled=false;
+    byId('wmTestBtn').classList.remove('spinning');
+    byId('wmTestResult').textContent='';
+    byId('wmTestResult').className='wm-test-res';
+  }
+  function confirmTLS(node,url) {
+    if(!byId('wmInsecureTls').checked || modalOpenMode!=='proxy' || standaloneForm(url))return true;
+    const key=JSON.stringify([node,url]);
+    if(verifiedException===key)return true;
+    if(!confirm(`在 ${findNodeObj(node)?.name||node} 上跳过 ${hostSummary(url)} 的 HTTPS 证书校验？无法验证服务器身份，仅在确认可信时继续。`))return false;
+    verifiedException=key;return true;
+  }
+
   function refreshModalModeHint() {
     const hint = document.getElementById('wmModeHint');
     if (!hint) return;
@@ -1213,7 +1243,11 @@
     const modes = document.getElementById('wmModeSeg');
     if (modes) modes.style.display = standalone ? 'none' : '';
     const opts = document.getElementById('wmProxyOnlyOpts');
-    if (opts) opts.style.display = !standalone && modalOpenMode === 'proxy' ? '' : 'none';
+    if (opts) {
+      const hide=standalone || modalOpenMode!=='proxy';
+      opts.style.display = hide?'none':'';
+      opts.querySelectorAll('input').forEach(el=>el.disabled=hide);
+    }
     if (standalone) {
       hint.className = 'wm-mode-hint';
       hint.textContent = 'TailRemote 不允许嵌入，点击应用将在新标签页打开远程桌面。';
@@ -1230,10 +1264,10 @@
         try { if (rawUrl) loop = isLoopbackHost(new URL(rawUrl).hostname); } catch (e) {}
         txt = loop
           ? '环回地址在局域网 / Tailscale 访问时将自动替换为当前节点主机名，直连零中转'
-          : '直连渲染：浏览器直连目标地址，零平台中转、不占主站并发与连接池';
+          : '浏览器直接连接目标地址，减少中转等待。';
       }
     } else {
-      txt = '兼容反代：经由节点 /p/ 转发，可穿透 127.0.0.1 并剥离 X-Frame-Options 防嵌套限制';
+      txt = '通过目标电脑转发请求，适用于只在该电脑上可访问的服务。';
     }
     hint.textContent = txt;
     hint.className = warn ? 'wm-mode-hint warn' : 'wm-mode-hint';
@@ -1241,14 +1275,18 @@
 
   function setModalMode(mode) {
     modalOpenMode = (mode === 'proxy') ? 'proxy' : 'direct';
+    if(probe) resetProbe();
     const seg = document.getElementById('wmModeSeg');
     if (seg) {
       seg.querySelectorAll('.mp-seg-btn').forEach((btn) => {
-        btn.classList.toggle('active', btn.dataset.mode === modalOpenMode);
+        const on=btn.dataset.mode===modalOpenMode;
+        btn.classList.toggle('active',on);
+        btn.setAttribute('role','radio');btn.setAttribute('aria-checked',String(on));
+        btn.tabIndex=on?0:-1;
       });
     }
     const advBox = document.getElementById('wmAdvBox');
-    if (advBox && modalOpenMode === 'proxy' && editingTarget && editingTarget.mount && (editingTarget.mount.useSystemProxy === false || editingTarget.mount.proxyExternal === false || editingTarget.mount.insecureTls === false)) {
+    if (advBox && modalOpenMode === 'proxy' && editingTarget && editingTarget.mount && (editingTarget.mount.useSystemProxy === false || editingTarget.mount.proxyExternal === false || editingTarget.mount.insecureTls === true)) {
       advBox.open = true;
     }
     refreshModalModeHint();
@@ -1268,7 +1306,7 @@
     clearTabSlowTimer(tab);
     const plan = resolveEmbedPlan(nid, temporaryProxy ? { ...saved, openMode: 'proxy' } : saved);
     // Saving the same route after a temporary switch must not reload a draft.
-    const keepFrame = tab.temporaryProxy && !temporaryProxy && plan.effectiveMode === 'proxy'
+    const keepFrame = plan.effectiveMode === tab.effectiveMode
       && plan.src === tab.src && saved.url === tab.mount.url;
     tab.mount = saved;
     tab.temporaryProxy = temporaryProxy;
@@ -1325,6 +1363,8 @@
   }
 
   function openModalFor(nodeId = '', mountId = '') {
+    ++formVersion;resetProbe();verifiedException='';
+    byId('wmSaveBtn').disabled=false;byId('wmSaveBtn').textContent='保存';
     const sel = document.getElementById('wmNode');
     const urlInp = document.getElementById('wmUrl');
     const nameInp = document.getElementById('wmName');
@@ -1363,7 +1403,7 @@
       if (extChk) extChk.checked = m.proxyExternal !== false;
       if (tlsChk) tlsChk.checked = m.insecureTls !== false;
       setModalMode(curMode);
-      if (advBox) advBox.open = Boolean(m.group || (curMode === 'proxy' && (m.useSystemProxy === false || m.proxyExternal === false || m.insecureTls === false)));
+      if (advBox) advBox.open = Boolean(m.group || (curMode === 'proxy' && (m.useSystemProxy === false || m.proxyExternal === false || m.insecureTls === true)));
     } else {
       editingTarget = null;
       const defNode = (filterNode !== 'all' ? filterNode : (app().getCurNode ? app().getCurNode() : 'local')) || 'local';
@@ -1378,13 +1418,14 @@
       if (idInp) { idInp.value = ''; idInp.disabled = false; }
       if (sysChk) sysChk.checked = true;
       if (extChk) extChk.checked = true;
-      if (tlsChk) tlsChk.checked = true;
+      if (tlsChk) tlsChk.checked = false;
       setModalMode('direct');
       if (advBox) advBox.open = false;
     }
 
     if (window.openModal) window.openModal('webMountModal');
-    setTimeout(() => { if (urlInp) urlInp.focus(); }, 40);
+    // Set initial focus synchronously so a delayed timer cannot steal a key press.
+    if (byId('webMountModal')?.classList.contains('on')) urlInp?.focus({preventScroll:true});
   }
 
   async function testModalUrl() {
@@ -1397,15 +1438,20 @@
     const btn = document.getElementById('wmTestBtn');
 
     const url = ((urlInp && urlInp.value) || '').trim();
-    if (!url) { toast('请先输入目标网页 URL'); return; }
+    if (!validUrl(url)) { toast('请输入完整网址，例如 https://example.com'); urlInp.focus();return; }
     const nid = (sel && sel.value) || 'local';
 
+    if(btn?.disabled || !confirmTLS(nid,url))return;
+    if(findNodeObj(nid)?.online===false){toast('目标电脑离线');return;}
+    const task=probe=new AbortController();
+    const timer=setTimeout(()=>task.abort(),14000);
     if (btn) { btn.disabled = true; btn.classList.add('spinning'); }
     if (resEl) { resEl.className = 'wm-test-res'; resEl.textContent = '正在从目标节点发起连通性测试…'; }
 
     try {
       const directUrl = resolveDirectTargetUrl(nid, { url });
       const j = await fetch(`${nodeApiPrefix(nid)}/mounts/test`, {
+        signal:task.signal,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1413,10 +1459,11 @@
           directUrl,
           embedOrigin: window.location.origin,
           useSystemProxy: sysChk ? sysChk.checked : true,
-          insecureTls: tlsChk ? tlsChk.checked : true,
+          insecureTls: modalOpenMode==='proxy' && !standaloneForm(url) && !!tlsChk?.checked,
         }),
       }).then((r) => r.json());
 
+      if(probe!==task || !byId('webMountModal').classList.contains('on') || sel.value!==nid || urlInp.value.trim()!==url)return;
       if (j && j.reachable) {
         lastTestFixCmd = j.firewallFixCmd || '';
         const pxDesc = j.viaProxy && j.viaProxy !== 'direct' ? ` · 代理 ${j.viaProxy}` : ' · 直连';
@@ -1451,12 +1498,13 @@
         }
       }
     } catch (e) {
-      if (resEl) {
+      if (resEl && probe===task) {
         resEl.className = 'wm-test-res bad';
-        resEl.textContent = '测试请求异常';
+        resEl.textContent = task.signal.aborted?'连接超时，请确认目标电脑在线。':'测试失败，请检查连接。';
       }
     } finally {
-      if (btn) { btn.disabled = false; btn.classList.remove('spinning'); }
+      clearTimeout(timer);
+      if (probe===task) { probe=null;btn.disabled=false; btn.classList.remove('spinning'); }
     }
   }
 
@@ -1473,7 +1521,10 @@
 
     const nid = editingTarget ? editingTarget.nodeId : ((sel && sel.value) || 'local');
     const url = ((urlInp && urlInp.value) || '').trim();
-    if (!url) { toast('请输入目标网页 URL'); return; }
+    if (!validUrl(url)) { toast('请输入完整网址，例如 https://example.com');urlInp.focus();return; }
+    if (btn.disabled || !confirmTLS(nid,url))return;
+    const version=formVersion, editing=editingTarget;
+    resetProbe();
 
     const payload = {
       url,
@@ -1482,12 +1533,18 @@
       openMode: standaloneForm(url) ? 'direct' : modalOpenMode,
       useSystemProxy: sysChk ? sysChk.checked : true,
       proxyExternal: extChk ? extChk.checked : true,
-      insecureTls: tlsChk ? tlsChk.checked : true,
+      insecureTls: modalOpenMode === 'proxy' && !standaloneForm(url) ? !!tlsChk?.checked :
+        !!editing && editing.mount.insecureTls !== false,
     };
     if (!editingTarget && idInp && idInp.value.trim()) {
       payload.id = idInp.value.trim();
     }
 
+    if (editing) {
+      const oldTab=openTabs.get(tabKey(nid,editing.mount.id));
+      if(oldTab && (oldTab.mount.url!==url || oldTab.configuredMode!==payload.openMode) &&
+        !confirm('更改地址或打开方式将重新载入应用。确认已保存页面上的修改？'))return;
+    }
     if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
     try {
       const endpoint = editingTarget
@@ -1504,25 +1561,25 @@
         toast('保存失败：' + ((j && j.error) || '未知错误'));
         return;
       }
-      if (window.closeModal) window.closeModal('webMountModal');
-      toast(editingTarget ? '应用配置已更新' : '已添加应用');
+      if (formVersion===version && window.closeModal) window.closeModal('webMountModal');
+      toast(editing ? '应用配置已更新' : '已添加应用');
 
       const saved = j.mount;
       await load(true);
-      if (editingTarget && saved) {
+      if (editing && saved) {
         applyMountUpdateToTab(nid, saved);
       }
     } catch (e) {
       toast('保存请求异常');
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '保存'; }
+      if (btn && formVersion===version) { btn.disabled = false; btn.textContent = '保存'; }
     }
   }
 
   async function removeMount(nodeId, mountId) {
     const m = findMount(nodeId, mountId);
     const label = m ? (m.name || m.id) : mountId;
-    if (!window.confirm(`确定删除应用「${label}」吗？`)) return;
+    if (!window.confirm(`移除 ${findNodeObj(nodeId)?.name||nodeId} 的「${label}」入口？已打开的对应标签将关闭，原应用和数据仍保留。`)) return;
     try {
       const j = await fetch(`${nodeApiPrefix(nodeId)}/mounts/${encodeURIComponent(mountId)}`, {
         method: 'DELETE',
@@ -1534,6 +1591,11 @@
       toast('已删除应用');
       const key = tabKey(nodeId, mountId);
       if (openTabs.has(key)) closeTab(key);
+      releasedTabs.delete(key);
+      try{
+        localStorage.setItem('ab_recent_apps',JSON.stringify(recentKeys().filter(k=>k!==key)));
+        localStorage.setItem('ab_favorite_apps',JSON.stringify([...selectedApps()].filter(k=>k!==key)));
+      }catch{}
       await load(true);
     } catch (e) {
       toast('删除请求异常');
@@ -1544,6 +1606,7 @@
     const tab = openTabs.get(activeTabKey);
     if (!tab || !tab.iframe) return;
     if (cmd === 'reload') {
+      if(!confirm('重新载入「'+(tab.mount.name||tab.mount.id)+'」？页面中未提交的内容可能丢失。'))return;
       tab.loaded = false;
       tab.showDirectHint = false;
       tab.directHintText = '';
@@ -1555,7 +1618,7 @@
       if (tab.effectiveMode === 'direct') startTabSlowTimer(tab);
       if (tab.isCrossOrigin) {
         tab.iframe.src = 'about:blank';
-        setTimeout(() => { if (tab.iframe) tab.iframe.src = tab.src; }, 30);
+        setTimeout(() => { if (tab.iframe?.isConnected && openTabs.get(tab.key)===tab) tab.iframe.src = tab.src; }, 30);
         return;
       }
       try {
@@ -1576,11 +1639,33 @@
     }
   }
 
+  function externalLink(url) {
+    if(!validUrl(url))return;
+    // Use a native link with no opener. The same link remains available if a popup is blocked.
+    const link=document.createElement('a');
+    link.href=url;link.rel='noopener noreferrer';link.target='_blank';
+    link.click();
+    offerLink(url);
+  }
+  function offerLink(url) {
+    let fallback=byId('webFallback');
+    if(!fallback) {
+      fallback=document.createElement('div');fallback.id='webFallback';
+      byId('webPane').appendChild(fallback);
+    }
+    fallback.innerHTML='<a target="_blank" rel="noopener noreferrer">未打开？点此重试</a>'+
+      ui().iconButton({title:'复制地址',icon:'copy'})+ui().iconButton({title:'关闭',icon:'close'});
+    fallback.firstChild.href=url;
+    fallback.querySelector('button').onclick=()=>app().copyPlainText(url,'已复制地址');
+    fallback.lastChild.onclick=()=>fallback.remove();
+    clearTimeout(fallback._timer);fallback._timer=setTimeout(()=>fallback.remove(),6000);
+  }
+
   function openExternal() {
     const tab = openTabs.get(activeTabKey);
     if (!tab) return;
     const url = directNodeUrl(tab.nodeId, tab.mount, tab.livePath);
-    window.open(url, '_blank', 'noopener');
+    externalLink(url);
   }
 
   function copyDirectUrl() {
@@ -1605,7 +1690,7 @@
     const m = findMount(nodeId, mountId);
     if (!m) return;
     rememberApp(tabKey(nodeId, mountId));
-    window.open(directNodeUrl(nodeId, m, ''), '_blank', 'noopener,noreferrer');
+    externalLink(directNodeUrl(nodeId, m, ''));
   }
 
   function copyCardDirectUrl(nodeId, mountId) {
@@ -1618,6 +1703,14 @@
   function toggleFullscreen(force) {
     isFullscreen = typeof force === 'boolean' ? force : !isFullscreen;
     syncViews();
+    const root=document.documentElement;
+    if(isFullscreen && root.requestFullscreen && !document.fullscreenElement) {
+      root.requestFullscreen().catch(()=>{
+        if(isFullscreen) {isFullscreen=false;syncViews();toast('浏览器未允许全屏，已保留原页面');}
+      });
+    } else if(!isFullscreen && document.fullscreenElement===root) {
+      document.exitFullscreen().catch(()=>toast('请使用系统返回退出全屏'));
+    }
   }
 
   function editActive() {
@@ -1656,10 +1749,16 @@
   function initFloatCtrlDrag() {
     const ctrl = document.getElementById('webFloatCtrl');
     if (!ctrl) return;
+    const clamp=()=>{
+      if(!ctrl.offsetHeight)return;
+      ctrl.style.top=Math.max(10,Math.min(ctrl.offsetTop,ctrl.parentElement.clientHeight-ctrl.offsetHeight-10))+'px';
+    };
+    window.addEventListener('resize',clamp);
+    if(window.ResizeObserver)new ResizeObserver(clamp).observe(ctrl.parentElement);
     let suppressedUntil = 0;
     ctrl.addEventListener('pointerdown', (e) => {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
-      const startY = e.clientY;
+      const startY = e.clientY, startX=e.clientX;
       const rect = ctrl.getBoundingClientRect();
       const viewer = ctrl.parentElement;
       const host = document.getElementById('webFrameHost');
@@ -1668,13 +1767,17 @@
       let moved = false;
       const onMove = (me) => {
         const dy = me.clientY - startY;
-        if (!moved && Math.abs(dy) > 6) {
+        if (!moved && Math.hypot(dy,me.clientX-startX)>6) {
           moved = true;
           ctrl.classList.add('dragging');
           if (host) host.style.pointerEvents = 'none';
           closeMenus();
         }
         if (moved) {
+          if(Math.abs(me.clientX-startX)>20) {
+            ctrl.style.left=me.clientX<vRect.left+vRect.width/2?'12px':'auto';
+            ctrl.style.right=me.clientX<vRect.left+vRect.width/2?'auto':'12px';
+          }
           const maxTop = Math.max(10, (vRect.height || window.innerHeight) - rect.height - 10);
           const nextTop = Math.max(10, Math.min(maxTop, startTop + dy));
           ctrl.style.top = Math.round(nextTop) + 'px';
@@ -1704,11 +1807,21 @@
 
   function init(opt = {}) {
     initFloatCtrlDrag();
+    window.addEventListener('blur',()=>byId('webFallback')?.remove());
+    document.addEventListener('fullscreenchange',()=>{
+      if(!document.fullscreenElement && isFullscreen){isFullscreen=false;syncViews();}
+    });
+    for(const id of ['wmUrl','wmNode','wmInsecureTls','wmSysProxy'])byId(id).addEventListener('input',resetProbe);
+    byId('wmModeSeg').addEventListener('keydown',e=>{
+      if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key))return;
+      e.preventDefault();setModalMode(modalOpenMode==='proxy'?'direct':'proxy');
+      byId('wmModeSeg').querySelector('[aria-checked=true]').focus();
+    });
     for (const id of ['wmName', 'wmId']) document.getElementById(id)?.addEventListener('input', refreshModalModeHint);
     const grid = document.getElementById('webMountsGrid');
     grid?.addEventListener('click', ev => {
       const link = ev.target.closest('a.web-standalone-link');
-      if (link) rememberApp(link.dataset.appKey);
+      if (link){ rememberApp(link.dataset.appKey); offerLink(link.href); }
     });
     grid?.addEventListener('keydown', ev => {
       if (ev.key === ' ' && ev.target.matches('a.web-standalone-link')) {
@@ -1734,7 +1847,7 @@
       if (!pane || !pane.classList.contains('on') || viewMode !== 'home') return;
       const ae = document.activeElement;
       if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return;
-      if (document.querySelector('.ab-modal.on')) return;
+      if (document.querySelector('.ab-modal.on,.ab-sheet.on') || e.isComposing || e.defaultPrevented) return;
       e.preventDefault();
       openSearch();
     });
@@ -1743,6 +1856,7 @@
 
   window.BridgeMounts = {
     init,
+    favorite,
     load,
     open,
     openTab,

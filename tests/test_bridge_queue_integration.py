@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -190,7 +191,10 @@ class BridgeQueueIntegrationTests(unittest.TestCase):
         manager.enqueue("codex", "thread", text="original", mid="pending")
         rpc.side_effect = QueueRPCError("unavailable", "QUEUE_RPC_UNSUPPORTED", "unsupported")
         with (patch.object(bridge.threading, "Thread") as worker,
-              patch.object(bridge.time, "sleep") as sleep):
+              patch.object(bridge, "time", wraps=time) as watcher_clock):
+            # Only skip watcher backoff. Windows persistence retries need real delays.
+            sleep = watcher_clock.sleep
+            sleep.side_effect = lambda _: None
             bridge._ensure_external_queue_watcher("codex", "thread")
             worker.call_args.kwargs["target"]()
             self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] > 1], [5, 10])

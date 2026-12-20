@@ -49,6 +49,19 @@ class SendReceipts:
             row = db.execute("SELECT receipt FROM sends WHERE agent=? AND sid=? AND mid=?", key).fetchone()
         return json.loads(row[0]) if row else {"status": "missing"}
 
+    def confirm(self, agent, sid, mid, state, **summary):
+        """Reconcile a late native acknowledgement without replaying any command."""
+        key = self._key(agent, sid, mid)
+        if state not in ("accepted", "rejected"):
+            raise ValueError("需要明确的投递回执")
+        with closing(self._open()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            key = self._resolve(db, *key)
+            result = {k: summary[k] for k in ("steered", "queued", "transport") if k in summary}
+            receipt = json.dumps({"status": state, "result": {"id": key[1], **result}})
+            db.execute("""UPDATE sends SET receipt=? WHERE agent=? AND sid=? AND mid=?
+                          AND json_extract(receipt,'$.status') IN ('pending','unknown')""", (receipt, *key))
+
     def execute(self, agent, data, send, on_error):
         """Reserve before dispatch, survive lost responses and process restarts.
 

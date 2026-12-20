@@ -84,7 +84,7 @@ def run(browser, width, theme):
         expect(page.locator("#remoteInspector")).to_be_hidden()
         page.locator("#remoteToggle").click()
     else:
-        page.locator("#remoteToggle").click()
+        page.locator("#chatTitle").click()
         expect(page.locator("#remoteBody")).to_contain_text("TapTap")
         page.locator("#remoteBody").evaluate("e=>e.scrollTop=e.scrollHeight")
         shot("details")

@@ -29,7 +29,7 @@ class TurnQueueManager:
         self._lock = threading.RLock()
         self._queues = {}  # (agent, sid) -> list[dict]
         self._paused = set()  # set of (agent, sid)
-        self._editing = {}  # (agent, sid) -> set[item_id] (in-memory only)
+        self._editing = {}  # (agent, sid) -> item_id -> (private browser token, deadline)
         self._claims = {}
         self._persist_path = str(persist_path or "").strip()
         self._store = QueueStore(self._persist_path) if sqlite and self._persist_path else None
@@ -92,6 +92,12 @@ class TurnQueueManager:
             self._queues, self._paused = self._read_disk_state()
             raw = safe_json_load(self._persist_path, {}) or {}
             self._claims = {tuple(k.split(":", 1)): v for k, v in raw.get("claims", {}).items()}
+        # The editing browser may not reconnect after restart. Pause rather than
+        # silently dispatching the pre-edit text. Tokens are never persisted.
+        for key, items in self._queues.items():
+            for item in items:
+                if item.pop("_editingActive", False):
+                    self._paused.add(key)
         # No lease expiry: a write may have reached an external process before
         # we lost the ack. Only an explicit reconciliation may clear this.
         for key, claim in self._claims.items():
@@ -125,7 +131,7 @@ class TurnQueueManager:
             path = self._persist_path
             previous = {
                 key: (copy.deepcopy(self._queues.get(key)),
-                      key in self._paused, self._editing.get(key, set()).copy(),
+                      key in self._paused, self._editing.get(key, {}).copy(),
                       copy.deepcopy(self._claims.get(key)))
                 for key in keys
             }
@@ -230,12 +236,22 @@ class TurnQueueManager:
 
     def snapshot(self, agent, sid):
         key = self._key(agent, sid)
+        self._expire_editors(key)
         with self._lock:
-            return self._public_list_locked(key), key in self._paused, self._version(key)
+            items = self._public_list_locked(key)
+            claim = self._claims.get(key)
+            if claim and "_displayPosition" in claim and not claim.get("deliveryUnknown"):
+                items.insert(claim["_displayPosition"], {
+                    **self.to_public(claim), "dispatching": True, "canEdit": False, "canRemove": False,
+                    "canRecall": False, "canReorder": False, "canSteer": False, "canStart": False,
+                    "canStopAndSend": False,
+                })
+            return items, key in self._paused, self._version(key)
 
-    def claim(self, agent, sid, item_id=None, *, expected=None, force=False):
+    def claim(self, agent, sid, item_id=None, *, expected=None, force=False, show_pending=False):
         """Atomically reserve one item. Only its token can settle this handoff."""
         key = self._key(agent, sid)
+        self._expire_editors(key)
         with self._mutation(key):
             queue = self._queues.get(key, [])
             if key in self._claims or (key in self._paused and not force):
@@ -246,18 +262,21 @@ class TurnQueueManager:
             item = queue[index]
             _check_version(item, expected)
             self._claims[key] = {**queue.pop(index), "_claim": uuid.uuid4().hex}
+            if show_pending:
+                self._claims[key]["_displayPosition"] = index
             if not queue:
                 self._queues.pop(key, None)
             return copy.deepcopy(self._claims[key]), self._public_list_locked(key)
 
-    def settle(self, agent, sid, item, outcome):
+    def settle(self, agent, sid, item, outcome, *, confirmed=False):
         """Release only an explicit rejection. An ambiguous send freezes this FIFO."""
         if not item or not item.get("_claim"):
             return False
         key = self._key(agent, sid)
         with self._mutation(key):
             claim = self._claims.get(key)
-            if not claim or claim["_claim"] != item["_claim"] or claim.get("deliveryUnknown"):
+            if not claim or claim["_claim"] != item["_claim"] or (claim.get("deliveryUnknown")
+                    and (outcome == "unknown" or not confirmed)):
                 return False
             if outcome == "unknown":
                 claim["deliveryUnknown"] = True
@@ -267,7 +286,8 @@ class TurnQueueManager:
                 self._claims.pop(key)
                 if outcome == "rejected":
                     claim.pop("_claim")
-                    self._queues.setdefault(key, []).insert(0, claim)
+                    index = claim.pop("_displayPosition", 0)
+                    self._queues.setdefault(key, []).insert(index, claim)
                 elif not self._queues.get(key):
                     self._paused.discard(key)
             else:
@@ -279,34 +299,66 @@ class TurnQueueManager:
             return self._key(agent, sid) in self._claims
 
     def _clear_editing_id_locked(self, k, item_id):
-        s = self._editing.get(k)
-        if not s:
+        owners = self._editing.get(k)
+        if not owners:
             return
-        s.discard(str(item_id or "").strip())
-        if not s:
+        target = str(item_id or "").strip()
+        owners.pop(target, None)
+        for item in self._queues.get(k, ()):
+            if item.get("id") == target:
+                item.pop("_editingActive", None)
+                break
+        if not owners:
             self._editing.pop(k, None)
 
-    def set_editing(self, agent, sid, item_id, editing=True, *, expected=None):
-        """标记/解除某条排队项的编辑锁定；锁定的队首项在编辑期间不会自动出队。"""
+    def _expire_editors(self, k):
+        with self._lock:
+            now = time.monotonic()
+            stale = [iid for iid, (_, end) in self._editing.get(k, {}).items() if now >= end]
+            if stale:
+                with self._mutation(k):
+                    self._paused.add(k)
+                    for iid in stale:
+                        self._clear_editing_id_locked(k, iid)
+
+    @staticmethod
+    def _edit_token(value):
+        if value is None:
+            return ""  # legacy client
+        if not isinstance(value, str) or not value.strip() or len(value) > 160:
+            raise QueueVersionError("无效的排队编辑标识")
+        return value
+
+    def set_editing(self, agent, sid, item_id, editing=True, *, expected=None, token=None):
+        """Only the editor which acquired a lease may release it."""
         k = self._key(agent, sid)
         target = str(item_id or "").strip()
         if not target:
             return False
-        with self._lock:
-            q = self._queues.get(k) or []
-            if editing:
-                item = next((it for it in q if it.get("id") == target), None)
-                if not item:
+        token = self._edit_token(token)
+        self._expire_editors(k)
+        with self._mutation(k):
+            active = self._editing.get(k, {}).get(target)
+            if not editing:
+                if not active or token != active[0]:
                     return False
-                _check_version(item, expected)
-                self._editing.setdefault(k, set()).add(target)
+                self._clear_editing_id_locked(k, target)
                 return True
-            self._clear_editing_id_locked(k, target)
+            item = next((it for it in self._queues.get(k, ()) if it.get("id") == target), None)
+            if not item:
+                return False
+            _check_version(item, expected)
+            if active and token != active[0]:
+                raise QueueVersionError("该条排队消息正在其他窗口编辑")
+            self._editing.setdefault(k, {})[target] = (token, time.monotonic() + 1800)
+            if token:
+                item["_editingActive"] = True
             return True
 
     def is_item_editing(self, agent, sid, item_id):
         k = self._key(agent, sid)
         target = str(item_id or "").strip()
+        self._expire_editors(k)
         with self._lock:
             return target in (self._editing.get(k) or ())
 
@@ -329,6 +381,7 @@ class TurnQueueManager:
 
     def set_paused(self, agent, sid, paused, *, expected=None):
         k = self._key(agent, sid)
+        self._expire_editors(k)
         with self._mutation(k):
             self._check_queue_version(k, expected)
             if not paused and self._claims.get(k, {}).get("deliveryUnknown"):
@@ -441,7 +494,10 @@ class TurnQueueManager:
         target = str(item_id or "").strip()
         if not target:
             return None, self.list_items(agent, sid)
+        self._expire_editors(k)
         with self._mutation(k):
+            if target in self._editing.get(k, {}):
+                raise QueueVersionError("该消息正在编辑，请先结束编辑")
             claim = self._claims.get(k)
             if claim and claim["id"] == target:
                 if not (dismiss and claim.get("deliveryUnknown") and expected is not None):
@@ -471,8 +527,11 @@ class TurnQueueManager:
     def reorder(self, agent, sid, ordered_ids, *, expected=None):
         k = self._key(agent, sid)
         ids = [str(x or "").strip() for x in (ordered_ids or []) if str(x or "").strip()]
+        self._expire_editors(k)
         with self._mutation(k):
             self._check_queue_version(k, expected)
+            if self._editing.get(k):
+                raise QueueVersionError("有消息正在编辑，无法重排队列")
             q = self._queues.get(k)
             if not q:
                 return []
@@ -490,10 +549,15 @@ class TurnQueueManager:
             self._queues[k] = new_q
             return [self.to_public(it) for it in new_q]
 
-    def update_item(self, agent, sid, item_id, *, text=None, raw_text=None, contexts=None, attachments=None, att_metas=None, expected=None):
+    def update_item(self, agent, sid, item_id, *, text=None, raw_text=None, contexts=None, attachments=None, att_metas=None, expected=None, token=None):
         k = self._key(agent, sid)
         target = str(item_id or "").strip()
+        token = self._edit_token(token)
+        self._expire_editors(k)
         with self._mutation(k):
+            active = self._editing.get(k, {}).get(target)
+            if (active and active[0] != token) or (not active and token):
+                raise QueueVersionError("编辑已失效或由另一窗口持有，请保留修改并重新编辑")
             self._clear_editing_id_locked(k, target)
             q = self._queues.get(k) or []
             for it in q:
@@ -520,8 +584,11 @@ class TurnQueueManager:
 
     def clear(self, agent, sid, *, expected=None):
         k = self._key(agent, sid)
+        self._expire_editors(k)
         with self._mutation(k):
             self._check_queue_version(k, expected)
+            if self._editing.get(k):
+                raise QueueVersionError("有消息正在编辑，无法清空队列")
             if k in self._claims:
                 raise QueueVersionError("正在交接或待核对的消息不可批量清除")
             self._queues.pop(k, None)
@@ -553,7 +620,7 @@ class TurnQueueManager:
                 if it.get("id") not in seen_ids:
                     dst.append(it)
             if old_editing:
-                self._editing.setdefault(k_new, set()).update(old_editing)
+                self._editing.setdefault(k_new, {}).update(old_editing)
 
 
 _GLOBAL_TURN_QUEUE = None

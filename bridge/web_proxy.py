@@ -287,7 +287,7 @@ class WebMountStore:
                 "openMode": _normalize_open_mode(data.get("openMode"), "direct"),
                 "useSystemProxy": bool(data.get("useSystemProxy", True)),
                 "proxyExternal": bool(data.get("proxyExternal", True)),
-                "insecureTls": bool(data.get("insecureTls", True)),
+                "insecureTls": bool(data.get("insecureTls", False)),
                 "createdMs": now_ms,
                 "updatedMs": now_ms,
             }
