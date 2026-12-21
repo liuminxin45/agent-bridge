@@ -11271,6 +11271,24 @@ def _trusted_workspace_roots():
     return roots
 
 
+def _codex_preview_snapshot(cid, path):
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", cid) or not path.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
+        return None
+    try:
+        from bridge.preview_history import key, lookup
+        db = _sqlite_ro(CODEX_STATE, row_factory=sqlite3.Row)
+        try:
+            row = db.execute("select rollout_path from threads where id=?", (cid,)).fetchone()
+        finally:
+            db.close()
+        if row:
+            rp = _norm_path(row["rollout_path"])
+            st = os.stat(rp)
+            return lookup(rp, (st.st_mtime_ns, st.st_size), cid, key(path))
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def _collect_local_file_roots(cid="", ws_hint=""):
     """构造 /api/local-file 校验上下文：(validated_ws, allowed_roots, temp_roots, brain_roots)。"""
     import workspace_fs as wfs
@@ -12259,8 +12277,26 @@ class Handler(BaseHTTPRequestHandler):
                     brain_roots=brain_roots,
                 )
                 self._json(res)
-        except PermissionError as e:
-            code_str = str(e) or "SANDBOX_DENIED"
+        except (PermissionError, FileNotFoundError) as e:
+            missing = isinstance(e, FileNotFoundError)
+            code_str = "FILE_NOT_FOUND" if missing else str(e) or "SANDBOX_DENIED"
+            if code_str in ("SANDBOX_DENIED", "FILE_NOT_FOUND") and q.get("agent", [""])[0] == "codex":
+                image = _codex_preview_snapshot(cid, raw_path)
+                if image:
+                    data, mime = image
+                    name = os.path.basename(raw_path)
+                    if mode == "raw" or dl_flag or head_only:
+                        return self._serve_bytes(data, mime, "private, no-cache", name if dl_flag else "", head_only)
+                    return self._json(dict(ok=True, kind="image", name=name, absPath=raw_path,
+                                           mime=mime, size=len(data), binary=True, snapshot=True))
+            if missing:
+                if head_only:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._json({"ok": False, "code": "FILE_NOT_FOUND", "error": "文件不存在或已被移动"}, 404)
+                return
             if head_only:
                 self.send_response(403)
                 self.send_header("Content-Length", "0")
@@ -12268,13 +12304,6 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 msg = "涉及敏感凭据或配置文件，已禁止访问" if code_str == "SENSITIVE_DENIED" else "该路径不在允许预览的安全目录范围内"
                 self._json({"ok": False, "code": code_str, "error": msg}, 403)
-        except FileNotFoundError:
-            if head_only:
-                self.send_response(404)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-            else:
-                self._json({"ok": False, "code": "FILE_NOT_FOUND", "error": "文件不存在或已被移动"}, 404)
         except Exception as e:
             if head_only:
                 self.send_response(500)
