@@ -131,6 +131,7 @@ AI 完成回复、页面刷新、重开软件重进会话或守护进程重启�
 
 1. **受控白名单与敏感路径隔离（[`workspace_fs.py`](../workspace_fs.py)、[`agy_bridge.py`](../agy_bridge.py)）**：
    - `GET/HEAD /api/local-file` 通过 `resolve_local_file()` 与 `_collect_local_file_roots()` 严格限定只读访问服务端已知工作区、Antigravity `brain` / `builtin` / `browser_recordings`、`~/.agents`、Codex 受限子目录、附件 `uploads` 与临时目录（安全媒体/文档后缀或已知工具目录）；拒绝系统盘越权（`403 SANDBOX_DENIED`），并拦截 `.env*`（放行 `.env.example`/`.sample`/`.template`）、`.pem`/`.key`/`.pfx` 与 `.ssh`/`.aws`/`auth.json` 等敏感凭据（`403 SENSITIVE_DENIED`）。
+   - Codex 项目外的截图优先存入工作区或附件。已有外置导出目录可由本机维护者在运行目录 `data/private/preview-sources.json` 按会话 ID 配置绝对目录列表。仅允许该线程助手消息已内嵌引用、内容与格式匹配的本地位图，单张上限 12 MiB。用户文字、工具输出中的路径和工作区提示不授权。原工具快照仍可独立恢复。移除配置即撤销外置文件读取，不改变已保存在历史中的快照。
    - 对 `text/html` 与 `image/svg+xml` 原始内容下发 `Content-Security-Policy: sandbox; ...` 与 `X-Content-Type-Options: nosniff`。
 2. **HTTP `206 Partial Content` 分片流与多节点透明代理**：
    - `_serve_file` 统一支持 `Accept-Ranges: bytes`、`Range` 单段分片流（64KB chunk streaming，返回 `206` 或越界 `416`）、RFC 5987 非 ASCII 中文文件名 `Content-Disposition` 编码，并安全吞掉播放器拖拽引发的 `BrokenPipeError`/`ConnectionResetError`。
