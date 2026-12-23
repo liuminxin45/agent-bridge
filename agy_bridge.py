@@ -12644,7 +12644,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/workbench":
             from bridge.remote_workbench import describe
-            self._json(describe(self.client_address[0], load_nodes(), self.server.server_port))
+            facts = describe(self.client_address[0], load_nodes(), self.server.server_port)
+            facts["tailscaleStatus"] = _get_net_monitor().snapshot()["tailscale"]["status"]
+            self._json(facts)
             return
         if path == "/api/admin/status":
             self._json(_bridge_admin_status())

@@ -237,10 +237,17 @@
       else if (overlay === 'network') updateNumbers(c);
     }
   }
+  function localTunnel() {
+    if (!facts.receivedAt) return '检测中';
+    if (Date.now() - facts.receivedAt > 43000) return '检测超时';
+    return ({online:'在线', reconnecting:'重连中', timeout:'检测超时', offline:'离线',
+      not_installed:'未安装'})[facts.tailscaleStatus] || '未知';
+  }
   function numbers(c) {
     const s = stats(c);
     return [
       ['浏览器到入口', s.entry],
+      ['本地 Tailscale', localTunnel()],
       ['入口路径', s.first],
       ['入口到目标', s.hop],
       ...(c.node === 'local' ? [] : [['目标路径', s.route]]),

@@ -28,7 +28,7 @@ def _find_tailscale_exe():
     return ""
 
 
-_TRANSIENT_CLI_STATES = ("cli_timeout", "cli_error", "probe_error")
+_TRANSIENT_CLI_STATES = ("cli_timeout", "cli_error", "probe_error", "parse_error", "unknown")
 
 
 def _default_ts_timeout():
@@ -157,7 +157,7 @@ def probe_tailscale_status(ts_exe=None, timeout=None):
 
     return {
         "installed": True,
-        "ok": res.returncode == 0 or bool(bstate),
+        "ok": res.returncode == 0 and (bstate != "Running" or isinstance(self_n.get("Online"), bool)),
         "backendState": bstate,
         "online": online,
         "ips": ips,
@@ -235,14 +235,15 @@ class NetworkMonitor:
 
         self._ts_inited = False
         self._ts_installed = None
-        self._ts_state = ""
+        self._observed_state = self._ts_state = ""
         self._ts_online = False
         self._ts_ip = ""
         self._ts_relay = ""
         self._ts_health = []
         self._ts_down_since = 0.0
         self._ts_updated_ms = 0
-        self._ts_cli_fail_streak = 0
+        self._negative_samples = 0
+        self._condition = "unknown"
 
         self._peer_states = {}  # nid -> {"online": bool, "down_since": float, "relay": str, "curAddr": str}
 
@@ -316,24 +317,31 @@ class NetworkMonitor:
                 first_not_inst = (self._ts_installed is None)
                 self._ts_inited = True
                 self._ts_installed = False
-                self._ts_state = "not_installed"
+                self._observed_state = self._ts_state = "not_installed"
                 self._ts_online = False
-                self._ts_cli_fail_streak = 0
+                self._negative_samples = 0
+                self._condition = "not_installed"
+                self._peer_states.clear()
                 self._ts_updated_ms = now_ms
             if first_not_inst and remote_nodes:
                 self.logger.warn("network", "network.tailscale_missing", remote_nodes=len(remote_nodes))
         else:
-            is_transient_cli = ts_state in _TRANSIENT_CLI_STATES
-            skip_ts_transition = False
+            # Failed CLI probes cannot confirm loss of connectivity.
             with self._lock:
-                if is_transient_cli:
-                    self._ts_cli_fail_streak += 1
-                    if self._ts_inited and self._ts_installed is True and self._ts_online and self._ts_cli_fail_streak < 2:
-                        self._ts_updated_ms = now_ms
-                        skip_ts_transition = True
+                previous = self._condition
+                if ts_state in _TRANSIENT_CLI_STATES or ts.get("ok") is False:
+                    condition = "timeout" if ts_state == "cli_timeout" else "unknown"
+                    self._negative_samples = 0
+                elif ts_online or ts_state in ("Stopped", "NeedsLogin", "NeedsMachineAuth"):
+                    condition = "online" if ts_online else "offline"
+                    self._negative_samples = 0
                 else:
-                    self._ts_cli_fail_streak = 0
-
+                    self._negative_samples += 1
+                    condition = "offline" if self._negative_samples >= 3 else "reconnecting"
+                self._condition = condition
+                self._ts_updated_ms = now_ms
+                skip_ts_transition = condition not in ("online", "offline")
+                self._observed_state = ts_state
                 if not skip_ts_transition:
                     first_ts = (not self._ts_inited) or (self._ts_installed is False)
                     prev_state = self._ts_state
@@ -353,7 +361,8 @@ class NetworkMonitor:
                         self._ts_down_since = now_mono
 
             if skip_ts_transition:
-                pass
+                if previous != condition:
+                    self.logger.warn("network", "network.tailscale_" + condition, backend=ts_state, err=ts_err)
             elif first_ts:
                 lvl = "INFO" if (ts_online and not ts_health) else "WARN"
                 self.logger.log(
@@ -403,6 +412,7 @@ class NetworkMonitor:
                         dedupe_key="ts_relay", cooldown_s=60.0,
                     )
 
+        if ts_inst and ts_online and condition == "online":
             # Match configured remote node hosts against Tailscale peers
             peers_by_ip = ts.get("peersByIp") or {}
             active_nids = set()
@@ -412,10 +422,10 @@ class NetworkMonitor:
                 host = (urlparse(str(n.get("url") or "")).hostname or "").strip().rstrip(".").lower()
                 if not nid or not host:
                     continue
-                active_nids.add(nid)
                 pinfo = peers_by_ip.get(host)
                 if pinfo is None:
                     continue
+                active_nids.add(nid)
                 p_online = bool(pinfo.get("online"))
                 p_relay = str(pinfo.get("relay") or "")
                 p_cur = str(pinfo.get("curAddr") or "")
@@ -461,13 +471,17 @@ class NetworkMonitor:
 
     def snapshot(self):
         with self._lock:
+            condition = self._condition
+            if self._ts_updated_ms and time.time()*1000 - self._ts_updated_ms > max(60000, self.interval_s*3000):
+                condition = "timeout"
             return {
                 "hostOnline": self._host_online if self._host_inited else None,
                 "localIp": self._host_local_ip,
                 "tailscale": {
                     "installed": self._ts_installed,
-                    "backendState": self._ts_state,
-                    "online": self._ts_online if self._ts_inited else None,
+                    "backendState": self._observed_state,
+                    "status": condition,
+                    "online": self._ts_online if condition in ("online", "offline", "not_installed") else None,
                     "ip": self._ts_ip,
                     "relay": self._ts_relay,
                     "health": list(self._ts_health),
@@ -475,7 +489,7 @@ class NetworkMonitor:
                 },
                 "peers": {
                     k: {"online": v["online"], "relay": v["relay"], "curAddr": v["curAddr"]}
-                    for k, v in self._peer_states.items()
+                    for k, v in self._peer_states.items() if condition == "online"
                 },
             }
 
