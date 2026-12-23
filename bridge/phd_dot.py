@@ -116,7 +116,11 @@ class Dot:
     def snapshot(self, sid=None, query=None, limit=100):
         profile = identity(sid)
         sid = key(profile)
-        page = timeline(profile, 100 if query is not None else 12)
+        # The first screen and polls only need the tail. Older ranges use
+        # full pages to minimize pipe round trips when walking backwards.
+        history = query and any(k in query for k in ("before_idx", "around_idx", "idx"))
+        size = 12 if query is None else (100 if history else max(12, min(limit, 100)))
+        page = timeline(profile, size)
         items = page["items"]
         latest = items[-1] if items else {}
         stamp = latest.get("timestamp", 0)

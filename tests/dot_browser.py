@@ -17,6 +17,7 @@ def verify(browser, width):
     native = dict(id="phd-main-sample", title="PHD Dot 主会话", source="phd", project_id="phd-dot",
                   pinned=True, live="idle", liveSource="phd")
     calls = []
+    lookups = []
     normal = dict(id="sample", title="Codex sample", live="idle")
 
     def serve(route):
@@ -26,7 +27,12 @@ def verify(browser, width):
             return route.fulfill(path=ROOT / (path.lstrip("/") or "index.html"))
         if path.endswith("/health"):
             return route.fulfill(json={"ok": "/codex/" in path, "installed": "/codex/" in path})
+        if path == "/api/codex/dot-main":
+            lookups.append("identity")
+            return route.fulfill(json=dict(ok=True, id=native["id"]))
         if path == "/api/codex/sessions":
+            if "fresh=1" in req.url:
+                lookups.append("full-list")
             return route.fulfill(json={"ok": True, "sessions": [native, normal, dot], "projects": []})
         if path == "/api/codex/transcript/phd-main-sample":
             live = native["live"] == "running"
@@ -60,9 +66,11 @@ def verify(browser, width):
     expect(page.locator("#inp")).to_be_visible()
     expect(page.locator("#msgScroll")).to_contain_text("History sample")
     page.evaluate("window.selectSession('phd-sample')")
+    lookups.clear()
     page.locator("#dotOpenMain").click()
     expect(page.locator("#inp")).to_be_visible()
     expect(page.locator("#dotReadOnly")).to_be_hidden()
+    assert not lookups, lookups
     page.locator("#inp").fill("hello")
     page.locator("#sendBtn").click()
     expect(page.locator("#dotProgress")).to_have_text("测试进度")

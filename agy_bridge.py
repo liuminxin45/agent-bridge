@@ -13001,6 +13001,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._err_json(e, agent="codex")
             return
+        if path == "/api/codex/dot-main":
+            try:
+                self._json({"ok": True, "id": phd_dot.key(phd_dot.identity())})
+            except (OSError, ValueError, http.client.HTTPException):
+                self._json({"ok": False, "error": "PHD 主会话不可用"})
+            return
         if path == "/api/codex/sessions":
             try:
                 archived = q.get("archived", ["0"])[0] in ("1", "true")

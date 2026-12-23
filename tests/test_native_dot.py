@@ -73,6 +73,21 @@ class NativeDotTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_native_destination_and_first_window(self):
+        with patch.object(dot, "timeline") as timeline:
+            self.assertEqual(self.api("dot-main")["id"], self.sid)
+            timeline.assert_not_called()
+            timeline.return_value = dict(totalCount=745, items=[
+                dict(role="assistant", content=str(i)) for i in range(733, 745)])
+            page = self.api("transcript/" + self.sid + "?limit=12")
+            timeline.assert_called_once_with("sample", 12)
+            self.assertTrue(page["hasBefore"])
+            self.assertEqual([m["idx"] for m in page["messages"]], list(range(733, 745)))
+            timeline.reset_mock()
+            delta = self.api("transcript/" + self.sid + "?limit=12&after_idx=742")
+            timeline.assert_called_once_with("sample", 12)
+            self.assertEqual([m["idx"] for m in delta["messages"]], [743, 744])
+
     def test_owned_turn_and_receipt(self):
         data = dict(id=self.sid, content="hello", mid="sample", profileId="wrong", model="wrong",
                     conversationId="wrong", writePermissionMode="full")

@@ -3481,11 +3481,15 @@
 
   window.openDotMain = async function () {
     const node = curNode, id = cur;
-    const list = await api(AGENTS.codex.sessions(false, '', true), {nodeId: node}).catch(() => null);
+    const bucket = getSessionBucket('codex', node, false);
+    const known = !bucket?.fromIdb && !bucket?.mirrored && bucket?.all.find(row => isDotMain(row.id));
+    if (known) return window.selectSession(known.id);
+    // Direct archive links can open before the list arrives. Resolve only the
+    // signed-in identity here, without scanning every local Codex thread.
+    const main = await api('/api/codex/dot-main', {nodeId: node}).catch(() => null);
     if (node !== curNode || id !== cur || curTab !== 'codex') return;
-    const main = list?.sessions?.find(row => isDotMain(row.id));
-    if (!main) return toast('无法连接 PHD 主会话，请检查 PHD 是否已启动并登录');
-    window.selectSession(main.id);
+    if (!main?.ok || !isDotMain(main.id)) return toast('无法连接 PHD 主会话，请检查 PHD 是否已启动并登录');
+    return window.selectSession(main.id);
   };
 
   function syncLayoutState() {
@@ -3755,7 +3759,7 @@
 
     entry.promise = (async () => {
       let cached = opt.baseCached || getHotTranscript(node, tab, sid);
-      if (!cached && window.BridgeIDB) {
+      if (!cached && window.BridgeIDB && !opt.skipDiskRead) {
         cached = await BridgeIDB.getTranscript(node, tab, sid);
       }
       if (abortCtl.signal.aborted) return { ok: false, aborted: true };
@@ -3846,7 +3850,9 @@
       if (!isOldCodexDesktopStatus(node, tab, sid, resolvedLive, startedAt)) {
         setHotTranscript(node, tab, sid, cacheRec);
         if (window.BridgeIDB) {
-          await BridgeIDB.saveTranscript(node, tab, sid, cacheRec);
+          const save = BridgeIDB.saveTranscript(node, tab, sid, cacheRec);
+          if (isDotMain(sid, tab)) save.catch(() => {});
+          else await save;
         }
       }
       return { ok: true, data: cacheRec, startedAt, aborted: false };
@@ -3877,6 +3883,12 @@
     if (hasActiveChat()) {
       if (activeChatFetchCount > 0 || isSessionRunningState(curLive) || isWeakNetwork()) {
         return { allowed: false, waitMs: 0 };
+      }
+      // Warm just the native destination while reading a Dot archive. Keep
+      // the usual idle delay and concurrency budget for all other preloads.
+      const next = preloadQueue[0];
+      if (isDot(cur) && !isDotMain(cur) && next?.node === curNode && isDotMain(next.sid, next.tab)) {
+        return { allowed: true, maxConcurrency: 1 };
       }
       const since = Date.now() - lastActiveChatFetchTs;
       if (since < 1500) {
@@ -4028,7 +4040,7 @@
       for (const item of candidates) {
         if (seen.has(item.s.id)) continue;
         seen.add(item.s.id);
-        checkAndEnqueueIfStale(node, tab, item.s, item.stamp, false);
+        checkAndEnqueueIfStale(node, tab, item.s, item.stamp, isDotMain(item.s.id, tab));
       }
     }
   }
@@ -4214,9 +4226,15 @@
       msgCount = Math.max(12, msgCount);
       msgSignature = newSig;
       markRead(id, mx || Date.now());
-      renderMsgs();
-      renderGroups();
-      scrollToBottom(false);
+      const unchangedDot = opt.dotPainted && prevLive === curLive && !extrasChanged && !submissionsChanged &&
+        opt.dotPainted.length === merged.length && merged.every((m, i) => {
+          const old = opt.dotPainted[i];
+          return old && m && old.idx === m.idx && old.ts === m.ts && old.role === m.role && old.text === m.text;
+        });
+      if (!unchangedDot) renderMsgs();
+      if (isDotMain(id)) scheduleDeferredRenderGroups();
+      else renderGroups();
+      if (!unchangedDot) scrollToBottom(false);
       if (!isMobile() && !isCoarsePointer()) {
         const ta = document.getElementById('inp');
         if (ta) ta.focus();
@@ -4249,6 +4267,7 @@
     const nodeSnap = curNode;
     const epochSnap = nodeEpoch;
     let cached = null;
+    let dotRequest;
 
     if (!silent) {
       resetSseBackoff();
@@ -4288,14 +4307,22 @@
       if (convHost) convHost.replaceChildren();
 
       cached = getHotTranscript(nodeSnap, tabSnap, id);
+      if (isDotMain(id, tabSnap)) {
+        // Start the live read before cached Markdown layout. Cached text can
+        // paint immediately, but only the server supplies execution rights.
+        dotRequest = fetchAndCacheTranscript(nodeSnap, tabSnap, id, {
+          priority: 'high', signal: convAbortCtl.signal, limit: fetchLimit,
+          baseCached: cached, skipDiskRead: true, allowDelta: !opt.forceRefresh,
+        });
+      }
       if (!cached && window.BridgeIDB) {
         const listEl = document.getElementById('msgList');
         if (listEl) listEl.innerHTML = '<div class="side-empty">载入对话中…</div>';
         const idbHit = await BridgeIDB.getTranscript(nodeSnap, tabSnap, id);
         if (epochSnap !== nodeEpoch || id !== cur || tabSnap !== curTab || nodeSnap !== curNode) return;
         if (idbHit) {
-          cached = idbHit;
-          setHotTranscript(nodeSnap, tabSnap, id, idbHit);
+          cached = getHotTranscript(nodeSnap, tabSnap, id) || idbHit;
+          setHotTranscript(nodeSnap, tabSnap, id, cached);
         }
       }
       if (cached && cached.messages && cached.messages.length) {
@@ -4368,7 +4395,7 @@
     lastActiveChatFetchTs = Date.now();
     const qVerSnap = queueMutVer;
     try {
-      const res = await fetchAndCacheTranscript(nodeSnap, tabSnap, id, {
+      const res = await (dotRequest || fetchAndCacheTranscript(nodeSnap, tabSnap, id, {
         isPreload: false,
         priority: 'high',
         signal: (!silent && convAbortCtl) ? convAbortCtl.signal : nodeAbortCtl.signal,
@@ -4377,7 +4404,7 @@
         allowDelta: !opt.forceRefresh,
         allowDeltaAbove12: silent && !opt.forceRefresh,
         expectedMeta: listMeta,
-      });
+      }));
       if (epochSnap !== nodeEpoch || id !== cur || tabSnap !== curTab || nodeSnap !== curNode) return;
       if (!res || !res.ok) {
         if (res && res.aborted) return;
@@ -4389,7 +4416,7 @@
         return;
       }
       if (!staleTranscript(nodeSnap, tabSnap, id, res.startedAt) && !isOldCodexDesktopStatus(nodeSnap, tabSnap, id, res.data.live, res.startedAt)) {
-        applyTranscriptUiState(id, res.data, { silent, qVerSnap });
+        applyTranscriptUiState(id, res.data, { silent, qVerSnap, dotPainted: dotRequest && msgData.length ? msgData : null });
       }
     } catch (e) {
       if ((e && e.name === 'AbortError') || epochSnap !== nodeEpoch || id !== cur || tabSnap !== curTab || nodeSnap !== curNode) return;
@@ -4401,7 +4428,7 @@
     } finally {
       activeChatFetchCount = Math.max(0, activeChatFetchCount - 1);
       lastActiveChatFetchTs = Date.now();
-      schedulePreloadPump(hasActiveChat() ? 1500 : 80);
+      schedulePreloadPump(hasActiveChat() && !isDot(cur) ? 1500 : 80);
     }
   }
 
@@ -5731,7 +5758,15 @@
     } else {
       updateHeaderMeta({ title: '载入会话…', ws: '', project: '' });
     }
-    renderGroups();
+    const visibleDot = isDotMain(id) && !wasWeb &&
+      document.querySelector('#sideList .session-item[data-sid="' + CSS.escape(id) + '"]');
+    if (visibleDot) {
+      const side = document.getElementById('sideList');
+      side.querySelector('.session-item.active')?.classList.remove('active');
+      visibleDot.classList.add('active');
+      side._groupMarkup = null;
+      scheduleDeferredRenderGroups();
+    } else renderGroups();
     const nextHash = buildHash(curTab, id, curNode);
     if (wasEmpty || prevCur !== id) pushNavState(nextHash, '', wasEmpty);
     else replaceNavState(nextHash, !!(history.state && history.state.fromList));
