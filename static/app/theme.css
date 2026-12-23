@@ -1984,3 +1984,9 @@ html[data-theme="dark"] .wm-test-act:hover { color: #041e49; }
     gap: var(--menu-item-gap);
   }
 }
+
+/* PHD owns execution and approval actions for Dot threads. */
+#dotReadOnly[hidden], .s-more-btn[hidden],
+body.dot-readonly :is(#composerWrap, #remoteToggle, #goalBar, #splitPane .split-composer[hidden]) {
+  display: none !important;
+}

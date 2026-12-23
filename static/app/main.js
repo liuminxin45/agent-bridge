@@ -75,6 +75,7 @@
   } catch (_) {}
   let curTab = 'agy';
   let cur = '';
+  const isDot = (id, tab = curTab) => tab === 'codex' && id?.startsWith('phd-');
   let curLive = '';
   let curLiveSource = '';
   let curProjectName = '';
@@ -2079,6 +2080,9 @@
   }
 
   function applySessionPayloadToCache(nodeId, targetTab, archFlag, list, projects, meta = {}) {
+    if (targetTab === 'codex' && list.some(s => s.source === 'phd') && !projects?.some(p => p.id === 'phd-dot')) {
+      projects = [{id: 'phd-dot', name: 'PHD Dot', readOnly: true}, ...(projects || [])];
+    }
     const byProject = {};
     const projIds = new Set((projects || []).map((p) => p.id));
     list.filter((s) => !s.pinned && s.project_id).forEach((s) => {
@@ -2469,13 +2473,13 @@
     body.innerHTML =
       `<div class="ab-sheet-title">${esc(meta.title)}</div>` +
       UI.sheetItem({ id: 'saPin', iconHtml: ICON_PIN, label: meta.pinned ? '取消置顶' : '置顶会话', chevron: false }) +
-      UI.sheetItem({ id:'saOrder', icon:'list',label:'组内排序',chevron:false }) +
+      (isDot(sid) ? '' : UI.sheetItem({ id:'saOrder', icon:'list',label:'组内排序',chevron:false }) +
       UI.sheetItem({ id: 'saArch', danger: nextArchived, iconHtml: nextArchived ? ICON_ARCHIVE : ICON_UNARCHIVE, label: nextArchived ? '归档会话' : '恢复到会话列表', chevron: false }) +
       (workspacePath ? UI.sheetItem({ id: 'saWorkspace', icon: 'folderClosed', label: '打开工作区', chevron: false }) : '') +
-      (workspacePath ? UI.sheetItem({ id: 'saCopyWs', icon: 'copy', label: '复制工作区路径', chevron: false }) : '');
+      (workspacePath ? UI.sheetItem({ id: 'saCopyWs', icon: 'copy', label: '复制工作区路径', chevron: false }) : ''));
     document.getElementById('saPin').onclick = () => { closeSheet('msgActionSheet'); performSessionPin(sid, nextPinned); };
-    document.getElementById('saOrder').onclick=()=>{closeSheet('msgActionSheet'); BridgeFlow.arrange(sid);};
-    document.getElementById('saArch').onclick = () => { closeSheet('msgActionSheet'); performSessionArchive(sid, nextArchived); };
+    if (!isDot(sid)) document.getElementById('saOrder').onclick=()=>{closeSheet('msgActionSheet'); BridgeFlow.arrange(sid);};
+    if (!isDot(sid)) document.getElementById('saArch').onclick = () => { closeSheet('msgActionSheet'); performSessionArchive(sid, nextArchived); };
     const workspace = document.getElementById('saWorkspace');
     if (workspace) workspace.onclick = () => {
       closeSheet('msgActionSheet');
@@ -3474,6 +3478,9 @@
   }
 
   function syncLayoutState() {
+    const readOnly = !!isDot(cur);
+    document.body.classList.toggle('dot-readonly', readOnly);
+    document.getElementById('dotReadOnly').hidden = !readOnly;
     const prevView = document.body.getAttribute('data-view') || '';
     if (typeof syncSplitInput==='function') syncSplitInput();
     const nextView = webMode ? 'web' : (cur ? 'chat' : 'list');
@@ -4726,7 +4733,7 @@
 
   function syncSseStream() {
     if (sseHandOffPending) return;
-    if (webMode || !cur || !apiBase().stream || curLive !== 'running') { closeSse({ silent: true }); return; }
+    if (webMode || !cur || isDot(cur) || !apiBase().stream || curLive !== 'running') { closeSse({ silent: true }); return; }
     if (sseSource && sseCid === cur) return;
     if (Date.now() < sseRetryAfterTs) return;
     if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
@@ -8029,6 +8036,7 @@
   };
 
   window.send = async function (opt = {}) {
+    if (isDot(cur)) return;
     if (!cur || isSending()) return;
     if (deliveryOffline(curNode)) { saveDraft(); toast('目标设备离线，草稿已保留'); return; }
     if (!checkComposerUploads()) return;
@@ -9248,7 +9256,7 @@
     if (!pane || !splitTarget) return;
     const same = currentQueueSession(splitTarget.node,splitTarget.tab,splitTarget.id);
     const composer = pane.querySelector('.split-composer');
-    composer.hidden = same;
+    composer.hidden = same || isDot(splitTarget.id, splitTarget.tab);
     const label = splitTarget.title + ' · ' + splitLabel(splitTarget);
     composer.querySelector('button').setAttribute('aria-label','发送至 '+label);
     document.getElementById('splitInp').placeholder='发给 '+label;
@@ -9348,6 +9356,7 @@
     }
   };
   window.sendSplit = async function () {
+    if (splitTarget && isDot(splitTarget.id, splitTarget.tab)) return;
     const target = splitTarget;
     if (!target) return;
     const inp = document.getElementById('splitInp');
@@ -9423,7 +9432,7 @@
       if (reqSeq !== newChatReqSeq || nodeSnap !== document.getElementById('ncNode').value || document.getElementById('ncAgent').value !== agent) return;
     }
     const bucket = getSessionBucket(agent, nodeSnap, false);
-    const projs = (bucket && bucket.projects) || [];
+    const projs = (bucket?.projects || []).filter(p => !p.readOnly);
     const selP = document.getElementById('ncProj');
     document.getElementById('ncCwd').value = '';
     const offline = deliveryOffline(nodeSnap);

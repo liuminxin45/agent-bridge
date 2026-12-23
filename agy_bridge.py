@@ -33,6 +33,7 @@ import datetime as dt
 import glob
 import html
 import json
+import logging
 import os
 import pathlib
 import queue
@@ -5044,6 +5045,9 @@ def _codex_update_global_pins(tid, pinned):
 
 
 def codex_pin(tid, pinned=True):
+    tid = str(tid or "").strip()
+    if tid.startswith(DOT_PREFIX):
+        return _dot_pin(tid, bool(pinned))
     tid = _draft_resolve_id(str(tid or "").strip())
     if not tid:
         raise ValueError("缺少会话 ID")
@@ -6159,6 +6163,108 @@ _CODEX_ROLLOUT_LOCK = threading.Lock()
 _CODEX_ROLLOUT_CACHE = {}  # tid -> (upd, rp, roll_mtime_s, roll_mtime_ms, roll_size)
 
 
+# Dot owns its app-server, identity, permission prompts and tools. Never resume
+# these threads through the ordinary Codex runtime or its queue.
+DOT_PREFIX = "phd-"
+DOT_HOME = os.path.join(os.environ["APPDATA"], "phd", "codex-home") if os.getenv("APPDATA") else ""
+
+
+DOT_PINS_PATH = os.path.join(HERE, "data", "dot_pins.json")
+_DOT_PIN_LOCK = threading.Lock()
+
+
+def _dot_pins():
+    try:
+        with open(DOT_PINS_PATH, encoding="utf-8") as f:
+            return json.load(f)["pinned"]
+    except FileNotFoundError:
+        return []
+
+
+def _dot_pin(sid, pinned):
+    _dot_thread(sid)
+    with _DOT_PIN_LOCK:
+        ids = [item for item in _dot_pins() if item != sid]
+        if pinned:
+            ids.insert(0, sid)
+        atomic_json_save(DOT_PINS_PATH, {"pinned": ids})
+        _COLLECT_CACHE["ts"] = 0
+    return {"ok": True, "id": sid, "pinned": pinned}
+
+
+def _dot_available():
+    return bool(DOT_HOME and os.path.isfile(os.path.join(DOT_HOME, "state_5.sqlite")))
+
+
+def _dot_only():
+    return _dot_available() and not (os.path.exists(CODEX_STATE) and os.path.exists(CODEX_HISTORY))
+
+
+def _dot_rows(archived=False, sid=None, *, with_history=False):
+    from contextlib import ExitStack, closing
+    if not _dot_available():
+        return []
+    with ExitStack() as stack:
+        def connect(name):
+            db = _sqlite_ro(os.path.join(DOT_HOME, name), row_factory=sqlite3.Row)
+            return stack.enter_context(closing(db))
+
+        state = connect("state_5.sqlite")
+        try:
+            history = connect("thread_history_1.sqlite")
+        except sqlite3.Error:
+            history = None
+        query = "select id,title,cwd,model,archived,updated_at_ms,rollout_path from threads where source='vscode' and "
+        if sid:
+            query += "id=?"
+            args = (sid[len(DOT_PREFIX):],)
+        else:
+            query += "archived=? order by updated_at_ms desc"
+            args = (int(archived),)
+        rows = []
+        now = time.time() * 1000
+        ranks = {key: i for i, key in enumerate(_dot_pins())}
+        for t in state.execute(query, args):
+            tid = t["id"]
+            updated = int(t["updated_at_ms"] or 0)
+            path = t["rollout_path"]
+            turn = None
+            if history is not None:
+                try:
+                    turn = _codex_latest_native_turn(history, tid)
+                except sqlite3.Error:
+                    pass
+            running, progress = False, updated
+            if sid or updated >= now - ACTIVE_EXEC_WINDOW_S * 1000 or (turn and turn["status"] == "inProgress"):
+                running, progress = _codex_desktop_turn_status(tid, path, updated, turn, may_have_writer=False)
+            row = dict(id=DOT_PREFIX + tid, source="phd", project="PHD Dot", project_id="phd-dot",
+                       title=t["title"] or "PHD Dot", ws=_norm_path(t["cwd"] or ""), model=t["model"] or "",
+                       readOnly=True, archived=bool(t["archived"]), pinned=DOT_PREFIX + tid in ranks, subagents=[],
+                       live="running" if running else "idle", liveSource="desktop" if running else "",
+                       lastMsgTs=updated, lastProgressTs=progress, progressSig=str(progress),
+                       lm=dt.datetime.fromtimestamp(updated / 1000, TZH8).strftime("%m-%d %H:%M"))
+            if with_history:
+                messages = []
+                if history is not None:
+                    try:
+                        messages, steps, count = _items_from_sqlite(history, tid, None, history_only=True, dot=True)
+                    except sqlite3.Error:
+                        pass
+                if not messages:
+                    messages, steps, count = _items_from_rollout(path, None, tid_hint=sid)
+                row.update(messages=messages, liveSteps=steps if running else [],
+                           liveStepCount=count if running else 0)
+            rows.append(row)
+        return sorted(rows, key=lambda row: ranks.get(row["id"], len(ranks)))
+
+
+def _dot_thread(sid, *, with_history=False):
+    rows = _dot_rows(sid=sid, with_history=with_history)
+    if not rows:
+        raise ValueError("找不到 PHD Dot 会话")
+    return rows[0]
+
+
 def codex_collect(visible_only=True, archived_only=False):
     """带 3 秒缓存的包装（列表、详情、轮询会频繁调用）。"""
     now = time.time()
@@ -6166,7 +6272,13 @@ def codex_collect(visible_only=True, archived_only=False):
     cache_key = (bool(visible_only), bool(archived_only))
     if c["val"] is not None and c["key"] == cache_key and now - c["ts"] < 3:
         return c["val"]
-    v = _codex_collect(visible_only=visible_only, archived_only=archived_only)
+    v = [] if _dot_only() else _codex_collect(visible_only=visible_only, archived_only=archived_only)
+    try:
+        dot = _dot_rows(archived_only)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        logging.warning("PHD Dot discovery failed: %s", exc)
+        dot = []
+    v = [r for r in dot if r["pinned"]] + v + [r for r in dot if not r["pinned"]]
     c.update(ts=time.time(), key=cache_key, val=v)
     return v
 
@@ -6790,6 +6902,11 @@ def _codex_desktop_turn_status(tid, rp, updated_at_ms, native_turn, may_have_wri
 
 def _codex_desktop_run_state(tid):
     """Return None on read failures so a stream can reconnect without claiming completion."""
+    if str(tid).startswith(DOT_PREFIX):
+        try:
+            return _dot_thread(tid)["live"] == "running"
+        except (OSError, ValueError, sqlite3.Error):
+            return None
     if not os.path.exists(CODEX_STATE):
         return False
     try:
@@ -7129,6 +7246,8 @@ def _codex_collect(visible_only=True, archived_only=False):
 
 
 def codex_projects():
+    if _dot_only():
+        return []
     s, _ = codex_conn()
     try:
         out = []
@@ -7339,8 +7458,8 @@ def _clean_codex_user_text(text, has_atts=False):
 _codex_turn_cache = TurnCache()
 
 
-def _items_from_sqlite(h, tid, limit, full=False, *, history_only=False):
-    codex_mode = str(_codex_prefs_get(tid).get("mode") or "default").strip()
+def _items_from_sqlite(h, tid, limit, full=False, *, history_only=False, dot=False):
+    codex_mode = "default" if dot else str(_codex_prefs_get(tid).get("mode") or "default").strip()
 
     def parse(start, anchors, base_index):
         return _parse_codex_sqlite(h, tid, codex_mode, start, anchors, base_index, history_only)
@@ -8606,6 +8725,8 @@ def _codex_drive_turn(tid, state):
 
 
 def _codex_start_app_server_turn(tid, cwd, input_blocks, prefs=None, create_new=False, *, native_queue_id=None):
+    if str(tid).strip().startswith(DOT_PREFIX):
+        raise ValueError("PHD Dot 会话只读")
     open_t0 = time.monotonic()
     codex_exe = resolve_codex_exe()
     if not codex_exe:
@@ -8860,6 +8981,8 @@ def _history_items(agent, sid):
             raise RuntimeError(str(exc)) from exc
     if agent != "codex":
         raise ValueError("未知 Agent")
+    if sid.startswith(DOT_PREFIX):
+        return _dot_thread(sid, with_history=True)["messages"]
     sid = _draft_resolve_id(sid)
     s, h = codex_conn()
     try:
@@ -8883,6 +9006,13 @@ def _history_page(agent, sid, query, limit):
 
 
 def codex_transcript(tid, limit=100, full=False, *, observe=False):
+    if str(tid).startswith(DOT_PREFIX):
+        result = _dot_thread(tid, with_history=True)
+        messages = result["messages"]
+        result.update(allMessages=messages, totalCount=len(messages))
+        if not full and limit is not None:
+            result["messages"] = messages[-limit:]
+        return result
     tid = _draft_resolve_id(tid)
     draft = _draft_get("codex", tid)
     if draft:
@@ -9173,6 +9303,8 @@ def _codex_request_steer(tid, state, inputs, claim, expected, mid):
 
 
 def codex_send(tid, content, attachments=None, steer=False, mid="", raw_text=None, contexts=None, *, from_queue=False, claim=None, expected=None):
+    if str(tid).strip().startswith(DOT_PREFIX):
+        raise ValueError("PHD Dot 会话只读")
     input_blocks, att_metas, augmented = _codex_build_input_blocks(content, attachments)
     if not input_blocks:
         raise RuntimeError("消息内容为空")
@@ -9330,6 +9462,8 @@ def codex_create_session(cwd="", model="", effort="", mode=""):
 
 
 def codex_stop(tid, *, expected=None):
+    if str(tid).strip().startswith(DOT_PREFIX):
+        raise ValueError("PHD Dot 会话只读")
     """停止 Codex 会话：支持转场窗口期延迟中断、自动暂停未发队列及僵尸进程兜底。"""
     tid = _draft_resolve_id(tid)
     with _codex_turns_lock:
@@ -10784,7 +10918,7 @@ def build_overview():
                 info["probeFailed"]["agy"] = True
             try:
                 info["installed"]["codex"] = is_codex_installed()
-                info["health"]["codex"] = bool(resolve_codex_exe()) and os.path.exists(CODEX_STATE)
+                info["health"]["codex"] = _dot_available() or (bool(resolve_codex_exe()) and os.path.exists(CODEX_STATE))
                 info["clientRunning"]["codex"] = is_agent_client_running("codex")
                 info["canLaunch"]["codex"] = bool(resolve_client_launch_target("codex"))
             except Exception:
@@ -12847,8 +12981,8 @@ class Handler(BaseHTTPRequestHandler):
                 has_exe = bool(resolve_codex_exe())
                 has_db = os.path.exists(CODEX_STATE)
                 target = resolve_client_launch_target("codex")
-                installed = has_exe or has_db or bool(target)
-                ok = has_exe and has_db
+                installed = has_exe or has_db or bool(target) or _dot_available()
+                ok = (has_exe and has_db) or _dot_available()
                 self._json({
                     "ok": ok,
                     "installed": installed,
@@ -12920,8 +13054,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 d.update(transcript_page(all_msgs, q, limit))
                 d["messages"] = apply_brief(d["messages"], q)
-                d["interruptedInfo"] = _turn_interrupted_info("codex", cid) if d.get("live") != "running" else None
-                d.update(_queue_state_dict("codex", cid, external_running=d.get("live") == "running"))
+                if not cid.startswith(DOT_PREFIX):
+                    d["interruptedInfo"] = _turn_interrupted_info("codex", cid) if d.get("live") != "running" else None
+                    d.update(_queue_state_dict("codex", cid, external_running=d.get("live") == "running"))
                 d["ok"] = True
                 self._json(d)
             except Exception as e:
@@ -13306,6 +13441,12 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(raw or b"{}")
         except Exception:
             data = {}
+        if u.path != "/api/codex/pin" and str(data.get("id") or "").strip().startswith(DOT_PREFIX) and (
+            u.path.startswith("/api/codex/") or data.get("agent") == "codex"
+            or u.path in ("/api/queue", "/api/sessions/recover")
+        ):
+            self._json({"ok": False, "error": "PHD Dot 会话只读，请在 PHD 中操作"}, 403)
+            return
         audit("api_post", path=u.path, ip=self.client_address[0], id=str(data.get("id", "")),
               mid=str(data.get("mid", "")), action=str(data.get("action", "")),
               preview=str(data.get("content") or data.get("objective") or "")[:80])
