@@ -14,6 +14,9 @@ def verify(browser, width):
     page.on("pageerror", lambda e: errors.append(str(e)))
     dot = dict(id="phd-sample", title="Dot sample", source="phd", project_id="phd-dot",
                project="PHD Dot", live="running", liveSource="desktop", readOnly=True)
+    native = dict(id="phd-main-sample", title="PHD Dot 主会话", source="phd", project_id="phd-dot",
+                  pinned=True, live="idle", liveSource="phd")
+    calls = []
     normal = dict(id="sample", title="Codex sample", live="idle")
 
     def serve(route):
@@ -24,7 +27,17 @@ def verify(browser, width):
         if path.endswith("/health"):
             return route.fulfill(json={"ok": "/codex/" in path, "installed": "/codex/" in path})
         if path == "/api/codex/sessions":
-            return route.fulfill(json={"ok": True, "sessions": [normal, dot], "projects": []})
+            return route.fulfill(json={"ok": True, "sessions": [native, normal, dot], "projects": []})
+        if path == "/api/codex/transcript/phd-main-sample":
+            live = native["live"] == "running"
+            caps = dict(owner="phd", running=live, canStop=live, canSend=not live, revision="r2" if live else "r1")
+            return route.fulfill(json=dict(ok=True, **native, execution=caps, messages=[],
+                                           dotText="测试进度" if live else ""))
+        if path in ("/api/codex/send", "/api/codex/stop"):
+            payload = req.post_data_json
+            calls.append(payload)
+            native["live"] = "running" if path.endswith("/send") else "idle"
+            return route.fulfill(json=dict(ok=True, id=native["id"], live=native["live"], liveSource="phd"))
         if path.startswith("/api/codex/transcript/"):
             row = dot if path.endswith(dot["id"]) else normal
             return route.fulfill(json={"ok": True, **row, "messages": [
@@ -46,6 +59,19 @@ def verify(browser, width):
     expect(page.locator("#dotReadOnly")).to_be_hidden()
     expect(page.locator("#inp")).to_be_visible()
     expect(page.locator("#msgScroll")).to_contain_text("History sample")
+    page.evaluate("window.selectSession('phd-sample')")
+    page.locator("#dotOpenMain").click()
+    expect(page.locator("#inp")).to_be_visible()
+    expect(page.locator("#dotReadOnly")).to_be_hidden()
+    page.locator("#inp").fill("hello")
+    page.locator("#sendBtn").click()
+    expect(page.locator("#dotProgress")).to_have_text("测试进度")
+    page.locator("#inp").fill("draft")
+    expect(page.locator("#sendBtn")).to_have_attribute("data-mode", "stop")
+    page.locator("#sendBtn").click()
+    expect(page.locator("#dotProgress")).to_be_hidden()
+    expect(page.locator("#inp")).to_have_value("draft")
+    assert len(calls) == 2 and calls[0]["content"] == "hello" and calls[1]["expectedExecution"] == "r2", calls
     assert not errors, errors
     page.close()
 

@@ -33,6 +33,7 @@ import datetime as dt
 import glob
 import html
 import json
+import http.client
 import logging
 import os
 import pathlib
@@ -61,6 +62,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote, urlencode, quote
 
 from bridge.history_tail import TurnCache
+from bridge import phd_dot
 from bridge.node_routes import NodeRoutes, NoRedirect, TARGET_HEADER, instance_id, cache_key as _node_cache_key
 from bridge.sync import DesktopObservers, transcript_page
 from bridge import (
@@ -2131,7 +2133,7 @@ def _active_bridge_turns():
     with _codex_turns_lock:
         for tid in list(_codex_active_turns.keys()):
             turns.append({"agent": "codex", "id": tid})
-    return turns
+    return turns + _phd.turns()
 
 
 def _active_all_tasks(include_workbuddy=True):
@@ -6165,6 +6167,7 @@ _CODEX_ROLLOUT_CACHE = {}  # tid -> (upd, rp, roll_mtime_s, roll_mtime_ms, roll_
 
 # Dot owns its app-server, identity, permission prompts and tools. Never resume
 # these threads through the ordinary Codex runtime or its queue.
+_phd = phd_dot.Dot()
 DOT_PREFIX = "phd-"
 DOT_HOME = os.path.join(os.environ["APPDATA"], "phd", "codex-home") if os.getenv("APPDATA") else ""
 
@@ -6278,6 +6281,11 @@ def codex_collect(visible_only=True, archived_only=False):
     except (OSError, sqlite3.Error, ValueError) as exc:
         logging.warning("PHD Dot discovery failed: %s", exc)
         dot = []
+    if not archived_only and DOT_HOME and os.path.isfile(os.path.join(os.path.dirname(DOT_HOME), "runtime", "core-runtime.json")):
+        try:
+            dot.insert(0, _phd.snapshot()[2])
+        except (OSError, ValueError, KeyError, http.client.HTTPException):
+            pass  # Core offline: keep the independent read-only archive available.
     v = [r for r in dot if r["pinned"]] + v + [r for r in dot if not r["pinned"]]
     c.update(ts=time.time(), key=cache_key, val=v)
     return v
@@ -13043,6 +13051,9 @@ class Handler(BaseHTTPRequestHandler):
             cid = unquote(path[len("/api/codex/transcript/"):])
             try:
                 limit = min(int(q.get("limit", ["100"])[0]), 100)
+                if cid.startswith(phd_dot.PREFIX):
+                    self._json(_phd.snapshot(cid, q, max(1, limit))[2])
+                    return
                 if "before_idx" in q or "around_idx" in q:
                     self._json(_history_page("codex", cid, q, limit))
                     return
@@ -13331,7 +13342,16 @@ class Handler(BaseHTTPRequestHandler):
             recv_ms = int((time.monotonic() - upload_t0) * 1000)
         else:
             raw = self.rfile.read(n) if n else b""
-        if re.fullmatch(r"/api/(?:n/[^/]+/)?(?:interactions/(?:respond|policy)|fs/import-attachment|reading)", u.path):
+        dot_control = False
+        if re.fullmatch(r"/api/(?:n/[^/]+/)?codex/(?:send|stop)", u.path):
+            try:
+                dot_control = str(json.loads(raw).get("id", "")).strip().startswith(phd_dot.PREFIX)
+            except (ValueError, AttributeError):
+                pass
+        if dot_control and not phd_dot.trusted_connection(self.client_address[0], self.connection.getsockname()[0]):
+            self._json({"ok": False, "error": "请通过本机或 Tailscale 连接 PHD Dot"}, 403)
+            return
+        if dot_control or re.fullmatch(r"/api/(?:n/[^/]+/)?(?:interactions/(?:respond|policy)|fs/import-attachment|reading)", u.path):
             # Reject browser form/opaque cross-site submissions before forwarding to another node.
             origin = self.headers.get("Origin")
             if (self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json"
@@ -13441,11 +13461,23 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(raw or b"{}")
         except Exception:
             data = {}
-        if u.path != "/api/codex/pin" and str(data.get("id") or "").strip().startswith(DOT_PREFIX) and (
+        sid = str(data.get("id") or "").strip()
+        if sid.startswith(phd_dot.PREFIX) and u.path in ("/api/codex/send", "/api/codex/stop"):
+            try:
+                if u.path.endswith("/stop"):
+                    result = _phd.stop(sid, data.get("expectedExecution"))
+                else:
+                    result = _send_with_receipt(data, lambda: _phd.send(data), agent="codex")
+                _COLLECT_CACHE["ts"] = 0
+                self._json(result)
+            except Exception as e:
+                self._err_json(e, agent="codex")
+            return
+        if u.path != "/api/codex/pin" and sid.startswith(DOT_PREFIX) and (
             u.path.startswith("/api/codex/") or data.get("agent") == "codex"
             or u.path in ("/api/queue", "/api/sessions/recover")
         ):
-            self._json({"ok": False, "error": "PHD Dot 会话只读，请在 PHD 中操作"}, 403)
+            self._json({"ok": False, "error": "历史线程只读，请前往 PHD Dot 主会话发送消息"}, 403)
             return
         audit("api_post", path=u.path, ip=self.client_address[0], id=str(data.get("id", "")),
               mid=str(data.get("mid", "")), action=str(data.get("action", "")),

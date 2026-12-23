@@ -75,6 +75,7 @@
   } catch (_) {}
   let curTab = 'agy';
   let cur = '';
+  const isDotMain = (id, tab = curTab) => tab === 'codex' && id?.startsWith('phd-main-');
   const isDot = (id, tab = curTab) => tab === 'codex' && id?.startsWith('phd-');
   let curLive = '';
   let curLiveSource = '';
@@ -1954,7 +1955,7 @@
         <span class="s-main"><span class="s-title">${esc(s.title || '未命名会话')}</span><small class="rm-session-note${isInt?' attention':''}">${esc(subline)}</small></span>
         <span class="s-tail"><span class="s-time">${esc(rt || '')}</span>${stateDot || dot}</span>
       </button>
-      <button type="button" class="s-more-btn" title="会话操作" aria-label="${esc(s.title)}的会话操作" onclick="openSessionActionSheet(this.parentElement.dataset.sid)">${ICON_MORE_H}</button>
+      <button type="button" class="s-more-btn" ${isDotMain(s.id) ? 'hidden' : ''} title="会话操作" aria-label="${esc(s.title)}的会话操作" onclick="openSessionActionSheet(this.parentElement.dataset.sid)">${ICON_MORE_H}</button>
     </div>`;
   }
 
@@ -2459,6 +2460,7 @@
   }
 
   window.openSessionActionSheet = function (sid,{current=false}={}) {
+    if (isDotMain(sid)) return;
     const body = document.getElementById('msgActionBody');
     const sheet = document.getElementById('msgActionSheet');
     if (!body || !sheet || !sid) return;
@@ -3477,10 +3479,22 @@
     refreshOpenModelViews();
   }
 
+  window.openDotMain = async function () {
+    const node = curNode, id = cur;
+    const list = await api(AGENTS.codex.sessions(false, '', true), {nodeId: node}).catch(() => null);
+    if (node !== curNode || id !== cur || curTab !== 'codex') return;
+    const main = list?.sessions?.find(row => isDotMain(row.id));
+    if (!main) return toast('无法连接 PHD 主会话，请检查 PHD 是否已启动并登录');
+    window.selectSession(main.id);
+  };
+
   function syncLayoutState() {
-    const readOnly = !!isDot(cur);
+    const readOnly = !!isDot(cur) && !isDotMain(cur);
+    document.body.classList.toggle('dot-main', !!isDotMain(cur));
+    if (!isDotMain(cur)) updateDotProgress('', '');
     document.body.classList.toggle('dot-readonly', readOnly);
     document.getElementById('dotReadOnly').hidden = !readOnly;
+    document.getElementById('dotOpenMain').hidden = !readOnly;
     const prevView = document.body.getAttribute('data-view') || '';
     if (typeof syncSplitInput==='function') syncSplitInput();
     const nextView = webMode ? 'web' : (cur ? 'chat' : 'list');
@@ -3578,7 +3592,7 @@
     const owner = desktop ? 'desktop' : raw?.owner || curLiveSource || 'unknown';
     const confirmed = Boolean(raw && raw.running === running && raw.owner === owner && raw.revision);
     return { owner, running, revision: confirmed ? raw.revision : undefined,
-      canSend: raw?.canSend !== false,
+      canSend: isDotMain(cur) ? Boolean(confirmed && raw.canSend && !running) : raw?.canSend !== false,
       canStop: Boolean(confirmed && running && raw.canStop && apiBase().stop),
       canSteer: Boolean(confirmed && running && raw.canSteer),
       canStopAndSend: Boolean(confirmed && running && raw.canStopAndSend),
@@ -3663,7 +3677,7 @@
     const caps = executionState();
     const stopping = pendingStops.has(getSessionDraftKey());
     const offline = deliveryOffline(curNode);
-    const primaryStop = caps.running && !hasInput && !editing;
+    const primaryStop = caps.running && (!hasInput || isDotMain(cur)) && !editing;
     const queue = caps.running || hasWaitingMessages();
     const symbol = primaryStop && caps.canStop && !stopping;
     const label = primaryStop ? (stopping ? '核对中' : symbol ? '停止当前回合' : caps.owner === 'desktop' ? '桌面执行' : '执行中')
@@ -3804,6 +3818,7 @@
         mode: finalResp.mode || (cached && cached.mode) || 'default',
         live: resolvedLive,
         execution: finalResp.execution || null,
+        dotText: finalResp.dotText, dotNotice: finalResp.dotNotice,
         liveSource: finalResp.liveSource ?? (listMeta && listMeta.liveSource) ?? '',
         progressSig: resolvedProgSig,
         lastProgressTs: resolvedProgTs,
@@ -4090,6 +4105,13 @@
     }
   }
 
+  function updateDotProgress(text, notice) {
+    const host = document.getElementById('dotProgress');
+    const value = [notice, text].filter(Boolean).join('\n');
+    if (host.textContent !== value) host.textContent = value;
+    host.hidden = !value;
+  }
+
   function applyTranscriptUiState(id, data, opt = {}) {
     const silent = !!opt.silent;
     const merged = Array.isArray(data.messages) ? data.messages.map((m) => (m ? { ...m } : m)) : [];
@@ -4097,6 +4119,7 @@
 
     const prevLive = curLive;
     const wasNearBottom = silent ? isNearBottom() : true;
+    if (isDotMain(id)) updateDotProgress(data.dotText, data.dotNotice);
 
     curLive = data.live || '';
     curLiveSource = data.liveSource || '';
@@ -5327,6 +5350,7 @@
   }
 
   async function loadModelInfo() {
+    if (isDot(cur)) return;
     if (modelBusy) return;
     const generation = ++modelReadGeneration;
     if (!cur) {
@@ -8028,7 +8052,7 @@
     const ta = document.getElementById('inp');
     const editingNow = isEditingQueueActive();
     const hasInput = Boolean(((ta && ta.value) || '').trim() || pendingAtts.length > 0 || pendingContexts.length > 0 || getSessionUploads().length > 0);
-    if (isSessionRunningState(curLive) && !hasInput && !editingNow && apiBase().stop) {
+    if (isSessionRunningState(curLive) && (!hasInput || isDotMain(cur)) && !editingNow && apiBase().stop) {
       stopConv();
       return;
     }
@@ -8036,7 +8060,8 @@
   };
 
   window.send = async function (opt = {}) {
-    if (isDot(cur)) return;
+    if (isDot(cur) && !isDotMain(cur)) return;
+    if (isDotMain(cur) && pendingAtts.length) return toast('PHD Dot 暂仅支持文本消息');
     if (!cur || isSending()) return;
     if (deliveryOffline(curNode)) { saveDraft(); toast('目标设备离线，草稿已保留'); return; }
     if (!checkComposerUploads()) return;

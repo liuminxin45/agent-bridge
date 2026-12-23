@@ -1986,7 +1986,13 @@ html[data-theme="dark"] .wm-test-act:hover { color: #041e49; }
 }
 
 /* PHD owns execution and approval actions for Dot threads. */
-#dotReadOnly[hidden], .s-more-btn[hidden],
+#dotOpenMain[hidden], #dotReadOnly[hidden], .s-more-btn[hidden],
 body.dot-readonly :is(#composerWrap, #remoteToggle, #goalBar, #splitPane .split-composer[hidden]) {
   display: none !important;
 }
+
+body.dot-main :is(#attBtn, #compModeBtn, #hdrModelBtn, #remoteToggle, #goalBar, #composeIntent) {
+  display: none !important;
+}
+#dotProgress { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); padding: var(--space-3); }
+#dotOpenMain { align-self: center; margin: var(--space-3); }

@@ -179,3 +179,11 @@ python scripts/build_release.py --check-only
 .\release.ps1 -Version 0.5.0  # 指定自定义版本号
 .\release.ps1 -DryRun         # 仅做预检与版本号预览
 ```
+
+## PHD Dot 主会话（Windows）
+
+在同一 Windows 用户下启动并登录 PHD，打开 Codex 置顶列表中的「PHD Dot 主会话」。历史线程保持只读，点击「前往 PHD Dot 主会话」可继续当前对话。主会话跟随 PHD 的登录身份和上下文轮换。
+
+Bridge 通过本机 PHD Core 发送文本并读取时间线。工具、记忆、模型与权限由 PHD 决定，审批和提问请在 PHD 内处理。运行中可停止当前回合，暂不支持附件、排队或引导。连接中断时先核对主会话，避免重复发送。
+
+Bridge 没有独立登录。仅向受信任的设备开放服务，并通过防火墙和 Tailscale 访问策略限制访问。Dot 的发送和停止限本机或 Tailscale 直连。代理转发时 Bridge 看到的是代理地址，代理本身必须限制访问。普通局域网用户仍可能读取历史。
